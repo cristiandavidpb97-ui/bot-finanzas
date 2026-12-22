@@ -1,0 +1,14 @@
+[Unit]
+Description=Respaldo de finanzas.db y del código del bot a Google Drive
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# TU_USUARIO se reemplaza al instalarlo (docs/instalacion.md)
+User=TU_USUARIO
+# Con bash adelante, el respaldo corre aunque el archivo pierda el permiso de ejecución
+ExecStart=/bin/bash /home/TU_USUARIO/bot_finanzas/servicios/backup_finanzas.sh
+# Baja prioridad para no estorbar al bot
+Nice=10
+IOSchedulingClass=idle

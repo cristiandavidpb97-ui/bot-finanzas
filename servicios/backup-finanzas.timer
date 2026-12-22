@@ -1,0 +1,12 @@
+[Unit]
+Description=Respaldo diario del bot de finanzas (3:30 a. m. hora Colombia)
+
+[Timer]
+# La zona horaria va en la misma línea: no hace falta cambiar la de la Pi
+OnCalendar=*-*-* 03:30:00 America/Bogota
+# Si la Pi estaba apagada a esa hora, el respaldo corre apenas prenda
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

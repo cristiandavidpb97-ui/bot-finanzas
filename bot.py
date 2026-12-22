@@ -1,0 +1,967 @@
+# =============================================================================
+# bot.py - Asistente de finanzas personales en Telegram (versión 2, etapa 1.3)
+#
+#   * Escribes o mandas una nota de voz con lo que gastaste o recibiste; Gemini la convierte en
+#     un registro (ia_gemini.py) y queda guardado en SQLite (db.py).
+#   * Varias cuentas: cada persona usa el mismo bot desde su Telegram y solo ve lo suyo.
+#     Quien escribe /start queda pendiente hasta que el administrador lo aprueba.
+#   * Topes por mes y categoría, con un aviso al llegar al 80 % y otro si te pasas.
+#   * El día 1 manda el reporte del mes que terminó y trae los topes del mes anterior. Si el bot
+#     estaba apagado, se pone al día al encender.
+#   * Los turnos de trabajo van a una hoja de Google Sheets (solo el administrador).
+#
+# "Hoy" es siempre la fecha en Colombia en que se mandó el mensaje, aunque el bot lo lea después.
+# =============================================================================
+from __future__ import annotations
+
+import datetime
+import html
+import logging
+import math
+import os
+import re
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+from dotenv import load_dotenv
+
+load_dotenv()  # antes de importar db: así DB_PATH y las demás variables del .env ya están listas
+
+import gspread  # noqa: E402
+from openpyxl import Workbook  # noqa: E402
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE  # noqa: E402
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update  # noqa: E402
+from telegram.constants import ParseMode  # noqa: E402
+from telegram.error import BadRequest, Conflict, NetworkError, TelegramError  # noqa: E402
+from telegram.ext import (ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes,  # noqa: E402
+                          MessageHandler, filters)
+
+import categorias as cats  # noqa: E402
+import db  # noqa: E402
+import ia_gemini  # noqa: E402
+
+TOKEN = os.getenv("TELEGRAM_TOKEN")
+ADMIN_ID = int(os.getenv("MI_TELEGRAM_ID", "0") or 0)
+NOMBRE_HOJA = os.getenv("HOJA_NOMINA", "").strip() or "Nomina"   # tu archivo de nómina en Google Drive
+PESTANA_NOMINA = "Registro_Bot"
+ZONA = ZoneInfo("America/Bogota")
+HTML = ParseMode.HTML
+PREGUNTA_MEDIO = "¿Cómo lo pagaste?"
+MAX_DESCRIPCION = 200       # letras; más largo no cabe en los mensajes de Telegram
+MAX_TRANSCRIPCION = 500     # letras de una nota de voz que se muestran de vuelta
+MESES = ["", "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+         "septiembre", "octubre", "noviembre", "diciembre"]
+SALUDOS = {"hola", "hola tú", "hola gemini", "hola bot", "buenas", "buenos dias", "buenos días",
+           "buenas tardes", "buenas noches", "ping", "estas ahi", "estás ahí"}
+ARCHIVO_LISTO = Path(".listo")  # actualizar.sh lo mira para saber que el bot arrancó bien
+
+log = logging.getLogger("bot")
+
+
+# ============================================================================ utilidades
+
+def esc(texto) -> str:
+    return html.escape(str(texto), quote=False)
+
+
+def pesos(valor: float) -> str:
+    """$1.268.800, como se escribe en Colombia."""
+    signo = "−" if valor < 0 else ""
+    return f"{signo}${abs(valor):,.0f}".replace(",", ".")
+
+
+def ahora() -> datetime.datetime:
+    return datetime.datetime.now(ZONA)
+
+
+def hoy() -> datetime.date:
+    return ahora().date()
+
+
+def fecha_mensaje(update: Update) -> datetime.date:
+    """Fecha en Colombia en que la persona mandó el mensaje."""
+    mensaje = update.effective_message
+    if mensaje is not None and mensaje.date is not None:
+        return mensaje.date.astimezone(ZONA).date()
+    return hoy()
+
+
+def nombre_mes(mes: str) -> str:
+    return f"{MESES[int(mes[5:7])]} de {mes[:4]}"
+
+
+async def enviar(context, uid: int, texto: str, **kwargs) -> bool:
+    """Manda un mensaje. Si Telegram falla, lo anota y devuelve False en vez de romper lo demás."""
+    try:
+        await context.bot.send_message(uid, texto, parse_mode=HTML, **kwargs)
+        return True
+    except Exception:
+        log.exception("No pude enviarle un mensaje a %s", uid)
+        return False
+
+
+async def editar(mensaje, texto: str, respaldo: str, **kwargs) -> None:
+    """Cambia un mensaje del bot. Si Telegram falla, intenta con un texto corto y nunca lanza error."""
+    try:
+        await mensaje.edit_text(texto, **kwargs)
+        return
+    except Exception:
+        log.exception("No pude editar el mensaje; pruebo con el texto corto")
+    try:
+        # Se conservan los botones (por ejemplo, los del medio de pago): pueden ser la única forma de elegirlo.
+        await mensaje.edit_text(respaldo, reply_markup=kwargs.get("reply_markup"))
+    except Exception:
+        log.exception("Tampoco pude poner el texto corto")
+
+
+async def contestar(consulta, texto: str | None = None, alerta: bool = False) -> None:
+    """Le quita el "cargando" a un botón. Si el toque es viejo (el bot estaba apagado), Telegram ya no
+    deja contestarlo: se anota y se sigue, para que lo que la persona decidió no se pierda."""
+    try:
+        await consulta.answer(texto, show_alert=alerta)
+    except TelegramError as e:
+        log.warning("No pude contestar el toque de un botón: %s", e)
+
+
+def leer_monto(texto: str, permitir_cero: bool = False) -> float:
+    """'18000', '300.000', '15k', '20mil', '2.5k' o '1,5 mil' -> pesos. Si no es un monto claro, ValueError."""
+    t = texto.lower().replace("$", "").replace(" ", "")
+    multiplicador = 1
+    for sufijo, valor in (("mil", 1000), ("k", 1000)):
+        if t.endswith(sufijo):
+            t, multiplicador = t[: -len(sufijo)], valor
+            break
+    if not re.fullmatch(r"\d+(?:[.,]\d+)*", t):
+        raise ValueError("monto inválido")
+    partes = re.split(r"[.,]", t)
+    if len(partes) == 1:
+        numero = float(t)
+    elif all(len(p) == 3 for p in partes[1:]):
+        numero = float("".join(partes))              # 300.000 o 1.268.800: puntos de miles
+    elif len(partes) == 2 and multiplicador > 1:
+        numero = float(f"{partes[0]}.{partes[1]}")   # 2.5k o 1,5 mil
+    else:
+        raise ValueError("monto ambiguo")            # 2.5 o 1,5 sin "mil": en pesos no hay centavos
+    numero *= multiplicador
+    minimo_ok = numero >= 0 if permitir_cero else numero > 0
+    if not math.isfinite(numero) or not minimo_ok or numero > ia_gemini.MONTO_MAXIMO:
+        raise ValueError("monto fuera de rango")
+    return numero
+
+
+def leer_mes(args: list[str]) -> str:
+    """'' -> mes actual; '11' -> noviembre más reciente; '2 2027' o '2 27' -> febrero de 2027."""
+    actual = hoy()
+    if not args:
+        return f"{actual.year}-{actual.month:02d}"
+    mes = int(args[0])
+    if not 1 <= mes <= 12:
+        raise ValueError("mes fuera de rango")
+    if len(args) > 1:
+        anio = int(args[1])
+        if 0 <= anio < 100:
+            anio += 2000
+        if not 2000 <= anio <= 2100:
+            raise ValueError("año fuera de rango")
+    else:
+        anio = actual.year if mes <= actual.month else actual.year - 1
+    return f"{anio}-{mes:02d}"
+
+
+def es_admin(cuenta_: dict | None) -> bool:
+    return bool(cuenta_) and cuenta_["rol"] == "admin"
+
+
+# ============================================================================ cuentas
+
+async def cuenta(update: Update, context: ContextTypes.DEFAULT_TYPE) -> dict | None:
+    """Devuelve la cuenta activa de quien escribe, o le responde por qué todavía no puede usar el bot."""
+    persona = update.effective_user
+    if persona is None:
+        return None
+    fila = db.usuario(persona.id)
+    if fila and fila["estado"] == "activo":
+        nombre = persona.first_name or fila["nombre"]
+        if nombre and nombre != fila["nombre"]:
+            db.actualizar_nombre(persona.id, nombre)
+            fila["nombre"] = nombre
+        return fila
+    mensaje = update.effective_message
+    if mensaje is not None:
+        if fila is None:
+            await mensaje.reply_text("Hola 👋 Este es un bot privado. Escribe /start para pedir acceso.")
+        elif fila["estado"] == "pendiente":
+            await mensaje.reply_text("Tu solicitud de acceso sigue pendiente. Te aviso apenas la aprueben.")
+    return None  # rechazado: silencio
+
+
+def texto_ayuda(fila: dict) -> str:
+    texto = (
+        f"¡Hola {esc(fila['nombre'])}! Escríbeme o mándame una nota de voz con lo que gastaste "
+        "o recibiste, por ejemplo:\n"
+        "• almuerzo 18 lucas\n"
+        "• uber 12 mil en efectivo\n"
+        "• me pagaron 150 mil por una reunión\n\n"
+        "<b>Comandos</b>\n"
+        "/mes – cómo vas este mes (o /mes 11 para noviembre)\n"
+        "/tope – tus topes del mes; /tope comida 300000 lo cambia\n"
+        "/gastos – tus últimos movimientos\n"
+        "/borrar 12 – borra el movimiento 12\n"
+        "/categorias – las categorías y sus claves\n"
+        "/exportar – todos tus movimientos en Excel\n"
+        "/gasto 15000 comida Almuerzo – registrar sin IA"
+    )
+    if es_admin(fila):
+        texto += ("\n\n<b>Solo tú</b>\n/turno HED 2 – horas a la nómina\n/usuarios – cuentas y solicitudes\n"
+                  "/aprobar ID y /rechazar ID – responder una solicitud")
+    return texto
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    persona = update.effective_user
+    fila = db.usuario(persona.id)
+    if fila and fila["estado"] == "activo":
+        await update.message.reply_text(texto_ayuda(fila), parse_mode=HTML)
+        return
+    if fila and fila["estado"] == "rechazado":
+        return
+
+    nombre = persona.full_name or persona.first_name or "Sin nombre"
+    db.registrar_pendiente(persona.id, nombre)
+    # Primero el administrador. Si Telegram falla, no queda anotado y se intenta con el siguiente /start.
+    aviso = f"solicitud:{persona.id}"
+    avisado = db.hecho(aviso)
+    if not avisado:
+        usuario_tg = f" (@{persona.username})" if persona.username else ""
+        avisado = await enviar(context, ADMIN_ID,
+                               f"🔔 <b>{esc(nombre)}</b>{esc(usuario_tg)} pide acceso al bot.\n"
+                               f"ID de Telegram: <code>{persona.id}</code>\n"
+                               f"Si el botón no responde, escribe /aprobar {persona.id}",
+                               reply_markup=teclado_acceso(persona.id, nombre))
+        if avisado:
+            db.marcar_hecho(aviso)
+    if not avisado:
+        respuesta = "Anoté tu solicitud, pero no pude avisarle al administrador. Escribe /start otra vez en un rato."
+    elif fila:
+        respuesta = "Tu solicitud de acceso sigue pendiente. Te aviso apenas la aprueben."
+    else:
+        respuesta = "¡Hola! Le envié tu solicitud al administrador. Te aviso cuando te dé acceso."
+    await update.message.reply_text(respuesta)
+
+
+def teclado_acceso(telegram_id: int, nombre: str) -> InlineKeyboardMarkup:
+    corto = nombre.split()[0] if nombre.split() else "solicitud"
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(f"✅ Aprobar a {corto}", callback_data=f"acceso:si:{telegram_id}"),
+        InlineKeyboardButton("❌ Rechazar", callback_data=f"acceso:no:{telegram_id}"),
+    ]])
+
+
+async def aplicar_decision(context: ContextTypes.DEFAULT_TYPE, telegram_id: int, aprobar: bool, responder):
+    """Aprueba o rechaza una cuenta. 'responder' escribe la respuesta para el admin."""
+    actual = db.usuario(telegram_id)
+    if actual is None:
+        await responder("No encontré una solicitud con ese ID. Revisa /usuarios.")
+        return
+    if actual["rol"] == "admin":
+        await responder("Esa es la cuenta de administrador: no se aprueba ni se rechaza.")
+        return
+    nombre = esc(actual["nombre"])
+    estado = "activo" if aprobar else "rechazado"
+    if actual["estado"] == estado:
+        await responder(f"La cuenta de <b>{nombre}</b> ya estaba {'aprobada' if aprobar else 'rechazada'}.",
+                        parse_mode=HTML)
+        return
+    fila = db.cambiar_estado(telegram_id, estado)
+    try:
+        await responder(f"✅ Aprobaste a <b>{nombre}</b>. Ya puede usar el bot." if aprobar
+                        else f"❌ Rechazaste a <b>{nombre}</b>.", parse_mode=HTML)
+    except TelegramError:
+        log.exception("La cuenta %s quedó en «%s», pero no pude decírselo al administrador", telegram_id, estado)
+    if aprobar:
+        await enviar(context, telegram_id, "🎉 ¡Ya tienes acceso!\n\n" + texto_ayuda(fila))
+
+
+async def responder_acceso(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    consulta = update.callback_query
+    await contestar(consulta)  # primero, para que el botón deje de cargar pase lo que pase
+    if not es_admin(db.usuario(consulta.from_user.id)):
+        return  # estos botones solo le llegan al admin; si otro los toca, no pasa nada
+    try:
+        _, decision, telegram_id = consulta.data.split(":")
+        telegram_id = int(telegram_id)
+    except ValueError:
+        return
+    await aplicar_decision(context, telegram_id, decision == "si", consulta.edit_message_text)
+
+
+async def decidir_por_comando(update: Update, context: ContextTypes.DEFAULT_TYPE, aprobar: bool):
+    """/aprobar 123456789 y /rechazar 123456789: lo mismo que los botones, escrito."""
+    fila = await cuenta(update, context)
+    if not es_admin(fila):
+        return
+    try:
+        telegram_id = int(context.args[0])
+    except (IndexError, ValueError):
+        comando = "aprobar" if aprobar else "rechazar"
+        await update.message.reply_text(f"⚠️ Uso: /{comando} <ID de Telegram>. Los ID salen en /usuarios.")
+        return
+    await aplicar_decision(context, telegram_id, aprobar, update.message.reply_text)
+
+
+async def aprobar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await decidir_por_comando(update, context, True)
+
+
+async def rechazar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await decidir_por_comando(update, context, False)
+
+
+async def ver_usuarios(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    fila = await cuenta(update, context)
+    if not es_admin(fila):
+        return
+    iconos = {"activo": "✅", "pendiente": "⏳", "rechazado": "❌"}
+    lineas = ["👥 <b>Cuentas del bot</b>"]
+    for u in db.usuarios():
+        rol = " (admin)" if u["rol"] == "admin" else ""
+        lineas.append(f"{iconos[u['estado']]} {esc(u['nombre'])}{rol} · <code>{u['telegram_id']}</code> · {u['estado']}")
+    await update.message.reply_text("\n".join(lineas), parse_mode=HTML)
+    for u in db.usuarios("pendiente"):
+        await update.message.reply_text(f"⏳ {esc(u['nombre'])} está esperando respuesta. "
+                                        f"También puedes escribir /aprobar {u['telegram_id']}", parse_mode=HTML,
+                                        reply_markup=teclado_acceso(u["telegram_id"], u["nombre"]))
+
+
+# ============================================================================ registrar movimientos
+
+def teclado_medio(mov_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("💳 Tarjeta", callback_data=f"medio:{mov_id}:tarjeta"),
+        InlineKeyboardButton("🏦 Débito", callback_data=f"medio:{mov_id}:debito"),
+        InlineKeyboardButton("💵 Efectivo", callback_data=f"medio:{mov_id}:efectivo"),
+    ]])
+
+
+async def revisar_tope(context: ContextTypes.DEFAULT_TYPE, uid: int, categoria: str, mes: str) -> list[str]:
+    """Línea con cómo va el tope de la categoría y, una sola vez por mes, dos alertas: al llegar al 80 % y
+    al pasarse. Gastar justo lo planeado (un pago fijo, como el de la casa) no es una alarma."""
+    nombre = cats.nombre(categoria)
+    if mes == db.mes_de(hoy()):
+        db.preparar_mes(uid, mes)  # por si el día 1 el bot estaba apagado y no trajo los topes
+    limite = db.tope(uid, mes, categoria)
+    gastado = db.gastado(uid, mes, categoria)
+    if limite is None:
+        if db.tiene_topes(uid, mes):
+            return [f"ℹ️ {esc(nombre)} no tiene tope en {nombre_mes(mes)}: queda como gasto fuera del plan."]
+        return []
+    pct = gastado / limite * 100 if limite else 100.0
+    if gastado > limite and not db.alerta_enviada(uid, mes, categoria, 100):
+        texto = (f"🚨 <b>Pasaste el tope de {esc(nombre)}</b> en {nombre_mes(mes)}.\n"
+                 f"Llevas {pesos(gastado)} y el tope era {pesos(limite)}.")
+        if await enviar(context, uid, texto):  # se anota solo si de verdad llegó
+            db.marcar_alerta(uid, mes, categoria, 100)
+            db.marcar_alerta(uid, mes, categoria, 80)
+    elif pct >= 80 and gastado < limite and not db.alerta_enviada(uid, mes, categoria, 80):
+        texto = (f"⚠️ <b>Ojo con {esc(nombre)}</b>: vas en {pct:.0f} % del tope de {nombre_mes(mes)}.\n"
+                 f"Te quedan {pesos(limite - gastado)}.")
+        if await enviar(context, uid, texto):
+            db.marcar_alerta(uid, mes, categoria, 80)
+    return [f"🎯 {esc(nombre)}: llevas {pesos(gastado)} de {pesos(limite)} ({pct:.0f} %)."]
+
+
+async def guardar_registro(update: Update, context: ContextTypes.DEFAULT_TYPE, fila: dict, datos: dict, mensaje):
+    fecha = datetime.date.fromisoformat(datos["fecha"])
+    fecha_bonita = fecha.strftime("%d/%m/%Y")
+    descripcion = datos["descripcion"][:MAX_DESCRIPCION]
+
+    if datos["tipo"] == "turno":
+        if not es_admin(fila):
+            await mensaje.edit_text("Las horas de trabajo todavía no están activas para tu cuenta.")
+            return
+        await anotar_turno(mensaje, fecha_bonita, datos["categoria"], float(datos["monto"]), descripcion)
+        return
+
+    uid = fila["telegram_id"]
+    medio = datos.get("medio_pago")
+    mov_id = db.agregar_movimiento(uid, datos["fecha"], datos["tipo"], datos["categoria"], datos["monto"],
+                                   descripcion, medio)
+    # Desde aquí el movimiento YA quedó guardado: pase lo que pase con Telegram, nunca decir que no.
+    respaldo = f"✅ Guardado (ID {mov_id}). No pude mostrar el detalle; míralo con /gastos."
+    try:
+        icono, tipo = ("💸", "Gasto") if datos["tipo"] == "gasto" else ("💵", "Ingreso")
+        lineas = [
+            f"✨ <b>Registrado</b> (ID {mov_id})",
+            f"🗓️ {fecha_bonita}",
+            f"{icono} {tipo} · {esc(cats.nombre(datos['categoria']))}",
+            f"💰 {pesos(datos['monto'])}",
+            f"📝 {esc(descripcion)}",
+        ]
+        if medio:
+            lineas.append(f"💳 Medio de pago: {db.NOMBRE_MEDIO[medio]}")
+        if datos["monto"] < 1000:
+            lineas.append(f"\n⚠️ El monto parece muy bajo. Si querías decir miles, bórralo con /borrar {mov_id} "
+                          "y escríbelo de nuevo.")
+        if datos["tipo"] == "gasto":
+            extra = await revisar_tope(context, uid, datos["categoria"], db.mes_de(datos["fecha"]))
+            if extra:
+                lineas.append("")
+                lineas.extend(extra)
+
+        teclado = None
+        if datos["tipo"] == "gasto" and not medio:
+            lineas.append(f"\n{PREGUNTA_MEDIO}")
+            teclado = teclado_medio(mov_id)
+    except Exception:
+        log.exception("Guardé el movimiento %s, pero falló el resumen", mov_id)
+        await editar(mensaje, respaldo, respaldo)
+        return
+    await editar(mensaje, "\n".join(lineas), respaldo, parse_mode=HTML, reply_markup=teclado)
+
+
+async def responder_medio(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    consulta = update.callback_query
+    try:
+        _, mov_id, medio = consulta.data.split(":")
+        mov_id = int(mov_id)
+    except ValueError:
+        await contestar(consulta)
+        return
+    try:
+        fila = db.usuario(consulta.from_user.id)
+        guardado = bool(fila) and fila["estado"] == "activo" and db.fijar_medio(fila["telegram_id"], mov_id, medio)
+    except Exception:
+        log.exception("No pude guardar el medio de pago del movimiento %s", mov_id)
+        await contestar(consulta, "No pude guardar el medio de pago. Intenta de nuevo.", alerta=True)
+        return
+    if not guardado:
+        await contestar(consulta, "No encontré ese movimiento entre los tuyos.", alerta=True)
+        return
+    nombre = db.NOMBRE_MEDIO[medio]
+    await contestar(consulta, f"Listo: {nombre}")
+    if consulta.message is None or not getattr(consulta.message, "text_html", None):
+        return
+    texto = consulta.message.text_html
+    linea = f"💳 Medio de pago: {nombre}"
+    texto = texto.replace(PREGUNTA_MEDIO, linea) if PREGUNTA_MEDIO in texto else f"{texto}\n{linea}"
+    try:
+        await consulta.edit_message_text(texto, parse_mode=HTML)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():  # doble toque: el mensaje ya estaba así
+            raise
+
+
+async def procesar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    texto = update.message.text
+    if texto.lower().strip(" !¡?¿.") in SALUDOS:
+        await update.message.reply_text(f"¡Hola {fila['nombre']}! 👋 Estoy activo y listo para registrar tus movimientos.")
+        return
+    espera = await update.message.reply_text("🧠 Analizando tu mensaje...")
+    try:
+        datos = await ia_gemini.interpretar_texto(texto, hoy=fecha_mensaje(update), turnos=es_admin(fila))
+        await guardar_registro(update, context, fila, datos, espera)
+    except ia_gemini.IAError as e:
+        await espera.edit_text(f"❌ {e}")
+    except Exception:
+        log.exception("Error procesando un texto")
+        await espera.edit_text("❌ No pude guardar el registro. Intenta de nuevo en un momento.")
+
+
+async def procesar_audio(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    espera = await update.message.reply_text("🎧 Escuchando tu nota de voz...")
+    try:
+        archivo = await context.bot.get_file(update.message.voice.file_id)
+        audio = await archivo.download_as_bytearray()
+        tipo_audio = update.message.voice.mime_type or "audio/ogg"
+        datos = await ia_gemini.interpretar_audio(bytes(audio), tipo_audio, hoy=fecha_mensaje(update),
+                                                  turnos=es_admin(fila))
+    except ia_gemini.IAError as e:
+        await espera.edit_text(f"❌ {e}")
+        return
+    except Exception:
+        log.exception("Error procesando un audio")
+        await espera.edit_text("❌ Hubo un error procesando el audio.")
+        return
+
+    dicho = datos["transcripcion"]
+    if len(dicho) > MAX_TRANSCRIPCION:
+        dicho = dicho[:MAX_TRANSCRIPCION] + "…"
+    await editar(espera, f"🗣️ Entendí: '{dicho}'", "🗣️ Entendí tu nota de voz.")
+    resultado = await update.message.reply_text("🧠 Registrando...")
+    try:
+        await guardar_registro(update, context, fila, datos, resultado)
+    except Exception:
+        log.exception("Error guardando un audio")
+        await resultado.edit_text("❌ Entendí el audio, pero no pude guardarlo. Intenta de nuevo.")
+
+
+async def registrar_gasto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/gasto 15000 comida Almuerzo: registrar sin pasar por Gemini."""
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    try:
+        monto = leer_monto(context.args[0])
+        texto_categoria = context.args[1]
+    except (IndexError, ValueError):
+        await update.message.reply_text("⚠️ Uso: /gasto <monto> <categoría> <descripción>\n"
+                                        "Ejemplo: /gasto 15000 comida Almuerzo")
+        return
+    clave = cats.buscar(texto_categoria, "gasto")
+    if clave is None:
+        await update.message.reply_text(f"No conozco la categoría «{texto_categoria}». Mira /categorias.")
+        return
+    descripcion = " ".join(context.args[2:]).strip() or cats.nombre(clave)
+    datos = {"tipo": "gasto", "categoria": clave, "monto": monto,
+             "descripcion": descripcion[:1].upper() + descripcion[1:],
+             "fecha": fecha_mensaje(update).isoformat(), "medio_pago": None}
+    mensaje = await update.message.reply_text("💾 Guardando...")
+    try:
+        await guardar_registro(update, context, fila, datos, mensaje)
+    except Exception:
+        log.exception("Error guardando un /gasto")
+        await editar(mensaje, "❌ No pude guardar el gasto. Intenta de nuevo en un momento.",
+                     "❌ No pude guardar el gasto.")
+
+
+# ============================================================================ consultas
+
+async def ver_gastos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    movimientos = db.ultimos(fila["telegram_id"], 5)
+    if not movimientos:
+        await update.message.reply_text("Todavía no tienes movimientos registrados.")
+        return
+    lineas = ["📋 <b>Tus últimos 5 movimientos</b>", ""]
+    for m in movimientos:
+        signo = "" if m["tipo"] == "gasto" else "+"
+        medio = f" · {db.NOMBRE_MEDIO[m['medio_pago']]}" if m["medio_pago"] in db.NOMBRE_MEDIO else ""
+        fecha = datetime.date.fromisoformat(str(m["fecha"])[:10]).strftime("%d/%m")
+        lineas.append(f"🔹 ID {m['id']} · {fecha} · {signo}{pesos(m['monto'])} · "
+                      f"{esc(cats.nombre(m['subtipo']))} · {esc(m['descripcion'] or '')}{medio}")
+    lineas.append("\n🗑️ Para borrar uno: /borrar ID")
+    await update.message.reply_text("\n".join(lineas), parse_mode=HTML)
+
+
+async def borrar_gasto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    try:
+        mov_id = int(context.args[0])
+    except (IndexError, ValueError):
+        await update.message.reply_text("⚠️ Escribe el ID así: /borrar 12. Los ves con /gastos.")
+        return
+    borrado = db.borrar_movimiento(fila["telegram_id"], mov_id)
+    if borrado:
+        await update.message.reply_text(
+            f"✅ Borré el movimiento {mov_id}: {pesos(borrado['monto'])} en {cats.nombre(borrado['subtipo'])} "
+            f"({borrado['descripcion'] or 'sin descripción'}).")
+    else:
+        await update.message.reply_text("❌ No encontré un movimiento tuyo con ese ID. Usa /gastos para ver los números.")
+
+
+async def resumen(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    try:
+        mes = leer_mes(context.args)
+    except ValueError:
+        await update.message.reply_text("⚠️ Escribe el número del mes. Ejemplo: /resumen 11")
+        return
+    total = db.total(fila["telegram_id"], mes, "gasto")
+    if not total:
+        await update.message.reply_text(f"📊 En {nombre_mes(mes)} no hay gastos registrados.")
+    else:
+        await update.message.reply_text(f"📊 <b>{nombre_mes(mes).capitalize()}</b>\n💸 Total gastado: {pesos(total)}",
+                                        parse_mode=HTML)
+
+
+def icono_pct(pct: float) -> str:
+    return "✅" if pct < 80 else ("⚠️" if pct <= 100 else "🚨")
+
+
+def reporte_mes(uid: int, mes: str) -> str:
+    ingresos = db.total(uid, mes, "ingreso")
+    gastos = db.total(uid, mes, "gasto")
+    lineas = [f"📊 <b>{nombre_mes(mes).capitalize()}</b>", "",
+              f"💵 Ingresos: {pesos(ingresos)}",
+              f"💸 Gastos: {pesos(gastos)}",
+              f"⚖️ Balance: {pesos(ingresos - gastos)}"]
+    topes = db.topes(uid, mes)
+    por_cat = dict(db.por_categoria(uid, mes, "gasto"))
+    if topes:
+        plan = sum(t["presupuesto"] for t in topes)
+        lineas.append(f"🎯 Plan del mes: {pesos(plan)} · usado {gastos / plan * 100:.0f} %")
+    if not por_cat and not topes:
+        lineas.append("\nNo hay gastos registrados en ese mes.")
+        return "\n".join(lineas)
+
+    lineas.append("\n<b>Por categoría</b>")
+    con_tope = set()
+    for t in topes:
+        con_tope.add(t["categoria"])
+        gastado = por_cat.get(t["categoria"], 0.0)
+        pct = gastado / t["presupuesto"] * 100 if t["presupuesto"] else 0.0
+        lineas.append(f"{icono_pct(pct)} {esc(t['categoria_nombre'])}: {pesos(gastado)} de "
+                      f"{pesos(t['presupuesto'])} ({pct:.0f} %)")
+    sin_tope = [(c, v) for c, v in por_cat.items() if c not in con_tope]
+    for categoria, valor in sorted(sin_tope, key=lambda x: -x[1]):
+        marca = "➕" if topes else "•"
+        detalle = " (sin tope)" if topes else ""
+        lineas.append(f"{marca} {esc(cats.nombre(categoria))}: {pesos(valor)}{detalle}")
+    return "\n".join(lineas)
+
+
+async def consultar_mes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    try:
+        mes = leer_mes(context.args)
+    except ValueError:
+        await update.message.reply_text("⚠️ Usa un número de mes. Ejemplo: /mes 11 o /mes 2 2027")
+        return
+    if mes == db.mes_de(hoy()):
+        db.preparar_mes(fila["telegram_id"], mes)
+    await update.message.reply_text(reporte_mes(fila["telegram_id"], mes), parse_mode=HTML)
+
+
+async def fijar_tope(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/tope muestra los topes del mes; /tope comida 300000 cambia uno; /tope comida 0 lo quita."""
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    uid = fila["telegram_id"]
+    mes = db.mes_de(hoy())
+    db.preparar_mes(uid, mes)  # trae los topes del mes pasado si este mes todavía no se ha preparado
+    if not context.args:
+        topes = db.topes(uid, mes)
+        if not topes:
+            await update.message.reply_text(
+                f"No tienes topes en {nombre_mes(mes)}.\nFíjalos así: /tope comida 300000")
+            return
+        lineas = [f"🎯 <b>Topes de {nombre_mes(mes)}</b>", ""]
+        for t in topes:
+            pct = t["gastado"] / t["presupuesto"] * 100 if t["presupuesto"] else 0.0
+            lineas.append(f"{icono_pct(pct)} {esc(t['categoria_nombre'])}: {pesos(t['gastado'])} de "
+                          f"{pesos(t['presupuesto'])} ({pct:.0f} %)")
+        total_plan = sum(t["presupuesto"] for t in topes)
+        lineas += ["", f"Total: {pesos(total_plan)}",
+                   "Para cambiar uno: /tope comida 300000 · para quitarlo: /tope comida 0"]
+        await update.message.reply_text("\n".join(lineas), parse_mode=HTML)
+        return
+    try:
+        monto = leer_monto(context.args[-1], permitir_cero=True)
+        texto_categoria = " ".join(context.args[:-1])
+        if not texto_categoria:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("⚠️ Uso: /tope <categoría> <monto>\nEjemplo: /tope comida 300000")
+        return
+    clave = cats.buscar(texto_categoria, "gasto")
+    if clave is None:
+        await update.message.reply_text(f"No conozco la categoría «{texto_categoria}». Mira /categorias.")
+        return
+    db.fijar_tope(uid, mes, clave, monto)
+    nombre = cats.nombre(clave)
+    if monto <= 0:
+        await update.message.reply_text(f"🗑️ Quité el tope de {nombre} en {nombre_mes(mes)}.")
+        return
+    gastado = db.gastado(uid, mes, clave)
+    await update.message.reply_text(
+        f"🎯 Tope de {nombre} para {nombre_mes(mes)}: {pesos(monto)}\n"
+        f"Llevas {pesos(gastado)} ({gastado / monto * 100:.0f} %).")
+
+
+async def ver_categorias(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    lineas = ["🏷️ <b>Categorías de gastos</b> (la clave va en /tope y /gasto)", ""]
+    lineas += [f"• {esc(nombre)} – <code>{clave}</code>" for clave, nombre, _ in cats.GASTOS]
+    lineas += ["", "💵 <b>Ingresos</b>", ""]
+    lineas += [f"• {esc(nombre)} – <code>{clave}</code>" for clave, nombre, _ in cats.INGRESOS]
+    await update.message.reply_text("\n".join(lineas), parse_mode=HTML)
+
+
+def crear_excel(filas: list[dict], ruta: str) -> None:
+    """Las fechas y los montos quedan como fechas y números, para ordenar y sumar. Los textos quedan como
+    texto: una descripción que empieza por "=" no se vuelve una fórmula."""
+    libro = Workbook()
+    hoja = libro.active
+    hoja.title = "Movimientos"
+    hoja.append(list(filas[0]))
+    for fila in filas:
+        valores = {k: ILLEGAL_CHARACTERS_RE.sub("", v) if isinstance(v, str) else v for k, v in fila.items()}
+        valores["Fecha"] = datetime.date.fromisoformat(fila["Fecha"]) if fila["Fecha"] else None
+        valores["Medio de pago"] = db.NOMBRE_MEDIO.get(fila["Medio de pago"], "")
+        hoja.append(list(valores.values()))
+        for celda in hoja[hoja.max_row]:
+            if isinstance(celda.value, str):
+                celda.data_type = "s"
+        hoja.cell(hoja.max_row, 2).number_format = "dd/mm/yyyy"
+        hoja.cell(hoja.max_row, 5).number_format = "#,##0"
+    for columna, ancho in zip("ABCDEFG", (7, 12, 10, 28, 14, 42, 15), strict=True):
+        hoja.column_dimensions[columna].width = ancho
+    hoja.freeze_panes = "A2"
+    hoja.auto_filter.ref = hoja.dimensions
+    libro.save(ruta)
+
+
+async def exportar_excel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    espera = await update.message.reply_text("⏳ Generando tu Excel...")
+    ruta = None
+    try:
+        filas = db.para_exportar(fila["telegram_id"])
+        if not filas:
+            await espera.edit_text("Todavía no tienes movimientos para exportar.")
+            return
+        with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+            ruta = tmp.name
+        crear_excel(filas, ruta)
+        nombre = f"Finanzas_{hoy().isoformat()}.xlsx"
+        with open(ruta, "rb") as archivo:
+            await update.message.reply_document(document=archivo, filename=nombre)
+    except Exception:
+        log.exception("Error exportando")
+        await editar(espera, "❌ No pude generar o enviar el Excel. Intenta de nuevo.", "❌ No pude enviar el Excel.")
+        return
+    finally:
+        if ruta and os.path.exists(ruta):
+            os.remove(ruta)
+    try:
+        await espera.delete()
+    except TelegramError as e:  # el Excel ya llegó: no hay que decir que falló
+        log.warning("No pude borrar el «Generando…»: %s", e)
+
+
+# ============================================================================ nómina (solo admin)
+
+_sheets = None
+
+
+def hoja_nomina():
+    """Abre la pestaña Registro_Bot de tu archivo de nómina (se conecta la primera vez que se usa)."""
+    global _sheets
+    if _sheets is None:
+        _sheets = gspread.service_account(filename="credenciales.json")
+    return _sheets.open(NOMBRE_HOJA).worksheet(PESTANA_NOMINA)
+
+
+async def anotar_turno(mensaje, fecha: str, tipo: str, horas: float, detalle: str = "") -> None:
+    """Agrega el turno a la hoja y lo confirma. Si la fila ya quedó escrita, nunca dice que falló."""
+    try:
+        hoja_nomina().append_row([fecha, tipo, horas])
+    except (gspread.SpreadsheetNotFound, gspread.WorksheetNotFound):
+        log.exception("No encontré la hoja de nómina")
+        texto = (f"❌ No encontré la hoja «{NOMBRE_HOJA}» con la pestaña {PESTANA_NOMINA}. Revisa HOJA_NOMINA en el "
+                 ".env y que la hoja esté compartida con el correo de credenciales.json.")
+        await editar(mensaje, texto, "❌ No encontré la hoja de nómina.")
+        return
+    except Exception:
+        log.exception("Error escribiendo un turno")
+        await editar(mensaje, "❌ No pude escribir en Google Sheets. Intenta de nuevo en un rato.",
+                     "❌ No pude escribir en Google Sheets.")
+        return
+    lineas = ["☁️ ¡Anotado en Google Sheets!", "", f"🗓️ Fecha: {fecha}", f"⏱️ {tipo}: {horas:g} horas"]
+    if detalle:
+        lineas.append(f"📝 Detalle: {detalle}")
+    await editar(mensaje, "\n".join(lineas), "☁️ Quedó anotado en Google Sheets.")
+
+
+async def registrar_turno(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/turno HED 2 o /turno SABADO NOCHE 5: horas a la nómina, sin pasar por Gemini."""
+    fila = await cuenta(update, context)
+    if not es_admin(fila):
+        return
+    try:
+        horas = float(context.args[-1].replace(",", "."))
+        tipo = cats.normalizar(" ".join(context.args[:-1])).upper()
+        if tipo not in ia_gemini.TURNOS or not 0 < horas <= ia_gemini.HORAS_MAXIMAS:
+            raise ValueError("turno inválido")
+    except (IndexError, ValueError):
+        await update.message.reply_text("⚠️ Uso: /turno <TIPO> <HORAS>. Ejemplo: /turno HED 2\n"
+                                        f"Tipos: {', '.join(ia_gemini.TURNOS)}")
+        return
+    mensaje = await update.message.reply_text("🔄 Conectando con Google Sheets...")
+    await anotar_turno(mensaje, fecha_mensaje(update).strftime("%d/%m/%Y"), tipo, horas)
+
+
+# ============================================================================ tareas automáticas
+
+async def reporte_mensual(context: ContextTypes.DEFAULT_TYPE):
+    """Día 1, 8:00 a. m.: el reporte del mes que terminó, a cada cuenta activa (una sola vez)."""
+    mes = db.mes_anterior(db.mes_de(hoy()))
+    for u in db.usuarios("activo"):
+        uid = u["telegram_id"]
+        clave = f"reporte:{mes}:{uid}"
+        if not u["reportes"] or db.hecho(clave) or u["creado"][:7] > mes:  # llegó después de ese mes
+            continue
+        try:
+            texto = f"🔔 <b>Tu reporte mensual</b>\n\n{reporte_mes(uid, mes)}"
+        except Exception:
+            log.exception("No pude armar el reporte de %s", uid)
+            continue
+        if await enviar(context, uid, texto):
+            db.marcar_hecho(clave)
+
+
+async def nuevo_mes(context: ContextTypes.DEFAULT_TYPE):
+    """Día 1, 9:00 a. m.: prepara el mes (trae los topes del anterior si hace falta) y los muestra, una vez."""
+    mes = db.mes_de(hoy())
+    for u in db.usuarios("activo"):
+        uid = u["telegram_id"]
+        clave = f"aviso_mes:{mes}:{uid}"
+        if db.hecho(clave):
+            continue
+        try:
+            db.preparar_mes(uid, mes)
+            topes = db.topes(uid, mes)
+            if topes:
+                lineas = [f"🗓️ <b>¡Nuevo mes!</b> Tus topes de {nombre_mes(mes)}:", ""]
+                lineas += [f"• {esc(t['categoria_nombre'])}: {pesos(t['presupuesto'])}" for t in topes]
+                lineas += ["", f"Total: {pesos(sum(t['presupuesto'] for t in topes))}",
+                           "Cámbialos con /tope comida 300000"]
+                texto = "\n".join(lineas)
+            else:
+                texto = ("🗓️ <b>¡Nuevo mes!</b> Todavía no tienes topes.\n"
+                         "Fíjalos así para que te avise si te pasas: /tope comida 300000")
+        except Exception:
+            log.exception("No pude preparar el mes de %s", uid)
+            continue
+        if await enviar(context, uid, texto):
+            db.marcar_hecho(clave)
+
+
+async def ponerse_al_dia(app) -> None:
+    """Si el bot estaba apagado el día 1 a las 8 o a las 9 a. m., manda lo que faltó.
+    Solo del 1 al 3 de cada mes, y nunca dos veces lo mismo (cada envío queda anotado)."""
+    momento = ahora()
+    if momento.day > 3:
+        return
+    contexto = SimpleNamespace(bot=app.bot)
+    if momento.day > 1 or momento.hour >= 8:
+        await reporte_mensual(contexto)
+    if momento.day > 1 or momento.hour >= 9:
+        await nuevo_mes(contexto)
+
+
+async def ponerse_al_dia_luego(context: ContextTypes.DEFAULT_TYPE):
+    """Minuto y medio después de arrancar se revisa otra vez: si el bot prendió segundos antes de las 8
+    o de las 9 del día 1, la tarea de esa hora ya no corre sola este mes."""
+    await ponerse_al_dia(context.application)
+
+
+async def probar_reporte(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/testreporte: el reporte del mes pasado, como llegaría el día 1."""
+    fila = await cuenta(update, context)
+    if not es_admin(fila):
+        return
+    mes = db.mes_anterior(db.mes_de(hoy()))
+    await update.message.reply_text(f"🔔 <b>Tu reporte mensual</b>\n\n{reporte_mes(fila['telegram_id'], mes)}",
+                                    parse_mode=HTML)
+
+
+async def manejar_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    """Lo que nadie más atrapó. Si venía de un mensaje, la persona se entera en vez de quedarse esperando."""
+    error = context.error
+    if isinstance(error, Conflict):
+        log.error("Otro programa está usando el mismo token de Telegram: deja un solo bot prendido "
+                  "(revisa con: pgrep -af bot.py)")
+        return
+    if update is None and isinstance(error, NetworkError):
+        log.warning("Sin conexión con Telegram, sigo intentando: %s", error)
+        return
+    log.error("Error no controlado", exc_info=error)
+    mensaje = getattr(update, "message", None)
+    if mensaje is not None:
+        try:
+            await mensaje.reply_text("⚠️ Algo falló con tu último mensaje. Antes de repetirlo, mira /gastos "
+                                     "por si alcanzó a quedar guardado.")
+        except TelegramError as e:
+            log.warning("Tampoco pude avisarle a la persona: %s", e)
+
+
+async def al_iniciar(app):
+    await app.bot.set_my_commands([
+        BotCommand("mes", "Cómo vas este mes"),
+        BotCommand("tope", "Tus topes del mes"),
+        BotCommand("gastos", "Tus últimos movimientos"),
+        BotCommand("borrar", "Borrar un movimiento por su ID"),
+        BotCommand("categorias", "Las categorías y sus claves"),
+        BotCommand("exportar", "Tus movimientos en Excel"),
+        BotCommand("gasto", "Registrar un gasto sin IA"),
+        BotCommand("start", "Ayuda"),
+    ])
+    try:
+        ARCHIVO_LISTO.write_text(str(os.getpid()))  # para actualizar.sh: "arranqué y hablé con Telegram"
+    except OSError:
+        log.warning("No pude escribir %s", ARCHIVO_LISTO)
+    try:
+        await ponerse_al_dia(app)
+    except Exception:
+        log.exception("No pude ponerme al día con las tareas del día 1")
+
+
+# ============================================================================ encendido
+
+def main():
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("ia_gemini").setLevel(logging.INFO)
+    logging.getLogger("bot").setLevel(logging.INFO)
+    if not TOKEN or not ADMIN_ID:
+        raise SystemExit("Falta TELEGRAM_TOKEN o MI_TELEGRAM_ID en el archivo .env")
+    db.preparar(ADMIN_ID, os.getenv("MI_NOMBRE", "").strip() or "Admin")
+
+    app = ApplicationBuilder().token(TOKEN).post_init(al_iniciar).build()
+    solo_nuevos = filters.UpdateType.MESSAGE & filters.ChatType.PRIVATE  # nada de grupos: tus finanzas son privadas
+    app.add_handler(CommandHandler("start", start, filters=solo_nuevos))
+    app.add_handler(CommandHandler("ayuda", start, filters=solo_nuevos))
+    app.add_handler(CommandHandler("gasto", registrar_gasto, filters=solo_nuevos))
+    app.add_handler(CommandHandler("gastos", ver_gastos, filters=solo_nuevos))
+    app.add_handler(CommandHandler("borrar", borrar_gasto, filters=solo_nuevos))
+    app.add_handler(CommandHandler("resumen", resumen, filters=solo_nuevos))
+    app.add_handler(CommandHandler("mes", consultar_mes, filters=solo_nuevos))
+    app.add_handler(CommandHandler("tope", fijar_tope, filters=solo_nuevos))
+    app.add_handler(CommandHandler("categorias", ver_categorias, filters=solo_nuevos))
+    app.add_handler(CommandHandler("exportar", exportar_excel, filters=solo_nuevos))
+    app.add_handler(CommandHandler("turno", registrar_turno, filters=solo_nuevos))
+    app.add_handler(CommandHandler("usuarios", ver_usuarios, filters=solo_nuevos))
+    app.add_handler(CommandHandler("aprobar", aprobar, filters=solo_nuevos))
+    app.add_handler(CommandHandler("rechazar", rechazar, filters=solo_nuevos))
+    app.add_handler(CommandHandler("testreporte", probar_reporte, filters=solo_nuevos))
+    app.add_handler(CallbackQueryHandler(responder_acceso, pattern=r"^acceso:"))
+    app.add_handler(CallbackQueryHandler(responder_medio, pattern=r"^medio:"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & solo_nuevos, procesar_texto))
+    app.add_handler(MessageHandler(filters.VOICE & solo_nuevos, procesar_audio))
+    app.add_error_handler(manejar_error)
+
+    # Si el bot está ocupado justo a esa hora, la tarea igual corre dentro de la hora siguiente.
+    tolerancia = {"misfire_grace_time": 3600, "coalesce": True}
+    app.job_queue.run_monthly(reporte_mensual, when=datetime.time(8, 0, tzinfo=ZONA), day=1, job_kwargs=tolerancia)
+    app.job_queue.run_monthly(nuevo_mes, when=datetime.time(9, 0, tzinfo=ZONA), day=1, job_kwargs=tolerancia)
+    app.job_queue.run_once(ponerse_al_dia_luego, when=90)
+
+    log.info("¡Bot v2 encendido y escuchando a Telegram!")
+    # Pedir todos los tipos de actualización: Telegram recuerda la última lista que se le pidió,
+    # y si alguna vez quedó sin los botones (callback_query), estos se quedan cargando.
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,48 @@
+# Lista de lo permitido: todo lo que no esté nombrado aquí abajo se queda por fuera, para que
+# nunca se suba un secreto (.env, credenciales.json) ni tus datos (finanzas.db, Excel, notas de voz).
+# Si creas un archivo o una carpeta nueva en la raíz y git no la ve, agrégala aquí con !/nombre
+/*
+!/.gitignore
+!/.gitattributes
+!/.env.ejemplo
+!/README.md
+!/CLAUDE.md
+!/requirements.txt
+!/actualizar.sh
+!/*.py
+!/pruebas/
+!/servicios/
+!/docs/
+!/.github/
+
+# Aunque estén en una carpeta permitida, esto nunca se sube
+.env
+.env.*
+!/.env.ejemplo
+*.db
+*.db-*
+*.db.*
+*.sqlite*
+*.json
+*.xlsx
+*.ogg
+*.oga
+*.mp3
+*.save
+*.swp
+*~
+*.conf
+*.pem
+*.key
+deploy_key*
+id_rsa*
+id_ed25519*
+id_ecdsa*
+__pycache__/
+*.pyc
+
+# Copias viejas que se quedan solo en la Pi
+/*_v1.py
+/init_db.py
+/bot_original.py
+/migrar_v2.py

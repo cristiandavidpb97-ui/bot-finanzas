@@ -1,0 +1,10 @@
+# Librerías del bot, con versiones fijas para que en todas partes corra lo mismo que se probó.
+#   ./venv/bin/python -m pip install -r requirements.txt
+# Si cambias una versión aquí, actualizar.sh la instala y, si algo sale mal, devuelve la anterior.
+python-telegram-bot[job-queue]==22.6
+google-genai==3.7.0
+pydantic>=2,<3
+gspread==6.2.1
+openpyxl==3.1.5
+python-dotenv==1.2.4
+tzdata==2026.6; sys_platform == "win32"

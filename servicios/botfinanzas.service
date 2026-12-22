@@ -1,0 +1,19 @@
+[Unit]
+Description=Bot de finanzas personales (Telegram)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# TU_USUARIO se reemplaza al instalarlo (docs/instalacion.md)
+User=TU_USUARIO
+WorkingDirectory=/home/TU_USUARIO/bot_finanzas
+ExecStart=/home/TU_USUARIO/bot_finanzas/venv/bin/python bot.py
+# Si el bot se cae, systemd lo vuelve a prender a los 10 segundos
+Restart=always
+RestartSec=10
+# Para que los mensajes del bot salgan enseguida en journalctl
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

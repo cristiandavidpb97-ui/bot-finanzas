@@ -1,0 +1,4 @@
+# Finales de línea de Linux en todo, aunque edites desde Windows (si no, los scripts no corren en la Pi)
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf

@@ -1,0 +1,12 @@
+# Copia este archivo a ~/.config/backup_finanzas.conf y protégelo:
+#   cp servicios/backup_finanzas.conf.ejemplo ~/.config/backup_finanzas.conf
+#   chmod 600 ~/.config/backup_finanzas.conf
+#
+# Token del bot (el mismo de tu .env) y tu chat_id de Telegram.
+# Si los dejas vacíos, el respaldo funciona igual pero no te avisa.
+TG_TOKEN=""
+TG_CHAT_ID=""
+
+# Opcional, para más adelante: URL de ping de Healthchecks.io.
+# Si el respaldo deja de llegar (por ejemplo, la Pi se apagó), te avisa.
+HC_URL=""
