@@ -1,6 +1,6 @@
 # Plan de la etapa 2
 
-**Estado:** por aprobar; ninguna fase empezada. Al terminar cada una se anota aquí.
+**Estado:** aprobado; ninguna fase empezada. Al terminar cada una se anota aquí.
 
 El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcular la factura de la tarjeta. El dashboard, que es otro proyecto, lee el resultado en tres vistas. Los montos, fechas, días de corte y tasas de los ejemplos son inventados.
 
@@ -112,12 +112,12 @@ Mandas el Excel por Telegram, ves el resumen y solo se guarda si confirmas.
 - **Orden de las preguntas**, en el mismo mensaje: plan, si está completo, medio de pago y cuotas. El plan va primero para que la del medio te recuerde con qué lo habías planeado. Lo que digas al registrar no se pregunta.
 - Muestra máximo 3 opciones: las de la misma categoría y fecha cercana (en los semanales, sus 7 días), las de nombre parecido y las que dejaste en «Faltan compras».
 - «Ya está completo» o «Faltan compras» solo sale si no es semanal y llevas menos de lo planeado. Si no contestas, sigue abierto.
-- Un semanal se cierra al llegar al presupuesto, al terminar sus 7 días con alguna compra, o si tocas «Ya está completo».
+- Un semanal se cierra al llegar al presupuesto, al terminar sus 7 días con alguna compra, o si tocas «Ya está completo». Si vuelves a comprar dentro de esos 7 días, te lo sigue ofreciendo: así se ve que te pasaste, en vez de quedar como gasto fuera del plan.
 - `/unir 46 12` corrige una unión y `/unir 46 0` la suelta.
 
 **Base:** nada nuevo; empieza a usar `plan_id`.
 
-**Pruebas:** unir, corregir, soltar y borrar; una semana con varias compras; un viaje en dos compras; una compra en un día que ninguna semana cubre; no unir lo ajeno; y que una falla al buscar en el plan no diga «no pude guardar».
+**Pruebas:** unir, corregir, soltar y borrar; una semana con varias compras; otra compra de una semana ya cerrada, dentro de sus 7 días; un viaje en dos compras; una compra en un día que ninguna semana cubre; no unir lo ajeno; y que una falla al buscar en el plan no diga «no pude guardar».
 
 **Riesgo:** que pregunte de más. En el peor caso son 4 toques por gasto.
 
@@ -141,17 +141,25 @@ Desde aquí `/plan` dice si vas ahorrando o en déficit:
 📋 Diciembre de 2026 · 12 hechos de 30
 En lo planeado: ahorras $38.000 ($905.000 − $867.000)
 Fuera del plan: −$65.000
-A medias: −$20.000
-📉 Total: déficit de $47.000
+📉 Total: déficit de $27.000
+
+En curso: $20.000 de $45.000
 ```
 
-El total es lo planeado de lo ya hecho menos todo lo gastado, igual que en el Excel y en el Inicio del dashboard. «A medias» son las compras de planeados que no has terminado.
+Así se calcula cada mes:
+
+- Cada planeado terminado aporta su diferencia (presupuesto − gastado) una sola vez, en el mes de su última compra.
+- Los de «No lo haré» la aportan en el mes en que estaban planeados.
+- A eso se le restan los gastos fuera del plan de ese mes.
+- Lo que va a medias sale aparte, en «En curso», y no suma ni resta.
+
+**Antes de instalarla:** el dashboard hoy hace otra cuenta. Se corrige en su repositorio, no aquí.
 
 **Base:** aparece `v_plan`.
 
-**Pruebas:** dos candidatos iguales quedan como dudosos; un gasto no se une dos veces; tocar dos veces no repite nada; el total cumple la fórmula; los cuatro estados de `v_plan`.
+**Pruebas:** dos candidatos iguales quedan como dudosos; un gasto no se une dos veces; tocar dos veces no repite nada; los cuatro estados de `v_plan`; algo planeado para diciembre y comprado en enero cuenta solo en enero; «No lo haré» cuenta en su mes; lo que va a medias no cambia el total.
 
-**Riesgo:** el dashboard lee `v_plan` apenas instalas esta fase, así que une los atrasados ese mismo día. Y si algo planeado para diciembre lo compras en enero, diciembre muestra ahorro y enero déficit.
+**Riesgo:** el dashboard lee `v_plan` apenas instalas esta fase, así que une los atrasados ese mismo día.
 
 ## Fase 6. `/tarjeta`
 
@@ -191,7 +199,7 @@ y 2 sin confirmar cuotas cuentan como 1.
 ## Fase 7. Fechas clave
 
 ```
-📅 Hoy esperas: Quincena · $2.000.000
+📅 Hoy esperas: Sueldo · $2.000.000
 [Ya llegó]
 
 (al tocarlo)
@@ -203,10 +211,12 @@ y 2 sin confirmar cuotas cuentan como 1.
 - «Ya llegó» registra el ingreso. Si ya lo habías escrito, lo une en vez de repetirlo. Otro valor se escribe así: `/fechas 3 1950000`.
 - El pago de la tarjeta nunca se guarda como gasto: «pagué la tarjeta 770 mil» marca ese pago. Su «esperado» es el que calcula el bot.
 - Lee la hoja «Fechas clave», con títulos en la fila 1: Fecha, Qué, Esperado, Real y Hecho. Hay que mandar el Excel otra vez.
+- En «Qué», los ingresos empiezan por «Te pagan:» y los pagos por «Pagar factura de la tarjeta». Lo demás sale en «no entendí».
+- La categoría del ingreso sale del texto (sueldo, prima, cesantías). Si no es clara, te la pregunta.
 
 **Base:** tabla `fechas_clave` y vista `v_fechas_clave`.
 
-**Pruebas:** llegó igual, llegó otro valor, ya estaba registrado, borrar el ingreso, importar otra vez sin perder lo real, el aviso no se repite, y un pago nunca aparece como gasto.
+**Pruebas:** ingresos, pagos y textos que no son ninguno de los dos, un ingreso sin categoría clara, llegó igual, llegó otro valor, ya estaba registrado, borrar el ingreso, importar otra vez sin perder lo real, el aviso no se repite, y un pago nunca aparece como gasto.
 
 **Riesgo:** si el Excel no guardó el resultado de sus fórmulas, «Esperado» llega vacío. El bot te pide abrirlo, guardarlo y mandarlo otra vez.
 
@@ -226,7 +236,7 @@ y 2 sin confirmar cuotas cuentan como 1.
 
 Todas las vistas llevan `usuario_id`. `v_movimientos` no cambia.
 
-- **`v_plan`:** id, fecha, mes, concepto, categoria, categoria_nombre, presupuesto, medio_pago, hecho (1 o 0), gastado (NULL si no está hecho), diferencia (presupuesto − gastado), estado (pendiente, ahorrado, justo, deficit), se_paga_el (NULL si no es con tarjeta), nota. Cuando está hecho, `medio_pago` y `se_paga_el` son los reales.
+- **`v_plan`:** id, fecha, mes, concepto, categoria, categoria_nombre, presupuesto, medio_pago, hecho (1 o 0), gastado (NULL si no está hecho), diferencia (presupuesto − gastado), estado (pendiente, ahorrado, justo, deficit), se_paga_el (NULL si no es con tarjeta), nota. Cuando está hecho, `medio_pago` y `se_paga_el` son los reales. Cuenta en el mes de su última compra (`plan_id` y `mes` en `v_movimientos`); si no tiene compras, en su propio `mes`.
 - **`v_tarjeta`**, una fila por factura: fecha_pago, corte_desde, corte_hasta, saldo_previo (el que escribes más las cuotas siguientes de compras ya registradas), compras (la primera cuota de lo comprado en ese corte), pendientes_plan (0 si ya cerró), total_estimado, intereses (ya están dentro del total).
 - **`v_fechas_clave`:** id, fecha, tipo (ingreso, pago_tarjeta), descripcion, esperado, real (NULL mientras no pase), hecho (1 o 0).
 
