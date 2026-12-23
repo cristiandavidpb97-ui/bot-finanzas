@@ -1,0 +1,248 @@
+# Plan de la etapa 2
+
+**Estado:** por aprobar; ninguna fase empezada. Al terminar cada una se anota aquí.
+
+El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcular la factura de la tarjeta. El dashboard, que es otro proyecto, lee el resultado en tres vistas. Los montos, fechas, días de corte y tasas de los ejemplos son inventados.
+
+## Reglas para todas las fases
+
+- Cada fase es un pull request que se instala solo y deja algo útil. Los commits llevan el autor del último commit de `main` y a Claude como coautor.
+- **La unión se guarda solo en el gasto** (`plan_id`). «Hecho» y «gastado» se calculan de ahí: si borras el gasto, lo planeado vuelve a pendiente, incluso con la 1.3.
+- **La base solo agrega:** en total, 4 tablas, 3 columnas y 3 vistas para el dashboard. Una prueba hace lo mismo que haría la 1.3 (rehace sus dos vistas, registra y borra) y revisa que todo siga funcionando.
+- **Las vistas del dashboard leen solo tablas**, nunca otra vista. Así no se dañan si el código vuelve a una versión anterior.
+- **`VERSION` de `db.py` sigue en 2.** Si sube, el bot cree que la base es de la versión 1 y no arranca.
+- **«Hoy» es la fecha de Colombia**, también en las vistas: `date('now', '-5 hours')`. Las pruebas fijan el día.
+- **Meses:** en `/plan` y `/tarjeta`, «1» es el enero más cercano. `/mes` y `/tasa` miran hacia atrás: en diciembre, `/mes 1` es el enero que ya pasó.
+
+## Fase 1. Pagar la tarjeta no es un gasto
+
+Hoy «pagué la tarjeta» puede guardarse en «otros»: se cuenta dos veces y gasta ese tope. El bot lo reconocerá y no lo guardará. También se corrige la ayuda de «otros», que hoy incluye «pagos de créditos».
+
+```
+💳 Pago de tarjeta · $770.000
+No lo guardé como gasto: tus compras ya están una por una.
+[Es un gasto normal, guárdalo]
+```
+
+**Base:** nada.
+
+**Pruebas:** «pagué la tarjeta» no se guarda; «pagué con la tarjeta», «seguro de la tarjeta» y «cuota del préstamo» sí; `/gasto` también pregunta; tocar el botón dos veces guarda una sola vez.
+
+**Riesgo:** que Gemini confunda esas frases. Cambian sus instrucciones, así que va con `probar_ia.py`.
+
+## Fase 2. Crédito y cuotas
+
+El botón «Tarjeta» pasa a decir «Crédito»; en la base sigue siendo `tarjeta`. Al tocarlo, el mismo mensaje pregunta las cuotas:
+
+```
+✨ Registrado (ID 45) · Compras · $300.000
+💳 Crédito. ¿A cuántas cuotas?
+[1] [2] [3] [6]
+[12] [24] [36] [Otro]
+
+(al tocar 3)
+💳 3 cuotas de unos $104.000
+Pagarás cerca de $12.471 de intereses (28 % E.A.)
+```
+
+- «A 3 cuotas» ya quiere decir crédito y no pregunta. «Con la tarjeta» pregunta solo las cuotas.
+- `/cuotas 45 3` lo corrige y `/cuotas 45 3 sin interes` sirve para las promociones. «Otro» te muestra cómo escribirlo.
+- Si no contestas, cuenta como 1 cuota y `/tarjeta` avisa que falta confirmarla.
+- Cada cuota es un abono igual a capital más el interés sobre lo que falta por pagar. A 1 cuota no hay interés.
+- Los topes, `/mes` y `v_movimientos` siguen contando la compra completa el día que la hiciste. Las cuotas y los intereses solo cambian la factura.
+
+**La tasa.** El día 1, después del resumen y de los topes, el bot pregunta:
+
+```
+💳 ¿Qué tasa tiene tu tarjeta este mes? La última fue 28 % E.A.
+[Sigue igual] [Cambió]
+```
+
+- «Sigue igual» guarda la misma para este mes. «Cambió» te pide escribirla con `/tasa 29,1`, con coma o punto. No acepta 2,1 (esa es la mensual) ni 291 (falta la coma).
+- `/tasa` muestra la actual y las anteriores. `/tasa 29,1 12` pone la de diciembre.
+- Cada compra usa la tasa del mes en que la hiciste, hasta la última cuota. Si ese mes no tiene, usa la última anterior. Si no hay ninguna, te la pide.
+- Pregunta una sola vez al mes. Si el bot estaba apagado, lo hace al prender, del 1 al 3, como con los topes.
+- Solo les pregunta a quienes tienen la tarjeta configurada, ya escribieron una tasa o tienen compras a más de una cuota.
+
+**Base:** columnas `cuotas` y `sin_interes` en `transacciones`, y tabla `tasas`, con una por persona y mes. Guarda también la tasa mensual ya calculada, porque no todos los SQLite saben sacar raíces.
+
+**Pruebas:** $300.000 a 3 cuotas al 28 % dan $106.235, $104.157 y $102.078; dos compras de meses distintos con tasas distintas; un mes sin tasa; 1 cuota y «sin interes» no cobran intereses; «Sigue igual» no pregunta otra vez; nadie cambia las cuotas de otro.
+
+**Riesgo:** que «pagué la cuota del celular» se entienda como compra a cuotas; aquí también cambian las instrucciones de Gemini, y esa frase entra en `probar_ia.py`. Además, el banco cuenta los días exactos: los intereses pueden variar un poco.
+
+## Fase 3. Importar el plan y ver `/plan`
+
+Mandas el Excel por Telegram, ves el resumen y solo se guarda si confirmas.
+
+```
+📥 Leí 40 gastos · $4.850.000 · del 1 dic al 31 ene
+🔁 12 semanales · 🆕 40 nuevos
+⚠️ No entendí la fila 23: no tiene fecha
+🎯 Comida, enero: el plan suma $480.000 y el tope es $400.000
+[✅ Guardar] [❌ Cancelar]
+```
+
+- Lee la hoja «Control», con títulos en la fila 9: Fecha, Concepto, Presupuesto, Medio de pago, Categoría y Nota.
+- «Comida esencial» es comida. Una categoría desconocida sale en «no entendí»; no cae en «otros».
+- **Semanal** es el concepto que termina en «(semana)», y cubre 7 días desde su fecha.
+- **Topes:** no los cambia. Mira solo las categorías que el plan trae ese mes, y avisa solo si el plan pasa el tope.
+- **Importar otra vez** no duplica ni suelta nada: reconoce cada gasto por fecha y concepto. Lo que corregiste en el bot manda sobre el Excel. Lo que quitaste del Excel sale del plan, salvo que tenga gastos unidos.
+- `/plan` muestra por ahora solo lo pendiente, con su número. El ahorro llega en la fase 5: sin gastos unidos diría que todo está fuera del plan.
+- Dos mensajes de hoy llaman «plan» a los topes. Pasan a decir «topes».
+
+**Base:** tabla `plan` y una vista interna, `plan_detalle`. `v_plan` todavía no existe.
+
+**Pruebas:** con un Excel inventado: importar dos veces, cancelar, categoría desconocida, archivo equivocado, topes sin cambios y que nadie vea el plan de otro.
+
+**Riesgo:** si cambias la fecha y el nombre a la vez, parecerá otro gasto. El resumen te lo muestra antes de guardar.
+
+## Fase 4. Unir al registrar
+
+```
+✨ Registrado (ID 46) · Salud y droguería · $35.000
+🔗 ¿Es de tu plan?
+[12 · Droguería · 28 dic · $60.000]
+[No está en el plan]
+
+(al tocar Droguería)
+🔗 Droguería: van $35.000 de $60.000
+[Ya está completo] [Faltan compras]
+```
+
+- **Orden de las preguntas**, en el mismo mensaje: plan, si está completo, medio de pago y cuotas. El plan va primero para que la del medio te recuerde con qué lo habías planeado. Lo que digas al registrar no se pregunta.
+- Muestra máximo 3 opciones: las de la misma categoría y fecha cercana (en los semanales, sus 7 días), las de nombre parecido y las que dejaste en «Faltan compras».
+- «Ya está completo» o «Faltan compras» solo sale si no es semanal y llevas menos de lo planeado. Si no contestas, sigue abierto.
+- Un semanal se cierra al llegar al presupuesto, al terminar sus 7 días con alguna compra, o si tocas «Ya está completo».
+- `/unir 46 12` corrige una unión y `/unir 46 0` la suelta.
+
+**Base:** nada nuevo; empieza a usar `plan_id`.
+
+**Pruebas:** unir, corregir, soltar y borrar; una semana con varias compras; un viaje en dos compras; una compra en un día que ninguna semana cubre; no unir lo ajeno; y que una falla al buscar en el plan no diga «no pude guardar».
+
+**Riesgo:** que pregunte de más. En el peor caso son 4 toques por gasto.
+
+## Fase 5. Ponerse al día y ver el ahorro
+
+```
+🔗 10 gastos del plan ya pasaron. Encontré pareja para 8:
+1. Mercado (semana), 7 dic: ID 31 y 36 · $113.500 de $120.000
+2. Internet: ID 28 · $80.000 de $80.000
+…
+[Unir los 8] [Quitar alguno] [Ahora no]
+```
+
+- Los que unes en grupo quedan completos, para no preguntarte uno por uno. Los dudosos no entran en el grupo.
+- Los que sobran salen de a uno: `[Ya lo pagué] [Moverlo] [No lo haré]`. Nada se cierra solo.
+- «No lo haré» cuenta como gastado $0 y ahorrado, en una línea aparte.
+
+Desde aquí `/plan` dice si vas ahorrando o en déficit:
+
+```
+📋 Diciembre de 2026 · 12 hechos de 30
+En lo planeado: ahorras $38.000 ($905.000 − $867.000)
+Fuera del plan: −$65.000
+A medias: −$20.000
+📉 Total: déficit de $47.000
+```
+
+El total es lo planeado de lo ya hecho menos todo lo gastado, igual que en el Excel y en el Inicio del dashboard. «A medias» son las compras de planeados que no has terminado.
+
+**Base:** aparece `v_plan`.
+
+**Pruebas:** dos candidatos iguales quedan como dudosos; un gasto no se une dos veces; tocar dos veces no repite nada; el total cumple la fórmula; los cuatro estados de `v_plan`.
+
+**Riesgo:** el dashboard lee `v_plan` apenas instalas esta fase, así que une los atrasados ese mismo día. Y si algo planeado para diciembre lo compras en enero, diciembre muestra ahorro y enero déficit.
+
+## Fase 6. `/tarjeta`
+
+Va después de unir: si no, una compra sin unir contaría como compra y como pendiente.
+
+```
+💳 Se paga el 10 de enero · ya cerró
+Tu saldo: $350.000
+Compras: $326.235
+Total: $676.235 · de eso, $6.235 son intereses
+
+💳 Se paga el 10 de febrero · compras del 21 dic al 20 ene
+Tu saldo: $180.000
+Cuotas de compras anteriores: $104.157
+Compras: $212.000
+Pendientes del plan: $638.000
+Total: $1.134.157 · de eso, $4.157 son intereses
+
+⚠️ 4 gastos sin medio de pago ($62.000) no están sumados,
+y 2 sin confirmar cuotas cuentan como 1.
+[Completarlos]
+```
+
+- `/tarjeta corte 20 pago 10`: los días de cada persona. Lo comprado hasta el corte se paga en el siguiente día de pago; lo del día después, un mes más tarde. Si un mes no tiene ese día, usa el último.
+- `/tarjeta desde 21/12`: el primer día de compras que suma el bot. Todo lo anterior va en tus saldos. Si no lo escribes, es el día después del último corte.
+- `/tarjeta saldo 180000 2`: lo que llega en la factura de febrero y no está en el bot, como cuotas viejas y seguro. Hay un saldo por factura, y con 0 se quita.
+- «Completarlos» pregunta el medio y las cuotas, uno por uno, y solo desde la fecha de `/tarjeta desde`. Incluye los planeados sin medio.
+- Lo planeado con tarjeta se supone a 1 cuota. Si la factura ya cerró, los pendientes son 0.
+- Si la tasa es de un mes anterior, dice de cuál. El resumen del día 1 dice cuántos intereses llegan en la próxima factura.
+
+**Base:** tabla `saldos_tarjeta`, columna `tarjeta_desde` en `usuarios` y vista `v_tarjeta`. Se llenan `corte_tarjeta` y `pago_tarjeta`.
+
+**Pruebas:** el día del corte y el siguiente; cambio de año; cortes 29, 30 y 31 en febrero; corte 5 con pago 25; dos personas con días distintos; una factura cerrada; una compra a 3 cuotas repartida en 3 facturas; nada anterior a la fecha se suma.
+
+**Riesgo:** el banco puede anotar una compra un día después y pasarla a la otra factura. Un planeado atrasado cuya factura ya cerró no sale en ninguna hasta que lo muevas: `/tarjeta` dice cuántos hay. Los intereses de tus cuotas viejas van dentro del saldo que escribes, así que no salen en «intereses».
+
+## Fase 7. Fechas clave
+
+```
+📅 Hoy esperas: Quincena · $2.000.000
+[Ya llegó]
+
+(al tocarlo)
+¿Llegó igual?
+[Sí, $2.000.000] [Fue otro valor]
+```
+
+- **`/fechas`** muestra tus ingresos y pagos de tarjeta, con su número. El mismo día, a las 8 a. m., te llega el aviso.
+- «Ya llegó» registra el ingreso. Si ya lo habías escrito, lo une en vez de repetirlo. Otro valor se escribe así: `/fechas 3 1950000`.
+- El pago de la tarjeta nunca se guarda como gasto: «pagué la tarjeta 770 mil» marca ese pago. Su «esperado» es el que calcula el bot.
+- Lee la hoja «Fechas clave», con títulos en la fila 1: Fecha, Qué, Esperado, Real y Hecho. Hay que mandar el Excel otra vez.
+
+**Base:** tabla `fechas_clave` y vista `v_fechas_clave`.
+
+**Pruebas:** llegó igual, llegó otro valor, ya estaba registrado, borrar el ingreso, importar otra vez sin perder lo real, el aviso no se repite, y un pago nunca aparece como gasto.
+
+**Riesgo:** si el Excel no guardó el resultado de sus fórmulas, «Esperado» llega vacío. El bot te pide abrirlo, guardarlo y mandarlo otra vez.
+
+## Los casos
+
+| Caso | Cómo queda | Fase |
+|---|---|---|
+| a. Varias compras para un planeado | Los semanales se cierran solos; en los demás, el bot pregunta si está completo | 4 |
+| b. No lo vas a hacer, o ya pasó | Queda atrasado hasta que decidas: pagado, moverlo o no hacerlo | 5 |
+| c. Atrasados ya registrados | Se unen en grupo, y ves la lista antes | 5 |
+| d. Sin medio de pago | «Completarlos», uno por uno, desde tu fecha | 6 |
+| e. Pagaste con otro medio | Manda el real y la factura se recalcula sola | 4 y 6 |
+| f. Te equivocas al unir, o borras | `/unir` corrige; al borrar, vuelve a pendiente | 4 |
+| g. Alguien sin plan ni tarjeta | Solo ve la pregunta de cuotas, si paga con crédito. `/plan`, `/tarjeta` y `/fechas` explican cómo empezar | Todas |
+
+## Lo que lee el dashboard
+
+Todas las vistas llevan `usuario_id`. `v_movimientos` no cambia.
+
+- **`v_plan`:** id, fecha, mes, concepto, categoria, categoria_nombre, presupuesto, medio_pago, hecho (1 o 0), gastado (NULL si no está hecho), diferencia (presupuesto − gastado), estado (pendiente, ahorrado, justo, deficit), se_paga_el (NULL si no es con tarjeta), nota. Cuando está hecho, `medio_pago` y `se_paga_el` son los reales.
+- **`v_tarjeta`**, una fila por factura: fecha_pago, corte_desde, corte_hasta, saldo_previo (el que escribes más las cuotas siguientes de compras ya registradas), compras (la primera cuota de lo comprado en ese corte), pendientes_plan (0 si ya cerró), total_estimado, intereses (ya están dentro del total).
+- **`v_fechas_clave`:** id, fecha, tipo (ingreso, pago_tarjeta), descripcion, esperado, real (NULL mientras no pase), hecho (1 o 0).
+
+## Probar Gemini sin tocar el bot
+
+Las fases 1 y 2 cambian las instrucciones de Gemini. Antes de unir esos pull requests, en la Pi:
+
+```bash
+git clone -b RAMA https://github.com/USUARIO/bot-finanzas.git ~/prueba_ia
+cp ~/bot_finanzas/.env ~/prueba_ia/.env
+cd ~/prueba_ia && ~/bot_finanzas/venv/bin/python probar_ia.py
+cd ~ && rm -rf ~/prueba_ia
+```
+
+Usa las librerías y la clave del bot, pero no toca su carpeta ni su base. Debe terminar en «Todo bien». Cada pull request trae los comandos con su rama ya puesta.
+
+## No entra en esta etapa
+
+El acceso de otras personas al dashboard, el resumen de los domingos y las gráficas.
