@@ -142,8 +142,9 @@ La fecha va siempre en formato YYYY-MM-DD y nunca puede ser posterior a hoy.
 {_lista(cats.INGRESOS)}
 - "pago_tarjeta": pagar la factura de la tarjeta de crédito, toda o una parte ("pagué la tarjeta", "abono a la
   Mastercard"). No es un gasto, porque esas compras ya se registraron una por una. categoria: otros. Si no
-  dice cuánto pagó, monto 0. Ojo: comprar algo CON la tarjeta sí es un "gasto", y también lo son el seguro de
-  la tarjeta, la cuota de manejo y la cuota de un préstamo.{bloque_turnos}
+  dice cuánto pagó, monto 0. Ojo: si dice qué compró es un "gasto", aunque empiece por "pago tarjeta": ahí la
+  tarjeta es el medio de pago. También son "gasto" el seguro de la tarjeta, la cuota de manejo y la cuota de
+  un préstamo.{bloque_turnos}
 
 Cómo leer montos en Colombia:
 - "lucas", "luquitas", "barras" o "k" significan mil: 20 lucas = 20000.
@@ -253,12 +254,15 @@ def _categoria(tipo: str, valor: str) -> str:
     return "otros" if tipo == "gasto" else "otros_ingresos"
 
 
-def parece_pago_tarjeta(texto: str) -> bool:
+def parece_pago_tarjeta(texto: str, categoria: str) -> bool:
     """True si el texto es el pago de la factura: "pagué la tarjeta", "abono a la TC", "factura tarjeta".
 
-    Es el seguro por si Gemini lo deja como gasto, y lo que usa /gasto, que no pasa por Gemini. Mira las
-    palabras que van antes de "tarjeta": si hay una que no sea neutra, el mensaje habla de otra cosa
-    ("pagué CON la tarjeta", "pagué el SEGURO de la tarjeta", "ALMUERZO 18 mil, pago tarjeta")."""
+    Es el seguro por si Gemini lo deja como gasto, y lo que usa /gasto, que no pasa por Gemini. Solo revisa
+    lo que quedó en "otros": con otra categoría es una compra ("pago tarjeta almuerzo 18 mil" es comida).
+    Luego mira las palabras que van antes de "tarjeta": si hay una que no sea neutra, el mensaje habla de
+    otra cosa ("pagué CON la tarjeta", "pagué el SEGURO de la tarjeta", "ALMUERZO 18 mil, pago tarjeta")."""
+    if categoria not in ("otros", "otros_ingresos"):
+        return False
     palabras = re.findall(r"[a-z0-9]+", cats.normalizar(texto))
     lugares = [i for i, p in enumerate(palabras) if p in ("tarjeta", "tarjetas", "tc", "tdc")]
     if not lugares:
@@ -280,9 +284,11 @@ def _limpiar(reg: Registro, hoy: datetime.date, turnos: bool, dicho: str = "") -
     if not reg.es_registro:
         raise MensajeSinRegistro("No encontré un gasto ni un ingreso en tu mensaje. Ejemplo: \"almuerzo 18 mil\".")
     tipo, monto = reg.tipo, float(reg.monto)
-    if tipo in ("gasto", "ingreso") and parece_pago_tarjeta(dicho):
-        log.info("Gemini lo dejó como %s, pero es el pago de la tarjeta", tipo)
-        tipo = "pago_tarjeta"
+    if tipo != "turno":
+        categoria = _categoria("ingreso" if tipo == "ingreso" else "gasto", reg.categoria)
+        if tipo != "pago_tarjeta" and parece_pago_tarjeta(dicho, categoria):
+            log.info("Gemini lo dejó como %s, pero es el pago de la tarjeta", tipo)
+            tipo, categoria = "pago_tarjeta", "otros"
     if tipo == "pago_tarjeta" and not monto > 0:
         monto = 0.0  # "ya pagué la tarjeta": sin monto también sirve, porque no se guarda como gasto
     elif not math.isfinite(monto) or monto <= 0:
@@ -307,8 +313,6 @@ def _limpiar(reg: Registro, hoy: datetime.date, turnos: bool, dicho: str = "") -
         if categoria not in TURNOS:
             raise MensajeSinRegistro(f"No reconocí el tipo de turno \"{reg.categoria}\". "
                                      f"Usa uno de estos: {', '.join(TURNOS)}.")
-    else:
-        categoria = _categoria("ingreso" if tipo == "ingreso" else "gasto", reg.categoria)
 
     medio = reg.medio_pago if reg.medio_pago in MEDIOS else None
     if tipo == "pago_tarjeta" and medio == "tarjeta":

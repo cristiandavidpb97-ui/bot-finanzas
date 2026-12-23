@@ -413,11 +413,11 @@ async def prueba_pago_de_tarjeta():
              "pagué la factura del celular con la tarjeta", "pagué la cuota de manejo de la tarjeta",
              "pagué la cuota del préstamo", "pagué la tarjeta profesional", "pagué la tarjeta de propiedad de la moto",
              "recargué la tarjeta del bus", "tarjeta de cumpleaños 5 mil", "pan 8 mil", ""]
-    confundidas = ([t for t in pagos if not ia_gemini.parece_pago_tarjeta(t)]
-                   + [t for t in otros if ia_gemini.parece_pago_tarjeta(t)])
+    confundidas = ([t for t in pagos if not ia_gemini.parece_pago_tarjeta(t, "otros")]
+                   + [t for t in otros if ia_gemini.parece_pago_tarjeta(t, "otros")])
     revisar(not confundidas, f"distingue pagar la tarjeta de comprar con ella {confundidas or ''}".strip())
 
-    # Aunque Gemini se equivoque y diga que es un gasto de «otros»
+    # Aunque Gemini se equivoque y lo deje como un gasto de «otros»
     for frase, se_guarda in [("pagué con la tarjeta", True), ("seguro de la tarjeta", True),
                              ("cuota del préstamo", True), ("pagué la tarjeta", False)]:
         antes, u = guardados(), escribe(frase)
@@ -427,6 +427,23 @@ async def prueba_pago_de_tarjeta():
     r = u.message.enviados[0]
     revisar(r.text == "💳 Pago de tarjeta · $770.000\nNo lo guardé como gasto: tus compras ya están una por una."
             and "Es un gasto normal, guárdalo" in str(r.kw["reply_markup"]), "explica por qué y ofrece guardarlo")
+    for error in ({"tipo": "ingreso", "categoria": "otros_ingresos"}, {"categoria": "tarjeta de crédito"}):
+        antes, u = guardados(), escribe("pagué la tarjeta")
+        with gemini_contesta(**error, monto=770000):
+            await bot.procesar_texto(u, contexto())
+        revisar(guardados() == antes and ":otros:" in str(u.message.enviados[0].kw["reply_markup"]),
+                f"tampoco se guarda si Gemini contesta {error.get('tipo', 'gasto')} de «{error['categoria']}»")
+
+    # Si Gemini le encontró otra categoría es una compra, aunque empiece por «pago tarjeta»
+    for frase, categoria, monto in [("pago tarjeta almuerzo 18 mil", "comida", 18000),
+                                    ("pagué tarjeta gasolina 45 mil", "gasolina", 45000),
+                                    ("pago tarjeta netflix 26.900", "suscripciones", 26900)]:
+        antes = guardados()
+        with gemini_contesta(categoria=categoria, monto=monto, medio_pago="tarjeta"):
+            await bot.procesar_texto(escribe(frase), contexto())
+        m = db.ultimos(ADMIN, 1)[0]
+        revisar(guardados() == antes + 1 and (m["tipo"], m["subtipo"], m["monto"], m["medio_pago"])
+                == ("gasto", categoria, monto, "tarjeta"), f"«{frase}» se guarda en {categoria}, pagado con tarjeta")
 
     antes, u, c = guardados(), escribe(""), contexto()
     u.message.voice = SimpleNamespace(file_id="abc", mime_type="audio/ogg")
@@ -445,8 +462,12 @@ async def prueba_pago_de_tarjeta():
     u = escribe("/gasto")
     await bot.registrar_gasto(u, contexto("770000", "otros", "Pago", "tarjeta"))
     revisar(guardados() == antes and "No lo guardé" in u.message.enviados[0].text, "/gasto también pregunta")
-    await bot.registrar_gasto(escribe("/gasto"), contexto("15000", "seguros", "Seguro", "de", "la", "tarjeta"))
-    revisar(guardados() == antes + 1, "/gasto sí guarda el seguro de la tarjeta")
+    for orden in ("18000 comida Pago tarjeta almuerzo", "15000 otros Seguro de la tarjeta"):
+        antes = guardados()
+        await bot.registrar_gasto(escribe("/gasto"), contexto(*orden.split()))
+        m = db.ultimos(ADMIN, 1)[0]
+        revisar(guardados() == antes + 1 and [f"{m['monto']:.0f}", m["subtipo"]] == orden.split()[:2],
+                f"«/gasto {orden}» sí se guarda")
 
 
 async def prueba_gasto_normal():
@@ -461,6 +482,10 @@ async def prueba_gasto_normal():
         await bot.responder_gasto_normal(b, contexto())
     revisar("Intenta de nuevo" in b.callback_query.answer.await_args.args[0] and "gasto:" in str(r.kw["reply_markup"]),
             "si la base falla, lo dice y el botón sigue ahí")
+    # Un tipo que no existe: la base recibe la marca, pero rechaza el movimiento.
+    revisar(rechaza(sqlite3.IntegrityError, db.agregar_movimiento, ADMIN, "2026-12-18", "tipo raro", "otros", 5000, "X",
+                    una_vez="marca") and not db.hecho("marca"),
+            "si falla el guardado, no queda la marca en «hechos»")
 
     primero, segundo = toca_boton(r, contesta=BadRequest("Query is too old")), toca_boton(r)
     await bot.responder_gasto_normal(primero, contexto())

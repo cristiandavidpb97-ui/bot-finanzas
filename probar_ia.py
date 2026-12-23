@@ -41,6 +41,7 @@ EJEMPLOS = [
     ("le aboné 200 mil a la Visa", {"tipo": "pago_tarjeta", "monto": 200000}),
     ("pagué unos zapatos con la tarjeta, 150 mil",
      {"tipo": "gasto", "categoria": "compras", "monto": 150000, "medio_pago": "tarjeta"}),
+    ("pago tarjeta almuerzo 18 mil", {"tipo": "gasto", "categoria": "comida", "monto": 18000, "medio_pago": "tarjeta"}),
     ("seguro de la tarjeta 15 mil", {"tipo": "gasto", "categoria": "seguros", "monto": 15000}),
     ("pagué la cuota del préstamo, 200 mil", {"tipo": "gasto", "categoria": "otros", "monto": 200000}),
     ("¿cuánto llevo gastado este mes?", None),

@@ -586,7 +586,7 @@ async def registrar_gasto(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"No conozco la categoría «{texto_categoria}». Mira /categorias.")
         return
     descripcion = " ".join(context.args[2:]).strip() or cats.nombre(clave)
-    es_pago = ia_gemini.parece_pago_tarjeta(descripcion)
+    es_pago = ia_gemini.parece_pago_tarjeta(descripcion, clave)
     datos = {"tipo": "pago_tarjeta" if es_pago else "gasto", "categoria": clave, "monto": monto,
              "descripcion": descripcion[:1].upper() + descripcion[1:],
              "fecha": fecha_mensaje(update).isoformat(), "medio_pago": None}
