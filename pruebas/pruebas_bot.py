@@ -90,7 +90,7 @@ class Enviado:
     """Un mensaje que mandó el bot."""
 
     def __init__(self, texto, kw):
-        self.text, self.kw = texto, kw
+        self.text, self.kw, self.message_id = texto, kw, next(_numero)
         self.edit_text = AsyncMock(side_effect=self._editar)
         self.delete = AsyncMock()
 
@@ -131,6 +131,13 @@ def toca(data, uid=ADMIN, texto_html="", contesta=None):
     return SimpleNamespace(effective_user=q.from_user, effective_message=q.message, message=None, callback_query=q)
 
 
+def toca_boton(enviado, uid=ADMIN, contesta=None):
+    """Alguien toca el primer botón de un mensaje que mandó el bot."""
+    b = toca(enviado.kw["reply_markup"].inline_keyboard[0][0].callback_data, uid, contesta=contesta)
+    b.callback_query.message = enviado
+    return b
+
+
 def contexto(*args, falla=None):
     """Contexto con los argumentos del comando. 'falla' es un error de Telegram al mandar mensajes aparte."""
     return SimpleNamespace(args=list(args), error=None,
@@ -147,6 +154,20 @@ def entiende(**cambios):
     datos = {"tipo": "gasto", "categoria": "comida", "monto": 18000.0, "descripcion": "Almuerzo",
              "fecha": "2026-12-18", "medio_pago": None, "transcripcion": ""}
     return AsyncMock(return_value=datos | cambios)
+
+
+def registro(**cambios):
+    """La respuesta de Gemini tal como llega, antes de que ia_gemini la revise."""
+    datos = {"es_registro": True, "tipo": "gasto", "categoria": "comida", "monto": 8000, "descripcion": "pan",
+             "fecha": "2026-12-18", "medio_pago": "ninguno", "transcripcion": ""}
+    return ia_gemini.Registro(**(datos | cambios))
+
+
+def gemini_contesta(**cambios):
+    """Un Gemini de mentira que contesta eso. A diferencia de entiende(), sí pasa por la revisión de ia_gemini."""
+    generar = AsyncMock(return_value=SimpleNamespace(parsed=registro(**cambios), text=""))
+    cliente = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generar)))
+    return patch.object(ia_gemini, "_get_cliente", return_value=cliente)
 
 
 async def manda(uid=ADMIN, c=None, **cambios):
@@ -380,6 +401,113 @@ async def prueba_medio_de_pago():
     revisar(db.movimiento(ANA, mov)["medio_pago"] is None, "una cuenta rechazada ya no cambia nada")
 
 
+def guardados(uid=ADMIN):
+    return len(db.ultimos(uid, 99))
+
+
+async def prueba_pago_de_tarjeta():
+    base_nueva()
+    pagos = ["Pagué la tarjeta", "pagué la tarjeta de crédito, 770 mil por PSE", "ayer le aboné 200k a la tarjeta",
+             "acabo de pagar la tarjeta", "el pago mínimo de la TC", "Factura tarjeta Visa", "Tarjeta de crédito 770.000"]
+    otros = ["pagué con la tarjeta 50 mil", "almuerzo 18 mil, pago tarjeta", "seguro de la tarjeta 15 mil",
+             "pagué la factura del celular con la tarjeta", "pagué la cuota de manejo de la tarjeta",
+             "pagué la cuota del préstamo", "pagué la tarjeta profesional", "pagué la tarjeta de propiedad de la moto",
+             "recargué la tarjeta del bus", "tarjeta de cumpleaños 5 mil", "pan 8 mil", ""]
+    confundidas = ([t for t in pagos if not ia_gemini.parece_pago_tarjeta(t)]
+                   + [t for t in otros if ia_gemini.parece_pago_tarjeta(t)])
+    revisar(not confundidas, f"distingue pagar la tarjeta de comprar con ella {confundidas or ''}".strip())
+
+    # Aunque Gemini se equivoque y diga que es un gasto de «otros»
+    for frase, se_guarda in [("pagué con la tarjeta", True), ("seguro de la tarjeta", True),
+                             ("cuota del préstamo", True), ("pagué la tarjeta", False)]:
+        antes, u = guardados(), escribe(frase)
+        with gemini_contesta(categoria="otros", monto=770000, descripcion="pago de tarjeta"):
+            await bot.procesar_texto(u, contexto())
+        revisar(guardados() == antes + se_guarda, f"«{frase}» {'sí' if se_guarda else 'no'} se guarda como gasto")
+    r = u.message.enviados[0]
+    revisar(r.text == "💳 Pago de tarjeta · $770.000\nNo lo guardé como gasto: tus compras ya están una por una."
+            and "Es un gasto normal, guárdalo" in str(r.kw["reply_markup"]), "explica por qué y ofrece guardarlo")
+
+    antes, u, c = guardados(), escribe(""), contexto()
+    u.message.voice = SimpleNamespace(file_id="abc", mime_type="audio/ogg")
+    c.bot.get_file.return_value = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(b"OggS")))
+    with gemini_contesta(categoria="otros", monto=770000, transcripcion="Pagué la tarjeta, 770 mil"):
+        await bot.procesar_audio(u, c)
+    revisar(guardados() == antes and "No lo guardé" in u.message.enviados[1].text,
+            "tampoco se guarda si lo dices en una nota de voz")
+    u = escribe("ya pagué la tarjeta")
+    with gemini_contesta(tipo="pago_tarjeta", categoria="otros", monto=0, descripcion="", medio_pago="tarjeta"):
+        await bot.procesar_texto(u, contexto())
+    r = u.message.enviados[0]
+    revisar(guardados() == antes and r.text.startswith("💳 Pago de tarjeta\nNo lo guardé")
+            and r.kw["reply_markup"] is None, "si no dices el monto, no hay qué guardar y no sale el botón")
+
+    u = escribe("/gasto")
+    await bot.registrar_gasto(u, contexto("770000", "otros", "Pago", "tarjeta"))
+    revisar(guardados() == antes and "No lo guardé" in u.message.enviados[0].text, "/gasto también pregunta")
+    await bot.registrar_gasto(escribe("/gasto"), contexto("15000", "seguros", "Seguro", "de", "la", "tarjeta"))
+    revisar(guardados() == antes + 1, "/gasto sí guarda el seguro de la tarjeta")
+
+
+async def prueba_gasto_normal():
+    """El botón «Es un gasto normal, guárdalo», para cuando el bot entendió mal."""
+    base_nueva()
+    pago = {"tipo": "pago_tarjeta", "categoria": "otros", "monto": 770000.0, "descripcion": "Tarjeta de <b>mi mamá</b>"}
+    r, _ = await manda(**pago)
+    revisar("<b>mi mamá</b> · $770.000" in r.text and "parse_mode" not in r.kw,
+            "lo que escribe la gente no se interpreta como formato")
+    antes, b = guardados(), toca_boton(r)
+    with patch.object(db, "agregar_movimiento", side_effect=sqlite3.OperationalError("database is locked")):
+        await bot.responder_gasto_normal(b, contexto())
+    revisar("Intenta de nuevo" in b.callback_query.answer.await_args.args[0] and "gasto:" in str(r.kw["reply_markup"]),
+            "si la base falla, lo dice y el botón sigue ahí")
+
+    primero, segundo = toca_boton(r, contesta=BadRequest("Query is too old")), toca_boton(r)
+    await bot.responder_gasto_normal(primero, contexto())
+    m = db.ultimos(ADMIN, 1)[0]
+    revisar((m["tipo"], m["subtipo"], m["monto"], m["fecha"], m["descripcion"], m["medio_pago"])
+            == ("gasto", "otros", 770000, "2026-12-18", "Tarjeta de <b>mi mamá</b>", None),
+            "lo guarda con sus datos y la fecha en que lo escribiste, aunque el toque sea viejo")
+    revisar("Registrado" in r.text and "&lt;b&gt;" in r.text and f"medio:{m['id']}:" in str(r.kw["reply_markup"]),
+            "después pregunta cómo lo pagaste, como en cualquier gasto")
+    await bot.responder_gasto_normal(segundo, contexto())
+    revisar(guardados() == antes + 1 and "ya lo guardé" in segundo.callback_query.answer.await_args.args[0],
+            "tocarlo dos veces lo guarda una sola vez")
+
+    r, _ = await manda(**pago, medio_pago="debito")
+    antes, b = guardados(), toca_boton(r)
+    r.edit_text = AsyncMock(side_effect=TimedOut("lento"))
+    await bot.responder_gasto_normal(b, contexto())
+    await bot.responder_gasto_normal(toca_boton(r), contexto())
+    revisar(guardados() == antes + 1 and db.ultimos(ADMIN, 1)[0]["medio_pago"] == "debito"
+            and "No pude" not in str(b.callback_query.answer.await_args_list),
+            "si Telegram falla después de guardar, no dice que no pudo ni lo repite")
+
+    antes = guardados()
+    b = toca("gasto:2026-12-18:50000:otros:")  # de los mensajes muy viejos, Telegram ya no manda el texto
+    await bot.responder_gasto_normal(b, contexto())
+    revisar(guardados() == antes and "otra vez" in b.callback_query.answer.await_args.args[0],
+            "si el mensaje es muy viejo, pide escribirlo otra vez")
+    r, _ = await manda(**pago)
+    for datos in ("", "ayer:50000:otros:", "2026-12-18:nan:otros:", "2026-12-18:50000:inventada:",
+                  "2026-12-18:50000:otros:bitcoin"):
+        b = toca_boton(r)
+        b.callback_query.data = f"gasto:{datos}"
+        await bot.responder_gasto_normal(b, contexto())
+        revisar(guardados() == antes and b.callback_query.answer.await_count == 1,
+                f"botón con datos raros ({datos or 'vacío'}): deja de cargar y no guarda nada")
+    r, _ = await manda(ANA, **pago)
+    db.cambiar_estado(ANA, "rechazado")
+    await bot.responder_gasto_normal(toca_boton(r, ANA), contexto())
+    revisar(guardados(ANA) == 0, "una cuenta rechazada ya no guarda nada")
+
+    largos = []
+    for categoria in cats.CLAVES_GASTO:
+        r, _ = await manda(**pago | {"categoria": categoria, "monto": ia_gemini.MONTO_MAXIMO, "medio_pago": "efectivo"})
+        largos.append(len(toca_boton(r).callback_query.data.encode()))
+    revisar(max(largos) <= 64, "los datos del botón caben en lo que deja Telegram (64 letras)")
+
+
 async def prueba_topes():
     base_nueva()
     with dia(2026, 12, 18):
@@ -535,11 +663,6 @@ async def prueba_dia_1():
 async def prueba_gemini():
     hoy = datetime.date(2026, 12, 18)
 
-    def registro(**cambios):
-        datos = {"es_registro": True, "tipo": "gasto", "categoria": "comida", "monto": 8000, "descripcion": "pan",
-                 "fecha": "2026-12-18", "medio_pago": "ninguno", "transcripcion": ""}
-        return ia_gemini.Registro(**(datos | cambios))
-
     def limpio(turnos=False, **cambios):
         return ia_gemini._limpiar(registro(**cambios), hoy, turnos)
 
@@ -550,17 +673,23 @@ async def prueba_gemini():
             "categoría desconocida a «otros» y fecha ilegible a hoy")
     revisar(limpio(tipo="ingreso", medio_pago="debito")["categoria"] == "otros_ingresos", "ingreso con categoría de gasto")
     malos = [{"es_registro": False}, {"monto": 0}, {"monto": float("nan")}, {"monto": 5e10},
-             {"tipo": "turno", "categoria": "HED"}]
+             {"tipo": "turno", "categoria": "HED"}, {"tipo": "pago_tarjeta", "monto": float("inf")}]
     revisar(all(rechaza(ia_gemini.IAError, limpio, **m) for m in malos),
             "rechaza charla, montos vacíos o absurdos y turnos de quien no tiene nómina")
     revisar(limpio(True, tipo="turno", categoria="Sábado noche", monto=5)["categoria"] == "SABADO NOCHE", "turno con tilde")
     revisar(rechaza(ia_gemini.IAError, limpio, True, tipo="turno", categoria="HED", monto=70)
             and rechaza(ia_gemini.IAError, limpio, True, tipo="turno", categoria="XYZ", monto=5),
             "no pasa a la nómina un turno de 70 horas ni un tipo inventado")
+    pago = {"tipo": "pago_tarjeta", "categoria": "otros"}
+    revisar(limpio(**pago, medio_pago="tarjeta")["medio_pago"] is None
+            and limpio(**pago, medio_pago="debito")["medio_pago"] == "debito",
+            "en un pago de tarjeta, la tarjeta es lo que se pagó y no con qué se pagó")
 
     con, sin = ia_gemini._instrucciones(hoy, True), ia_gemini._instrucciones(hoy, False)
     revisar("aportes_casa" in con and "HED" in con and "HED" not in sin and "viernes 2026-12-18" in con,
             "instrucciones con y sin turnos")
+    revisar("Hay 4 tipos" in con and "Hay 3 tipos" in sin and all('- "pago_tarjeta"' in i for i in (con, sin)),
+            "a todos les separa el pago de la tarjeta de los gastos")
     revisar("juguetes; también Luna)" in con and "inventada" not in con, "las pistas personales salen del .env")
 
     respuesta = SimpleNamespace(parsed=registro(), text="")
@@ -728,8 +857,8 @@ async def prueba_arranque():
     manejadores = capturado["app"].handlers[0]
     comandos = [h for h in manejadores if isinstance(h, CommandHandler)]
     revisar("callback_query" in capturado["kwargs"]["allowed_updates"], "le pide a Telegram también los toques de los botones")
-    revisar(sorted(h.pattern.pattern for h in manejadores if isinstance(h, CallbackQueryHandler)) == ["^acceso:", "^medio:"],
-            "los dos tipos de botón están conectados")
+    revisar(sorted(h.pattern.pattern for h in manejadores if isinstance(h, CallbackQueryHandler))
+            == ["^acceso:", "^gasto:", "^medio:"], "los tres tipos de botón están conectados")
     revisar(len(comandos) == 15 and all("ChatType.PRIVATE" in str(h.filters) for h in comandos),
             "los 15 comandos solo funcionan en chats privados")
     trabajos = {j.name: j.job for j in capturado["app"].job_queue.jobs()}
@@ -740,10 +869,11 @@ async def prueba_arranque():
 
 async def correr():
     grupos = [("Utilidades", prueba_utilidades), ("Base de datos", prueba_base), ("Acceso y permisos", prueba_acceso),
-              ("Registrar", prueba_registrar), ("Medio de pago", prueba_medio_de_pago), ("Topes y alertas", prueba_topes),
-              ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar), ("Tareas del día 1", prueba_dia_1),
-              ("Gemini (sin llamar a Google)", prueba_gemini), ("Turnos", prueba_turnos),
-              ("Cuando algo falla", prueba_fallas), ("Arranque", prueba_arranque)]
+              ("Registrar", prueba_registrar), ("Medio de pago", prueba_medio_de_pago),
+              ("Pago de la tarjeta", prueba_pago_de_tarjeta), ("Botón «gasto normal»", prueba_gasto_normal),
+              ("Topes y alertas", prueba_topes), ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar),
+              ("Tareas del día 1", prueba_dia_1), ("Gemini (sin llamar a Google)", prueba_gemini),
+              ("Turnos", prueba_turnos), ("Cuando algo falla", prueba_fallas), ("Arranque", prueba_arranque)]
     for titulo, prueba in grupos:
         print(titulo)
         try:

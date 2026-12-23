@@ -1,6 +1,6 @@
 # Plan de la etapa 2
 
-**Estado:** aprobado; ninguna fase empezada. Al terminar cada una se anota aquí.
+**Estado:** aprobado. Fase 1 hecha; sigue la 2. Al terminar cada una se anota aquí.
 
 El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcular la factura de la tarjeta. El dashboard, que es otro proyecto, lee el resultado en tres vistas. Los montos, fechas, días de corte y tasas de los ejemplos son inventados.
 
