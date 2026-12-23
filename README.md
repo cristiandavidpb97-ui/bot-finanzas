@@ -2,7 +2,7 @@
 
 Registra gastos e ingresos con un mensaje o una nota de voz: «almuerzo 18 lucas», «uber 12 mil en efectivo», «me pagaron 150 mil por una reunión». Gemini convierte el mensaje en un registro ordenado; el bot lo valida, lo guarda en SQLite, lo compara con el presupuesto del mes y avisa antes de que te pases.
 
-Está hecho en Python y corre todo el día en una Raspberry Pi 4.
+Está hecho en Python y corre las 24 horas en una Raspberry Pi 4.
 
 ## Qué hace
 
