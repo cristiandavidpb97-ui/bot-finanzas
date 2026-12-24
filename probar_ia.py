@@ -9,7 +9,7 @@ Uso, dentro de la carpeta del bot:
     ./venv/bin/python probar_ia.py --audio nota.ogg         prueba una nota de voz
 
 Sirve para comprobar la clave de Gemini, y también para comparar modelos: cambia GEMINI_MODEL en el
-.env y mira si sigue acertando en todas.
+.env y mira si sigue acertando en todas. Tarda unos dos minutos, porque espera entre una frase y otra.
 """
 import argparse
 import asyncio
@@ -25,6 +25,7 @@ load_dotenv()
 import categorias  # noqa: E402
 import ia_gemini  # noqa: E402  (se importa después de cargar el .env)
 
+ESPERA = 5  # segundos entre consultas: Gemini las limita por minuto
 AYER = (ia_gemini.hoy_colombia() - datetime.timedelta(days=1)).isoformat()
 # Frase y lo que debe entender. None: no es un registro.
 EJEMPLOS = [
@@ -44,6 +45,11 @@ EJEMPLOS = [
     ("pago tarjeta almuerzo 18 mil", {"tipo": "gasto", "categoria": "comida", "monto": 18000, "medio_pago": "tarjeta"}),
     ("seguro de la tarjeta 15 mil", {"tipo": "gasto", "categoria": "seguros", "monto": 15000}),
     ("pagué la cuota del préstamo, 200 mil", {"tipo": "gasto", "categoria": "otros", "monto": 200000}),
+    # Comprar a cuotas es crédito; pagar una cuota de algo no; y pagar cuotas de la tarjeta es pagar la tarjeta.
+    ("zapatos 300 mil a 3 cuotas", {"tipo": "gasto", "monto": 300000, "medio_pago": "tarjeta", "cuotas": 3}),
+    ("pagué la cuota 3 de 12 del celular, 80 mil",
+     {"tipo": "gasto", "monto": 80000, "medio_pago": None, "cuotas": None}),
+    ("pagué 2 cuotas de la tarjeta, 300 mil", {"tipo": "pago_tarjeta", "monto": 300000, "cuotas": None}),
     ("¿cuánto llevo gastado este mes?", None),
 ]
 TIPOS_AUDIO = {".ogg": "audio/ogg", ".oga": "audio/ogg", ".mp3": "audio/mp3", ".wav": "audio/wav"}
@@ -78,8 +84,12 @@ async def main() -> int:
         frases = [(" ".join(args.frase), None)] if args.frase else EJEMPLOS
         entradas = [(f, e, (lambda f=f: ia_gemini.interpretar_texto(f, turnos=turnos))) for f, e in frases]
 
+    if len(entradas) > 1:
+        print(f"Son {len(entradas)} frases, con {ESPERA} segundos entre una y otra: tarda unos dos minutos.")
     fallas = errores = 0
-    for nombre, esperado, llamada in entradas:
+    for numero, (nombre, esperado, llamada) in enumerate(entradas):
+        if numero > 0:
+            await asyncio.sleep(ESPERA)
         print(f"\n> {nombre}")
         datos = None
         try:

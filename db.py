@@ -22,7 +22,8 @@ def ruta_base() -> str:
 
 VERSION = 2
 MEDIOS = ("tarjeta", "debito", "efectivo")
-NOMBRE_MEDIO = {"tarjeta": "Tarjeta", "debito": "Débito", "efectivo": "Efectivo"}
+# En la base sigue siendo "tarjeta", que es lo que leen el dashboard y las versiones anteriores del bot
+NOMBRE_MEDIO = {"tarjeta": "Crédito", "debito": "Débito", "efectivo": "Efectivo"}
 
 TABLAS = """
 CREATE TABLE IF NOT EXISTS usuarios (
@@ -79,8 +80,23 @@ CREATE TABLE IF NOT EXISTS hechos (
     cuando TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS tasas (
+    usuario_id INTEGER NOT NULL,
+    mes        TEXT NOT NULL,
+    tasa_ea    REAL NOT NULL,
+    tasa_mes   REAL NOT NULL,
+    PRIMARY KEY (usuario_id, mes)
+);
+
 CREATE INDEX IF NOT EXISTS idx_mov_usuario_fecha ON transacciones (usuario_id, fecha);
 """
+
+# Columnas que llegaron después que su tabla. Van aparte porque CREATE TABLE IF NOT EXISTS no le hace nada a
+# una tabla que ya existe: la base de la Pi se quedaría sin ellas.
+COLUMNAS_NUEVAS = [
+    ("transacciones", "cuotas", "INTEGER"),                          # vacío: todavía no ha dicho a cuántas
+    ("transacciones", "sin_interes", "INTEGER NOT NULL DEFAULT 0"),  # 1: promoción sin intereses
+]
 
 # Vistas que lee el dashboard (otro proyecto). Todas traen usuario_id: quien las lea debe filtrar
 # siempre por la cuenta, o mezclaría los gastos de varias personas.
@@ -156,9 +172,16 @@ def ejecutar_sql(con: sqlite3.Connection, script: str) -> None:
             con.execute(sentencia)
 
 
+def agregar_columnas(con: sqlite3.Connection) -> None:
+    for tabla, columna, tipo in COLUMNAS_NUEVAS:
+        if columna not in {c["name"] for c in con.execute(f"PRAGMA table_info({tabla})")}:
+            con.execute(f"ALTER TABLE {tabla} ADD COLUMN {columna} {tipo}")
+
+
 def crear_esquema(con: sqlite3.Connection) -> None:
     """Crea (o completa) las tablas, las categorías y las vistas."""
     ejecutar_sql(con, TABLAS)
+    agregar_columnas(con)
     sincronizar_categorias(con)
     ejecutar_sql(con, VISTAS)
     if version(con) < VERSION:  # nunca bajar el número: podría ser una base de una versión más nueva
@@ -251,19 +274,23 @@ def usuarios(estado: str | None = None) -> list[dict]:
 # ----------------------------------------------------------------------------- movimientos
 
 def agregar_movimiento(usuario_id: int, fecha: str, tipo: str, categoria: str, monto: float,
-                       descripcion: str, medio: str | None = None, una_vez: str | None = None) -> int | None:
+                       descripcion: str, medio: str | None = None, cuotas: int | None = None,
+                       sin_interes: bool = False, una_vez: str | None = None) -> int | None:
     """Guarda un movimiento y devuelve su ID. Con 'una_vez' (una clave para la tabla hechos) solo guarda la
     primera vez y después devuelve None: así, tocar dos veces un botón no repite el gasto. La clave y el
     movimiento van en la misma transacción: quedan los dos o no queda ninguno."""
     if medio not in MEDIOS:
         medio = None
+    if medio != "tarjeta":  # las cuotas son solo de lo que se paga con crédito
+        cuotas, sin_interes = None, False
     with conectar() as con:
         if una_vez and con.execute("INSERT OR IGNORE INTO hechos (clave) VALUES (?)", (una_vez,)).rowcount == 0:
             return None
         cur = con.execute(
-            """INSERT INTO transacciones (fecha, tipo, subtipo, monto, descripcion, usuario_id, medio_pago, creado)
-               VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))""",
-            (fecha, tipo, categoria, float(monto), descripcion, usuario_id, medio),
+            """INSERT INTO transacciones (fecha, tipo, subtipo, monto, descripcion, usuario_id, medio_pago,
+                                          cuotas, sin_interes, creado)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))""",
+            (fecha, tipo, categoria, float(monto), descripcion, usuario_id, medio, cuotas, int(sin_interes)),
         )
         return cur.lastrowid
 
@@ -317,7 +344,22 @@ def fijar_medio(usuario_id: int, mov_id: int, medio: str) -> bool:
     with conectar() as con:
         cur = con.execute("UPDATE transacciones SET medio_pago = ? WHERE id = ? AND usuario_id = ?",
                           (medio, mov_id, usuario_id))
+        if medio != "tarjeta":  # si ya no es crédito, tampoco tiene cuotas
+            con.execute("UPDATE transacciones SET cuotas = NULL, sin_interes = 0 WHERE id = ? AND usuario_id = ?",
+                        (mov_id, usuario_id))
         return cur.rowcount == 1
+
+
+def fijar_cuotas(usuario_id: int, mov_id: int, cuotas: int, sin_interes: bool = False) -> dict | None:
+    """Dice a cuántas cuotas quedó un gasto propio, y lo devuelve; None si no existe o es de otra persona.
+    Si tenía otro medio de pago, pasa a crédito: solo con crédito hay cuotas."""
+    with conectar() as con:
+        con.execute("""UPDATE transacciones SET medio_pago = 'tarjeta', cuotas = ?, sin_interes = ?
+                       WHERE id = ? AND usuario_id = ? AND tipo = 'gasto'""",
+                    (cuotas, int(sin_interes), mov_id, usuario_id))
+        fila = con.execute("SELECT * FROM transacciones WHERE id = ? AND usuario_id = ? AND tipo = 'gasto'",
+                           (mov_id, usuario_id)).fetchone()
+    return dict(fila) if fila else None
 
 
 def total(usuario_id: int, mes: str, tipo: str = "gasto") -> float:
@@ -432,6 +474,58 @@ def _mes_con_topes(con: sqlite3.Connection, usuario_id: int, mes: str) -> str | 
             return None
         origen = mes_anterior(origen)
     return None
+
+
+# ----------------------------------------------------------------------------- tasa de la tarjeta
+
+def fijar_tasa(usuario_id: int, mes: str, tasa_ea: float) -> None:
+    """Guarda la tasa de la tarjeta en un mes, como la da el banco: efectiva anual (28 quiere decir 28 %).
+    La de un mes no es 28 / 12, porque los intereses también suman intereses: hay que sacar una raíz. Se guarda
+    ya calculada, porque no todos los SQLite saben sacarla."""
+    tasa_mes = ((1 + tasa_ea / 100) ** (1 / 12) - 1) * 100
+    with conectar() as con:
+        con.execute(
+            """INSERT INTO tasas (usuario_id, mes, tasa_ea, tasa_mes) VALUES (?, ?, ?, ?)
+               ON CONFLICT (usuario_id, mes) DO UPDATE SET tasa_ea = excluded.tasa_ea, tasa_mes = excluded.tasa_mes""",
+            (usuario_id, mes, tasa_ea, tasa_mes))
+
+
+def tasa(usuario_id: int, mes: str) -> dict | None:
+    """La tasa de lo que se compró ese mes: la suya o, si no tiene, la última anterior."""
+    with conectar() as con:
+        fila = con.execute("SELECT * FROM tasas WHERE usuario_id = ? AND mes <= ? ORDER BY mes DESC LIMIT 1",
+                           (usuario_id, mes)).fetchone()
+    return dict(fila) if fila else None
+
+
+def tasas(usuario_id: int) -> list[dict]:
+    """Todas las que ha tenido, de la más nueva a la más vieja."""
+    with conectar() as con:
+        filas = con.execute("SELECT * FROM tasas WHERE usuario_id = ? ORDER BY mes DESC", (usuario_id,))
+        return [dict(f) for f in filas]
+
+
+def repetir_tasa(usuario_id: int, mes: str) -> dict | None:
+    """«Sigue igual»: ese mes queda con la última tasa anterior. Si ya tenía una propia, no se la cambia:
+    pudieron escribirla después de la pregunta. Devuelve la que quedó."""
+    with conectar() as con:
+        con.execute(
+            """INSERT OR IGNORE INTO tasas (usuario_id, mes, tasa_ea, tasa_mes)
+               SELECT usuario_id, ?, tasa_ea, tasa_mes FROM tasas
+               WHERE usuario_id = ? AND mes < ? ORDER BY mes DESC LIMIT 1""",
+            (mes, usuario_id, mes))
+    return tasa(usuario_id, mes)
+
+
+def usa_credito(usuario_id: int) -> bool:
+    """A quién preguntarle la tasa: a quien configuró su tarjeta, ya escribió una tasa o compró a cuotas."""
+    with conectar() as con:
+        return con.execute(
+            """SELECT 1 FROM usuarios WHERE telegram_id = :uid AND corte_tarjeta IS NOT NULL
+               UNION ALL SELECT 1 FROM tasas WHERE usuario_id = :uid
+               UNION ALL SELECT 1 FROM transacciones
+                         WHERE usuario_id = :uid AND medio_pago = 'tarjeta' AND cuotas > 1
+               LIMIT 1""", {"uid": usuario_id}).fetchone() is not None
 
 
 # ----------------------------------------------------------------------------- tareas hechas

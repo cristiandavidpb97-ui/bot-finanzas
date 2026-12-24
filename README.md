@@ -9,7 +9,8 @@ Está hecho en Python y corre las 24 horas en una Raspberry Pi 4.
 - **Entiende español de Colombia.** «Lucas», «palo», «42 de costillas», «ayer», «por Nequi». También notas de voz.
 - **Varias cuentas.** Cada persona usa el mismo bot y solo ve lo suyo. Quien llega nuevo queda pendiente hasta que el administrador lo aprueba con un botón.
 - **Presupuesto por categoría.** Topes mensuales, con un aviso al llegar al 80 % y otro si te pasas. El día 1 manda el reporte del mes que terminó y trae los topes al mes nuevo.
-- **Medio de pago.** Si no lo dijiste, lo pregunta con botones: tarjeta, débito o efectivo.
+- **Medio de pago.** Si no lo dijiste, lo pregunta con botones: crédito, débito o efectivo.
+- **Cuotas e intereses.** «Zapatos 300 mil a 3 cuotas» queda con crédito, y te dice cuántos intereses vas a pagar con la tasa que tenía tu tarjeta ese mes. El día 1 te pregunta si la tasa cambió.
 - **No cuenta dos veces.** Pagar la factura de la tarjeta no es un gasto, porque cada compra ya se registró. El bot lo reconoce y no la suma.
 - **Tus datos son tuyos.** `/exportar` manda todos tus movimientos en Excel.
 - **Turnos de trabajo.** El administrador anota horas extra y recargos, que van a una hoja de Google Sheets.
@@ -32,7 +33,7 @@ flowchart LR
 
 | Archivo | Para qué sirve |
 |---|---|
-| `bot.py` | Conversación en Telegram: cuentas, registro, botones, topes, reportes y tareas del día 1 |
+| `bot.py` | Conversación en Telegram: cuentas, registro, botones, topes, cuotas, reportes y tareas del día 1 |
 | `ia_gemini.py` | Le pide a Gemini que entienda cada mensaje y revisa la respuesta |
 | `db.py` | Todo lo que se guarda y se consulta en SQLite |
 | `categorias.py` | La lista de categorías, con lo que va en cada una |
@@ -45,8 +46,9 @@ flowchart LR
 
 | Tabla | Qué guarda |
 |---|---|
-| `transacciones` | Cada gasto o ingreso: fecha, categoría, monto, descripción, medio de pago y dueño |
+| `transacciones` | Cada gasto o ingreso: fecha, categoría, monto, descripción, medio de pago, cuotas y dueño |
 | `presupuestos` | El tope de cada categoría, por persona y mes |
+| `tasas` | La tasa de la tarjeta de cada persona, mes por mes |
 | `usuarios` | Cuentas, con su rol y su estado: pendiente, activa o rechazada |
 | `categorias` | Copia de `categorias.py`, para que las consultas muestren nombres |
 | `alertas` y `hechos` | Qué avisos y tareas ya se hicieron, para no repetirlos |

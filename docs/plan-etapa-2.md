@@ -1,6 +1,6 @@
 # Plan de la etapa 2
 
-**Estado:** aprobado. Fase 1 hecha; sigue la 2. Al terminar cada una se anota aquí.
+**Estado:** aprobado. Fases 1 y 2 hechas; sigue la 3. Al terminar cada una se anota aquí.
 
 El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcular la factura de la tarjeta. El dashboard, que es otro proyecto, lee el resultado en tres vistas. Los montos, fechas, días de corte y tasas de los ejemplos son inventados.
 
@@ -46,7 +46,7 @@ Pagarás cerca de $12.471 de intereses (28 % E.A.)
 ```
 
 - «A 3 cuotas» ya quiere decir crédito y no pregunta. «Con la tarjeta» pregunta solo las cuotas.
-- `/cuotas 45 3` lo corrige y `/cuotas 45 3 sin interes` sirve para las promociones. «Otro» te muestra cómo escribirlo.
+- `/cuotas 45 3` lo corrige y `/cuotas 45 3 sin interes` sirve para las promociones, que también puedes decir al registrar. «Otro» te muestra cómo escribirlo.
 - Si no contestas, cuenta como 1 cuota y `/tarjeta` avisa que falta confirmarla.
 - Cada cuota es un abono igual a capital más el interés sobre lo que falta por pagar. A 1 cuota no hay interés.
 - Los topes, `/mes` y `v_movimientos` siguen contando la compra completa el día que la hiciste. Las cuotas y los intereses solo cambian la factura.
@@ -245,13 +245,14 @@ Todas las vistas llevan `usuario_id`. `v_movimientos` no cambia.
 Las fases 1 y 2 cambian las instrucciones de Gemini. Antes de unir esos pull requests, en la Pi:
 
 ```bash
+cd ~ && rm -rf ~/prueba_ia
 git clone -b RAMA https://github.com/USUARIO/bot-finanzas.git ~/prueba_ia
-cp ~/bot_finanzas/.env ~/prueba_ia/.env
+ln -s ~/bot_finanzas/.env ~/prueba_ia/.env
 cd ~/prueba_ia && ~/bot_finanzas/venv/bin/python probar_ia.py
 cd ~ && rm -rf ~/prueba_ia
 ```
 
-Usa las librerías y la clave del bot, pero no toca su carpeta ni su base. Debe terminar en «Todo bien». Cada pull request trae los comandos con su rama ya puesta.
+Usa las librerías y la clave del bot, pero no toca su carpeta ni su base. El `.env` va enlazado y no copiado, para que la clave no quede en dos partes. Tarda unos dos minutos y debe terminar en «Todo bien». Se puede repetir: empieza por borrar la prueba anterior. Cada pull request trae los comandos con su rama ya puesta.
 
 ## No entra en esta etapa
 

@@ -4,6 +4,7 @@
 #   * Escribes o mandas una nota de voz con lo que gastaste o recibiste; Gemini la convierte en
 #     un registro (ia_gemini.py) y queda guardado en SQLite (db.py).
 #   * Pagar la factura de la tarjeta no se guarda como gasto: cada compra ya se registró cuando se hizo.
+#   * Con crédito pregunta a cuántas cuotas, y calcula los intereses con la tasa que tenía tu tarjeta ese mes.
 #   * Varias cuentas: cada persona usa el mismo bot desde su Telegram y solo ve lo suyo.
 #     Quien escribe /start queda pendiente hasta que el administrador lo aprueba.
 #   * Topes por mes y categoría, con un aviso al llegar al 80 % y otro si te pasas.
@@ -35,7 +36,7 @@ from openpyxl import Workbook  # noqa: E402
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE  # noqa: E402
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update  # noqa: E402
 from telegram.constants import ParseMode  # noqa: E402
-from telegram.error import BadRequest, Conflict, NetworkError, TelegramError  # noqa: E402
+from telegram.error import Conflict, NetworkError, TelegramError  # noqa: E402
 from telegram.ext import (ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes,  # noqa: E402
                           MessageHandler, filters)
 
@@ -50,6 +51,8 @@ PESTANA_NOMINA = "Registro_Bot"
 ZONA = ZoneInfo("America/Bogota")
 HTML = ParseMode.HTML
 PREGUNTA_MEDIO = "¿Cómo lo pagaste?"
+PREGUNTA_CUOTAS = "💳 Crédito. ¿A cuántas cuotas?"
+DONDE_TASA = "Sale en el extracto como tasa efectiva anual (E.A.)."
 PAGO_TARJETA = "Pago de tarjeta"  # la descripción, si no hay otra
 MAX_DESCRIPCION = 200       # letras; más largo no cabe en los mensajes de Telegram
 MAX_TRANSCRIPCION = 500     # letras de una nota de voz que se muestran de vuelta
@@ -177,8 +180,31 @@ def leer_mes(args: list[str]) -> str:
     return f"{anio}-{mes:02d}"
 
 
+def leer_tasa(texto: str) -> float:
+    """'28', '29,1' o '29.1' -> la tasa efectiva anual. El texto del ValueError es para la persona."""
+    if not re.fullmatch(r"\d+(?:[.,]\d+)?", texto):
+        raise ValueError("Escribe la tasa así: /tasa 29,1")
+    tasa = float(texto.replace(",", "."))
+    if tasa < 10:
+        raise ValueError(f"{texto} parece la tasa mensual, y necesito la anual. {DONDE_TASA} Ejemplo: /tasa 29,1")
+    if tasa > 100:
+        raise ValueError(f"{texto} es demasiado. ¿Te faltó la coma? Ejemplo: /tasa 29,1")
+    return tasa
+
+
+def porcentaje(valor: float) -> str:
+    """29.1 -> '29,1 %'"""
+    return f"{round(valor, 2):g} %".replace(".", ",")
+
+
 def es_admin(cuenta_: dict | None) -> bool:
     return bool(cuenta_) and cuenta_["rol"] == "admin"
+
+
+def esta_activa(uid: int) -> bool:
+    """Los botones siguen en el chat aunque a la persona ya le hayan quitado el acceso."""
+    fila = db.usuario(uid)
+    return bool(fila) and fila["estado"] == "activo"
 
 
 # ============================================================================ cuentas
@@ -210,12 +236,15 @@ def texto_ayuda(fila: dict) -> str:
         "o recibiste, por ejemplo:\n"
         "• almuerzo 18 lucas\n"
         "• uber 12 mil en efectivo\n"
+        "• zapatos 300 mil a 3 cuotas\n"
         "• me pagaron 150 mil por una reunión\n\n"
         "<b>Comandos</b>\n"
         "/mes – cómo vas este mes (o /mes 11 para noviembre)\n"
         "/tope – tus topes del mes; /tope comida 300000 lo cambia\n"
         "/gastos – tus últimos movimientos\n"
         "/borrar 12 – borra el movimiento 12\n"
+        "/cuotas 12 3 – el gasto 12 fue con crédito, a 3 cuotas\n"
+        "/tasa – la tasa de tu tarjeta; /tasa 29,1 la cambia\n"
         "/categorias – las categorías y sus claves\n"
         "/exportar – todos tus movimientos en Excel\n"
         "/gasto 15000 comida Almuerzo – registrar sin IA"
@@ -346,7 +375,7 @@ async def ver_usuarios(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def teclado_medio(mov_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("💳 Tarjeta", callback_data=f"medio:{mov_id}:tarjeta"),
+        InlineKeyboardButton("💳 Crédito", callback_data=f"medio:{mov_id}:tarjeta"),
         InlineKeyboardButton("🏦 Débito", callback_data=f"medio:{mov_id}:debito"),
         InlineKeyboardButton("💵 Efectivo", callback_data=f"medio:{mov_id}:efectivo"),
     ]])
@@ -395,14 +424,15 @@ async def guardar_registro(update: Update, context: ContextTypes.DEFAULT_TYPE, f
 
     uid = fila["telegram_id"]
     mov_id = db.agregar_movimiento(uid, datos["fecha"], datos["tipo"], datos["categoria"], datos["monto"],
-                                   datos["descripcion"], datos["medio_pago"])
+                                   datos["descripcion"], datos["medio_pago"], datos["cuotas"], datos["sin_interes"])
     await mostrar_registro(context, uid, mov_id, datos, mensaje)
 
 
 async def mostrar_registro(context: ContextTypes.DEFAULT_TYPE, uid: int, mov_id: int, datos: dict, mensaje) -> None:
-    """Muestra lo que quedó guardado, revisa el tope y pregunta el medio de pago si falta.
+    """Muestra lo que quedó guardado, revisa el tope y pregunta lo que falte: el medio de pago o las cuotas.
     El movimiento YA está en la base: pase lo que pase con Telegram, aquí nunca se dice que no."""
     medio = datos["medio_pago"]
+    con_credito = datos["tipo"] == "gasto" and medio == "tarjeta"
     respaldo = f"✅ Guardado (ID {mov_id}). No pude mostrar el detalle; míralo con /gastos."
     try:
         icono, tipo = ("💸", "Gasto") if datos["tipo"] == "gasto" else ("💵", "Ingreso")
@@ -413,7 +443,9 @@ async def mostrar_registro(context: ContextTypes.DEFAULT_TYPE, uid: int, mov_id:
             f"💰 {pesos(datos['monto'])}",
             f"📝 {esc(datos['descripcion'])}",
         ]
-        if medio:
+        if con_credito and datos["cuotas"]:
+            lineas.append(texto_cuotas(uid, datos))
+        elif medio and not con_credito:
             lineas.append(f"💳 Medio de pago: {db.NOMBRE_MEDIO[medio]}")
         if datos["monto"] < 1000:
             lineas.append(f"\n⚠️ El monto parece muy bajo. Si querías decir miles, bórralo con /borrar {mov_id} "
@@ -424,10 +456,14 @@ async def mostrar_registro(context: ContextTypes.DEFAULT_TYPE, uid: int, mov_id:
                 lineas.append("")
                 lineas.extend(extra)
 
-        teclado = None
+        pregunta = teclado = None
         if datos["tipo"] == "gasto" and not medio:
-            lineas.append(f"\n{PREGUNTA_MEDIO}")
-            teclado = teclado_medio(mov_id)
+            pregunta, teclado = PREGUNTA_MEDIO, teclado_medio(mov_id)
+        elif con_credito and not datos["cuotas"]:
+            pregunta, teclado = PREGUNTA_CUOTAS, teclado_cuotas(mov_id)
+        if pregunta:  # siempre de última: responder un botón la cambia por la respuesta
+            lineas.append(f"\n{pregunta}")
+            respaldo += f"\n\n{pregunta}"
     except Exception:
         log.exception("Guardé el movimiento %s, pero falló el resumen", mov_id)
         await editar(mensaje, respaldo, respaldo)
@@ -467,11 +503,10 @@ async def responder_gasto_normal(update: Update, context: ContextTypes.DEFAULT_T
     # La primera línea es "💳 Pago de tarjeta · $770.000": de ahí sale la descripción.
     descripcion = mensaje.text.split("\n")[0].removeprefix("💳 ").rpartition(" · ")[0] or PAGO_TARJETA
     datos = {"tipo": "gasto", "categoria": categoria, "monto": monto, "descripcion": descripcion,
-             "fecha": fecha, "medio_pago": medio or None}
+             "fecha": fecha, "medio_pago": medio or None, "cuotas": None, "sin_interes": False}
     uid = consulta.from_user.id
     try:
-        fila = db.usuario(uid)
-        if not fila or fila["estado"] != "activo":
+        if not esta_activa(uid):
             await contestar(consulta)
             return
         mov_id = db.agregar_movimiento(uid, fecha, "gasto", categoria, monto, descripcion, medio,
@@ -487,8 +522,28 @@ async def responder_gasto_normal(update: Update, context: ContextTypes.DEFAULT_T
     await mostrar_registro(context, uid, mov_id, datos, mensaje)
 
 
+async def cambiar_mensaje(consulta, texto: str, teclado: InlineKeyboardMarkup | None = None) -> None:
+    """Cambia el mensaje de un botón. Lo que la persona eligió ya está guardado: si Telegram falla, solo se anota."""
+    try:
+        await consulta.edit_message_text(texto, parse_mode=HTML, reply_markup=teclado)
+    except TelegramError as e:
+        if "not modified" not in str(e).lower():  # doble toque: el mensaje ya estaba así
+            log.warning("No pude cambiar el mensaje de un botón: %s", e)
+
+
+async def cambiar_pregunta(consulta, pregunta: str, respuesta: str,
+                           teclado: InlineKeyboardMarkup | None = None) -> None:
+    """Pone la respuesta donde estaba la pregunta, que siempre va de última en el mensaje."""
+    texto = getattr(consulta.message, "text_html", None)
+    if not texto:  # Telegram ya no deja leer ni cambiar los mensajes muy viejos
+        return
+    antes, estaba, _ = texto.rpartition(pregunta)
+    await cambiar_mensaje(consulta, antes + respuesta if estaba else f"{texto}\n{respuesta}", teclado)
+
+
 async def responder_medio(update: Update, context: ContextTypes.DEFAULT_TYPE):
     consulta = update.callback_query
+    uid = consulta.from_user.id
     try:
         _, mov_id, medio = consulta.data.split(":")
         mov_id = int(mov_id)
@@ -496,8 +551,7 @@ async def responder_medio(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await contestar(consulta)
         return
     try:
-        fila = db.usuario(consulta.from_user.id)
-        guardado = bool(fila) and fila["estado"] == "activo" and db.fijar_medio(fila["telegram_id"], mov_id, medio)
+        guardado = esta_activa(uid) and db.fijar_medio(uid, mov_id, medio)
     except Exception:
         log.exception("No pude guardar el medio de pago del movimiento %s", mov_id)
         await contestar(consulta, "No pude guardar el medio de pago. Intenta de nuevo.", alerta=True)
@@ -507,16 +561,10 @@ async def responder_medio(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     nombre = db.NOMBRE_MEDIO[medio]
     await contestar(consulta, f"Listo: {nombre}")
-    if consulta.message is None or not getattr(consulta.message, "text_html", None):
-        return
-    texto = consulta.message.text_html
-    linea = f"💳 Medio de pago: {nombre}"
-    texto = texto.replace(PREGUNTA_MEDIO, linea) if PREGUNTA_MEDIO in texto else f"{texto}\n{linea}"
-    try:
-        await consulta.edit_message_text(texto, parse_mode=HTML)
-    except BadRequest as e:
-        if "not modified" not in str(e).lower():  # doble toque: el mensaje ya estaba así
-            raise
+    if medio == "tarjeta":
+        await cambiar_pregunta(consulta, PREGUNTA_MEDIO, PREGUNTA_CUOTAS, teclado_cuotas(mov_id))
+    else:
+        await cambiar_pregunta(consulta, PREGUNTA_MEDIO, f"💳 Medio de pago: {nombre}")
 
 
 async def procesar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -587,9 +635,11 @@ async def registrar_gasto(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     descripcion = " ".join(context.args[2:]).strip() or cats.nombre(clave)
     es_pago = ia_gemini.parece_pago_tarjeta(descripcion, clave)
+    cuotas, sin_interes = ia_gemini.leer_cuotas(descripcion)
     datos = {"tipo": "pago_tarjeta" if es_pago else "gasto", "categoria": clave, "monto": monto,
              "descripcion": descripcion[:1].upper() + descripcion[1:],
-             "fecha": fecha_mensaje(update).isoformat(), "medio_pago": None}
+             "fecha": fecha_mensaje(update).isoformat(), "medio_pago": "tarjeta" if cuotas else None,
+             "cuotas": cuotas, "sin_interes": sin_interes}
     mensaje = await update.message.reply_text("💾 Guardando...")
     try:
         await guardar_registro(update, context, fila, datos, mensaje)
@@ -597,6 +647,173 @@ async def registrar_gasto(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.exception("Error guardando un /gasto")
         await editar(mensaje, "❌ No pude guardar el gasto. Intenta de nuevo en un momento.",
                      "❌ No pude guardar el gasto.")
+
+
+# ============================================================================ crédito: cuotas y tasa
+
+def teclado_cuotas(mov_id: int) -> InlineKeyboardMarkup:
+    def boton(texto) -> InlineKeyboardButton:
+        return InlineKeyboardButton(str(texto), callback_data=f"cuotas:{mov_id}:{str(texto).lower()}")
+    return InlineKeyboardMarkup([[boton(n) for n in (1, 2, 3, 6)], [boton(n) for n in (12, 24, 36, "Otro")]])
+
+
+def plural_cuotas(n: int) -> str:
+    return "1 cuota" if n == 1 else f"{n} cuotas"
+
+
+def valor_cuotas(monto: float, cuotas: int, tasa_mes: float) -> list[float]:
+    """Cuánto se paga en cada cuota: siempre el mismo abono, más el interés del mes sobre lo que falta por pagar.
+    Por eso cada cuota es un poco menor que la anterior. A 1 cuota no hay intereses."""
+    if cuotas == 1:
+        return [monto]
+    abono = monto / cuotas
+    return [abono + (monto - abono * pagadas) * tasa_mes / 100 for pagadas in range(cuotas)]
+
+
+def como_escribir_tasa(mes: str) -> str:
+    """El comando para escribir la tasa de ese mes. El actual no hay que decirlo; los demás sí."""
+    return "/tasa 29,1" if mes == db.mes_de(hoy()) else f"/tasa 29,1 {int(mes[5:7])} {mes[:4]}"
+
+
+def texto_cuotas(uid: int, compra: dict) -> str:
+    """Cómo queda una compra con crédito: de cuánto son las cuotas y cuántos intereses se pagan en total."""
+    monto, cuotas, mes = compra["monto"], compra["cuotas"], db.mes_de(compra["fecha"])
+    if cuotas == 1:
+        return "💳 Crédito, a 1 cuota: sin intereses"
+    if compra["sin_interes"]:
+        return f"💳 {cuotas} cuotas de {pesos(monto / cuotas)}, sin intereses"
+    tasa = db.tasa(uid, mes)
+    if tasa is None:
+        return (f"💳 {cuotas} cuotas de {pesos(monto / cuotas)} más intereses\n"
+                f"Para calcularlos me falta la tasa de tu tarjeta en {nombre_mes(mes)}: {como_escribir_tasa(mes)}\n"
+                f"{DONDE_TASA}")
+    total = sum(valor_cuotas(monto, cuotas, tasa["tasa_mes"]))
+    # Cada cuota es distinta, así que se dice el promedio, y sin precisión de más: $104.157 -> $104.000
+    promedio = total / cuotas
+    promedio = round(promedio, -3) if promedio >= 10_000 else promedio
+    return (f"💳 {cuotas} cuotas de unos {pesos(promedio)}\n"
+            f"Pagarás cerca de {pesos(total - monto)} de intereses ({porcentaje(tasa['tasa_ea'])} E.A.)")
+
+
+async def responder_cuotas(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Los botones de «¿A cuántas cuotas?»."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        _, mov_id, cuotas = consulta.data.split(":")
+        mov_id = int(mov_id)
+        if cuotas != "otro" and not 1 <= int(cuotas) <= ia_gemini.CUOTAS_MAXIMAS:
+            raise ValueError("cuotas fuera de rango")
+    except ValueError:
+        await contestar(consulta)
+        return
+    if cuotas == "otro":  # la pregunta y los botones se quedan, por si se arrepiente
+        ejemplo = f"Por ejemplo, para 10: /cuotas {mov_id} 10"
+        await contestar(consulta, ejemplo)
+        await cambiar_pregunta(consulta, PREGUNTA_CUOTAS,
+                               f"{PREGUNTA_CUOTAS}\n{ejemplo}\nSi es una promoción: /cuotas {mov_id} 10 sin interes",
+                               teclado_cuotas(mov_id))
+        return
+    try:
+        compra = db.fijar_cuotas(uid, mov_id, int(cuotas)) if esta_activa(uid) else None
+    except Exception:
+        log.exception("No pude guardar las cuotas del movimiento %s", mov_id)
+        await contestar(consulta, "No pude guardar las cuotas. Intenta de nuevo.", alerta=True)
+        return
+    if compra is None:
+        await contestar(consulta, "No encontré ese gasto entre los tuyos.", alerta=True)
+        return
+    await contestar(consulta, f"Listo: {plural_cuotas(compra['cuotas'])}")
+    await cambiar_pregunta(consulta, PREGUNTA_CUOTAS, texto_cuotas(uid, compra))
+
+
+async def fijar_cuotas(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/cuotas 45 3: el gasto 45 fue a 3 cuotas; /cuotas 45 3 sin interes, si era una promoción."""
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    try:
+        mov_id, cuotas = int(context.args[0]), int(context.args[1])
+        promocion = cats.normalizar(" ".join(context.args[2:]))
+        if promocion not in ("", "sin interes", "sin intereses") or not 1 <= cuotas <= ia_gemini.CUOTAS_MAXIMAS:
+            raise ValueError("no entendí las cuotas")
+    except (IndexError, ValueError):
+        await update.message.reply_text("⚠️ Uso: /cuotas <ID> <cuotas>. Los ID salen en /gastos.\n"
+                                        "Ejemplo: /cuotas 45 3\nSi es una promoción: /cuotas 45 3 sin interes")
+        return
+    compra = db.fijar_cuotas(fila["telegram_id"], mov_id, cuotas, bool(promocion))
+    if compra is None:
+        await update.message.reply_text("❌ No encontré un gasto tuyo con ese ID. Usa /gastos para ver los números.")
+        return
+    await update.message.reply_text(f"✅ {compra['descripcion'] or 'Compra'} · {pesos(compra['monto'])}\n"
+                                    f"{texto_cuotas(fila['telegram_id'], compra)}")
+
+
+async def fijar_tasa(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/tasa muestra la actual y las anteriores; /tasa 29,1 cambia la de este mes; /tasa 29,1 12, la de diciembre."""
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    uid, este_mes = fila["telegram_id"], db.mes_de(hoy())
+    # También sirve escribirla como la muestra el bot: /tasa 29,1 % E.A.
+    args = re.sub(r"%|\be\.?a\b\.?", " ", " ".join(context.args).lower()).split()
+    if not args:
+        tasas = db.tasas(uid)
+        if not tasas:
+            await update.message.reply_text("💳 Todavía no sé la tasa de tu tarjeta. "
+                                            f"Escríbela así: /tasa 29,1\n{DONDE_TASA}")
+            return
+        actual = db.tasa(uid, este_mes)
+        lineas = [f"💳 <b>Tu tasa: {porcentaje(actual['tasa_ea'])} E.A.</b> "
+                  f"({porcentaje(actual['tasa_mes'])} mensual)", ""]
+        lineas += [f"• {nombre_mes(t['mes']).capitalize()}: {porcentaje(t['tasa_ea'])}" for t in tasas[:12]]
+        lineas += ["", "Cambia la de este mes con /tasa 29,1",
+                   "La de otro mes lleva su número: /tasa 29,1 11"]
+        await update.message.reply_text("\n".join(lineas), parse_mode=HTML)
+        return
+    try:
+        tasa = leer_tasa(args[0])
+    except ValueError as e:
+        await update.message.reply_text(f"⚠️ {e}")
+        return
+    try:
+        mes = leer_mes(args[1:])
+        if mes > este_mes:
+            raise ValueError("ese mes todavía no llega")
+    except ValueError:
+        await update.message.reply_text("⚠️ Después de la tasa va el número de un mes que ya empezó.\n"
+                                        "Ejemplo: /tasa 29,1 12")
+        return
+    db.fijar_tasa(uid, mes, tasa)
+    await update.message.reply_text(f"💳 Tasa de {nombre_mes(mes)}: {porcentaje(tasa)} E.A.\n"
+                                    "La usan las compras que hiciste ese mes, hasta la última cuota.")
+
+
+async def responder_tasa(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Los botones de la pregunta del día 1. El mes va en el botón: así sirven aunque los toquen después."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        _, decision, mes = consulta.data.split(":")
+        datetime.date.fromisoformat(f"{mes}-01")
+        if decision not in ("igual", "cambio"):
+            raise ValueError("datos raros en el botón")
+    except ValueError:
+        await contestar(consulta)
+        return
+    try:
+        if not esta_activa(uid):
+            await contestar(consulta)
+            return
+        tasa = db.repetir_tasa(uid, mes) if decision == "igual" else None
+    except Exception:
+        log.exception("No pude guardar la tasa de %s", uid)
+        await contestar(consulta, "No pude guardar la tasa. Intenta de nuevo.", alerta=True)
+        return
+    await contestar(consulta)
+    texto = (f"💳 Tasa de {nombre_mes(mes)}: {porcentaje(tasa['tasa_ea'])} E.A." if tasa else
+             f"💳 Escribe la tasa de {nombre_mes(mes)} así: {como_escribir_tasa(mes)}\n{DONDE_TASA}")
+    await cambiar_mensaje(consulta, texto)
 
 
 # ============================================================================ consultas
@@ -613,6 +830,8 @@ async def ver_gastos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for m in movimientos:
         signo = "" if m["tipo"] == "gasto" else "+"
         medio = f" · {db.NOMBRE_MEDIO[m['medio_pago']]}" if m["medio_pago"] in db.NOMBRE_MEDIO else ""
+        if m["cuotas"]:
+            medio += f" a {plural_cuotas(m['cuotas'])}"
         fecha = datetime.date.fromisoformat(str(m["fecha"])[:10]).strftime("%d/%m")
         lineas.append(f"🔹 ID {m['id']} · {fecha} · {signo}{pesos(m['monto'])} · "
                       f"{esc(cats.nombre(m['subtipo']))} · {esc(m['descripcion'] or '')}{medio}")
@@ -889,7 +1108,8 @@ async def reporte_mensual(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def nuevo_mes(context: ContextTypes.DEFAULT_TYPE):
-    """Día 1, 9:00 a. m.: prepara el mes (trae los topes del anterior si hace falta) y los muestra, una vez."""
+    """Día 1, 9:00 a. m.: prepara el mes (trae los topes del anterior si hace falta) y los muestra, una vez.
+    Después pregunta la tasa de la tarjeta."""
     mes = db.mes_de(hoy())
     for u in db.usuarios("activo"):
         uid = u["telegram_id"]
@@ -912,6 +1132,28 @@ async def nuevo_mes(context: ContextTypes.DEFAULT_TYPE):
             log.exception("No pude preparar el mes de %s", uid)
             continue
         if await enviar(context, uid, texto):
+            db.marcar_hecho(clave)
+    await preguntar_tasa(context)
+
+
+async def preguntar_tasa(context: ContextTypes.DEFAULT_TYPE):
+    """Día 1, después de los topes: la tasa de la tarjeta puede cambiar cada mes. Pregunta una sola vez, y solo a
+    quien usa crédito y todavía no la ha escrito."""
+    mes = db.mes_de(hoy())
+    for u in db.usuarios("activo"):
+        uid = u["telegram_id"]
+        clave = f"tasa:{mes}:{uid}"
+        ultima = db.tasa(uid, mes)
+        if db.hecho(clave) or not db.usa_credito(uid) or (ultima and ultima["mes"] == mes):
+            continue
+        texto, teclado = "💳 ¿Qué tasa tiene tu tarjeta este mes?", None
+        if ultima:
+            texto += f" La última fue {porcentaje(ultima['tasa_ea'])} E.A."
+            teclado = InlineKeyboardMarkup([[InlineKeyboardButton("Sigue igual", callback_data=f"tasa:igual:{mes}"),
+                                             InlineKeyboardButton("Cambió", callback_data=f"tasa:cambio:{mes}")]])
+        else:  # compró a cuotas, pero nunca ha escrito una tasa
+            texto += f" Escríbela así: {como_escribir_tasa(mes)}\n{DONDE_TASA}"
+        if await enviar(context, uid, texto, reply_markup=teclado):
             db.marcar_hecho(clave)
 
 
@@ -970,6 +1212,8 @@ async def al_iniciar(app):
         BotCommand("tope", "Tus topes del mes"),
         BotCommand("gastos", "Tus últimos movimientos"),
         BotCommand("borrar", "Borrar un movimiento por su ID"),
+        BotCommand("cuotas", "A cuántas cuotas fue un gasto"),
+        BotCommand("tasa", "La tasa de tu tarjeta"),
         BotCommand("categorias", "Las categorías y sus claves"),
         BotCommand("exportar", "Tus movimientos en Excel"),
         BotCommand("gasto", "Registrar un gasto sin IA"),
@@ -1002,6 +1246,8 @@ def main():
     app.add_handler(CommandHandler("gasto", registrar_gasto, filters=solo_nuevos))
     app.add_handler(CommandHandler("gastos", ver_gastos, filters=solo_nuevos))
     app.add_handler(CommandHandler("borrar", borrar_gasto, filters=solo_nuevos))
+    app.add_handler(CommandHandler("cuotas", fijar_cuotas, filters=solo_nuevos))
+    app.add_handler(CommandHandler("tasa", fijar_tasa, filters=solo_nuevos))
     app.add_handler(CommandHandler("resumen", resumen, filters=solo_nuevos))
     app.add_handler(CommandHandler("mes", consultar_mes, filters=solo_nuevos))
     app.add_handler(CommandHandler("tope", fijar_tope, filters=solo_nuevos))
@@ -1015,6 +1261,8 @@ def main():
     app.add_handler(CallbackQueryHandler(responder_acceso, pattern=r"^acceso:"))
     app.add_handler(CallbackQueryHandler(responder_medio, pattern=r"^medio:"))
     app.add_handler(CallbackQueryHandler(responder_gasto_normal, pattern=r"^gasto:"))
+    app.add_handler(CallbackQueryHandler(responder_cuotas, pattern=r"^cuotas:"))
+    app.add_handler(CallbackQueryHandler(responder_tasa, pattern=r"^tasa:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & solo_nuevos, procesar_texto))
     app.add_handler(MessageHandler(filters.VOICE & solo_nuevos, procesar_audio))
     app.add_error_handler(manejar_error)

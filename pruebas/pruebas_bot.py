@@ -7,6 +7,7 @@ temporal con datos inventados. Tampoco dependen del día en que se corren. Desde
 """
 import asyncio
 import atexit
+import contextlib
 import datetime
 import io
 import itertools
@@ -42,6 +43,7 @@ import bot  # noqa: E402
 import categorias as cats  # noqa: E402
 import db  # noqa: E402
 import ia_gemini  # noqa: E402
+import probar_ia  # noqa: E402
 
 ADMIN, ANA, LAURA = 111111111, 222222222, 333333333
 FALLAS = []
@@ -99,6 +101,10 @@ class Enviado:
             raise BadRequest("Message is too long")
         self.text, self.kw = texto, kw
 
+    @property
+    def text_html(self):
+        return self.text
+
 
 def mensaje(texto):
     m = SimpleNamespace(text=texto, date=datetime.datetime(2026, 12, 18, 15, 0, tzinfo=datetime.timezone.utc),
@@ -131,10 +137,16 @@ def toca(data, uid=ADMIN, texto_html="", contesta=None):
     return SimpleNamespace(effective_user=q.from_user, effective_message=q.message, message=None, callback_query=q)
 
 
-def toca_boton(enviado, uid=ADMIN, contesta=None):
-    """Alguien toca el primer botón de un mensaje que mandó el bot."""
-    b = toca(enviado.kw["reply_markup"].inline_keyboard[0][0].callback_data, uid, contesta=contesta)
-    b.callback_query.message = enviado
+def botones(enviado):
+    """Los botones de un mensaje, fila por fila: {texto: datos}."""
+    return [{b.text: b.callback_data for b in fila} for fila in enviado.kw["reply_markup"].inline_keyboard]
+
+
+def toca_boton(enviado, uid=ADMIN, contesta=None, boton=None):
+    """Alguien toca un botón de un mensaje que mandó el bot: el que dice eso o, si no, el primero."""
+    datos = {texto: data for fila in botones(enviado) for texto, data in fila.items()}
+    b = toca(datos[boton or next(iter(datos))], uid, contesta=contesta)
+    b.callback_query.message, b.callback_query.edit_message_text = enviado, enviado.edit_text
     return b
 
 
@@ -152,7 +164,7 @@ def avisos(c):
 def entiende(**cambios):
     """Lo que Gemini habría entendido. Reemplaza a interpretar_texto o interpretar_audio."""
     datos = {"tipo": "gasto", "categoria": "comida", "monto": 18000.0, "descripcion": "Almuerzo",
-             "fecha": "2026-12-18", "medio_pago": None, "transcripcion": ""}
+             "fecha": "2026-12-18", "medio_pago": None, "cuotas": None, "sin_interes": False, "transcripcion": ""}
     return AsyncMock(return_value=datos | cambios)
 
 
@@ -177,6 +189,21 @@ async def manda(uid=ADMIN, c=None, **cambios):
     with patch.object(ia_gemini, "interpretar_texto", entiende(**cambios)):
         await bot.procesar_texto(u, c)
     return u.message.enviados[0], avisos(c)
+
+
+async def dice(frase, uid=ADMIN, **gemini):
+    """Alguien escribe esa frase y Gemini contesta eso, bien o mal. Devuelve lo que respondió el bot."""
+    u = escribe(frase, uid)
+    with gemini_contesta(**gemini):
+        await bot.procesar_texto(u, contexto())
+    return u.message.enviados[0]
+
+
+async def comando(funcion, orden="", uid=ADMIN):
+    """Alguien escribe un comando con esos argumentos. Devuelve el texto que respondió el bot."""
+    u = escribe("/comando", uid)
+    await funcion(u, contexto(*orden.split()))
+    return u.message.enviados[-1].text
 
 
 # ------------------------------------------------------------------------------ pruebas
@@ -376,11 +403,16 @@ async def prueba_medio_de_pago():
     await bot.responder_medio(b, contexto())
     revisar(b.callback_query.answer.await_args.kwargs["show_alert"] and db.movimiento(ADMIN, mov)["medio_pago"] is None,
             "nadie puede tocar un movimiento ajeno")
-    b = toca(f"medio:{mov}:tarjeta", ADMIN, pregunta, contesta=BadRequest("Query is too old"))
+    b = toca(f"medio:{mov}:debito", ADMIN, pregunta, contesta=BadRequest("Query is too old"))
     await bot.responder_medio(b, contexto())
     nuevo = b.callback_query.edit_message_text.await_args.args[0]
-    revisar(db.movimiento(ADMIN, mov)["medio_pago"] == "tarjeta" and "Medio de pago: Tarjeta" in nuevo
+    revisar(db.movimiento(ADMIN, mov)["medio_pago"] == "debito" and "Medio de pago: Débito" in nuevo
             and bot.PREGUNTA_MEDIO not in nuevo, "guarda el medio y cambia la pregunta, aunque el toque sea viejo")
+    b = toca(f"medio:{mov}:tarjeta", ADMIN, pregunta)
+    await bot.responder_medio(b, contexto())
+    revisar(db.movimiento(ADMIN, mov)["medio_pago"] == "tarjeta"
+            and b.callback_query.edit_message_text.await_args.args[0] == f"Almuerzo\n{bot.PREGUNTA_CUOTAS}",
+            "con crédito, el mismo mensaje pregunta las cuotas")
     b = toca(f"medio:{mov}:tarjeta", ADMIN, pregunta)
     b.callback_query.edit_message_text = AsyncMock(side_effect=BadRequest("Message is not modified"))
     await bot.responder_medio(b, contexto())
@@ -408,11 +440,13 @@ def guardados(uid=ADMIN):
 async def prueba_pago_de_tarjeta():
     base_nueva()
     pagos = ["Pagué la tarjeta", "pagué la tarjeta de crédito, 770 mil por PSE", "ayer le aboné 200k a la tarjeta",
-             "acabo de pagar la tarjeta", "el pago mínimo de la TC", "Factura tarjeta Visa", "Tarjeta de crédito 770.000"]
+             "acabo de pagar la tarjeta", "el pago mínimo de la TC", "Factura tarjeta Visa", "Tarjeta de crédito 770.000",
+             "pagué 2 cuotas de la tarjeta, 300 mil"]
     otros = ["pagué con la tarjeta 50 mil", "almuerzo 18 mil, pago tarjeta", "seguro de la tarjeta 15 mil",
              "pagué la factura del celular con la tarjeta", "pagué la cuota de manejo de la tarjeta",
              "pagué la cuota del préstamo", "pagué la tarjeta profesional", "pagué la tarjeta de propiedad de la moto",
-             "recargué la tarjeta del bus", "tarjeta de cumpleaños 5 mil", "pan 8 mil", ""]
+             "recargué la tarjeta del bus", "tarjeta de cumpleaños 5 mil", "pan 8 mil", "",
+             "tarjeta 300 mil a 3 cuotas", "pagué la cuota 3 de 12 del celular, 80 mil"]
     confundidas = ([t for t in pagos if not ia_gemini.parece_pago_tarjeta(t, "otros")]
                    + [t for t in otros if ia_gemini.parece_pago_tarjeta(t, "otros")])
     revisar(not confundidas, f"distingue pagar la tarjeta de comprar con ella {confundidas or ''}".strip())
@@ -531,6 +565,382 @@ async def prueba_gasto_normal():
         r, _ = await manda(**pago | {"categoria": categoria, "monto": ia_gemini.MONTO_MAXIMO, "medio_pago": "efectivo"})
         largos.append(len(toca_boton(r).callback_query.data.encode()))
     revisar(max(largos) <= 64, "los datos del botón caben en lo que deja Telegram (64 letras)")
+
+
+async def prueba_cuotas():
+    compras = {"zapatos 300 mil a 3 cuotas": (3, False), "Televisor a DOCE cuotas sin interés": (12, True),
+               "celular a 1 cuota": (1, False), "la compra fue en una sola cuota": (1, False),
+               "sin intereses, a treinta y seis cuotas con la tarjeta": (36, True), "a 3 cuotas de 100 mil": (3, False)}
+    otras = ["pagué la cuota 3 de 12 del celular, 80 mil", "pagué 2 cuotas de la tarjeta, 300 mil",
+             "le aboné a 2 cuotas del préstamo", "la cuota del celular, quedan 5 cuotas", "cuota de manejo",
+             "a 0 cuotas", "a 99 cuotas", "lo saqué a cuotas", ""]
+    confundidas = ([t for t, v in compras.items() if ia_gemini.leer_cuotas(t) != v]
+                   + [t for t in otras if ia_gemini.leer_cuotas(t) != (None, False)])
+    revisar(not confundidas, f"distingue comprar a cuotas de pagar una cuota {confundidas or ''}".strip())
+
+    base_nueva()
+    db.fijar_tasa(ADMIN, "2026-12", 28)
+    tasa = db.tasa(ADMIN, "2026-12")["tasa_mes"]
+    revisar([round(v) for v in bot.valor_cuotas(300000, 3, tasa)] == [106235, 104157, 102078],
+            "$300.000 a 3 cuotas al 28 % dan $106.235, $104.157 y $102.078")
+    revisar(bot.valor_cuotas(300000, 1, tasa) == [300000] and bot.valor_cuotas(300000, 3, 0) == [100000] * 3,
+            "a 1 cuota no hay intereses, y con tasa 0 tampoco")
+
+    # Las tres frases de probar_ia.py, con lo que contesta Gemini
+    r = await dice("zapatos 300 mil a 3 cuotas", categoria="compras", monto=300000, descripcion="zapatos")
+    m = db.ultimos(ADMIN, 1)[0]
+    revisar((m["tipo"], m["monto"], m["medio_pago"], m["cuotas"], m["sin_interes"]) == ("gasto", 300000, "tarjeta", 3, 0),
+            "«zapatos 300 mil a 3 cuotas» queda por $300.000, con tarjeta y a 3 cuotas")
+    revisar("💳 3 cuotas de unos $104.000\nPagarás cerca de $12.471 de intereses (28 % E.A.)" in r.text
+            and r.kw["reply_markup"] is None, "dice cuánto pagarás, y no pregunta nada más")
+    r = await dice("pagué la cuota 3 de 12 del celular, 80 mil", categoria="compras", monto=80000)
+    m = db.ultimos(ADMIN, 1)[0]
+    revisar((m["tipo"], m["monto"], m["medio_pago"], m["cuotas"]) == ("gasto", 80000, None, None)
+            and r.text.endswith(bot.PREGUNTA_MEDIO), "«pagué la cuota 3 de 12 del celular» es un gasto de $80.000, sin cuotas")
+    antes = guardados()
+    for tipo, detalle in [("pago_tarjeta", "bien"), ("gasto", "mal")]:
+        r = await dice("pagué 2 cuotas de la tarjeta, 300 mil", tipo=tipo, categoria="otros", monto=300000)
+        revisar(guardados() == antes and "No lo guardé como gasto" in r.text,
+                f"«pagué 2 cuotas de la tarjeta» es el pago de la tarjeta, aunque Gemini lo entienda {detalle}")
+
+    # Preguntando con los botones
+    r = await dice("zapatos 300 mil", categoria="compras", monto=300000)
+    revisar(list(botones(r)[0]) == ["💳 Crédito", "🏦 Débito", "💵 Efectivo"], "el botón de la tarjeta dice «Crédito»")
+    await bot.responder_medio(toca_boton(r, boton="💳 Crédito"), contexto())
+    mov = db.ultimos(ADMIN, 1)[0]["id"]
+    revisar(r.text.endswith(bot.PREGUNTA_CUOTAS) and bot.PREGUNTA_MEDIO not in r.text
+            and [list(f) for f in botones(r)] == [["1", "2", "3", "6"], ["12", "24", "36", "Otro"]],
+            "al tocarlo, el mismo mensaje pregunta las cuotas")
+    revisar(db.movimiento(ADMIN, mov)["cuotas"] is None, "si no contestas, las cuotas quedan sin confirmar")
+    await bot.responder_cuotas(toca_boton(r, boton="Otro"), contexto())
+    revisar(f"para 10: /cuotas {mov} 10\n" in r.text and "sin interes" in r.text and len(botones(r)) == 2,
+            "«Otro» muestra cómo escribirlo y deja los botones")
+    uno, otro = (toca_boton(r, contesta=BadRequest("Query is too old"), boton=b) for b in ("3", "3"))
+    await bot.responder_cuotas(uno, contexto())
+    revisar(db.movimiento(ADMIN, mov)["cuotas"] == 3 and r.text.endswith("$12.471 de intereses (28 % E.A.)")
+            and "/cuotas" not in r.text and r.kw["reply_markup"] is None,
+            "tocar 3 lo guarda y cambia la pregunta, aunque el toque sea viejo")
+    r.edit_text.side_effect = BadRequest("Message is not modified")
+    with TestLog("bot") as log:
+        await bot.responder_cuotas(otro, contexto())
+    revisar(db.movimiento(ADMIN, mov)["cuotas"] == 3 and "No pude cambiar" not in log.texto, "un doble toque no rompe nada")
+
+    r = await dice("mercado 90 mil con la tarjeta", categoria="comida", monto=90000, medio_pago="tarjeta")
+    mov = db.ultimos(ADMIN, 1)[0]["id"]
+    revisar(r.text.endswith(bot.PREGUNTA_CUOTAS) and "cuotas:" in str(botones(r)), "«con la tarjeta» pregunta solo las cuotas")
+    await bot.responder_cuotas(toca_boton(r, boton="1"), contexto())
+    revisar(db.movimiento(ADMIN, mov)["cuotas"] == 1 and r.text.endswith("a 1 cuota: sin intereses"),
+            "a 1 cuota no hay intereses")
+    r = await dice("me devolvieron 50 mil a la tarjeta", tipo="ingreso", categoria="otros_ingresos", monto=50000,
+                   medio_pago="tarjeta")
+    revisar("Ingreso" in r.text and r.kw["reply_markup"] is None, "un ingreso no pregunta las cuotas")
+    await dice("me pagaron 300 mil en 2 cuotas", tipo="ingreso", categoria="extra", monto=300000)
+    m = db.ultimos(ADMIN, 1)[0]
+    revisar((m["tipo"], m["medio_pago"], m["cuotas"]) == ("ingreso", None, None), "ni queda a cuotas, aunque las nombre")
+
+    # Lo que dices manda, por escrito, en una nota de voz o en /gasto
+    r = await dice("zapatos 300 mil a 6 cuotas sin interés", categoria="compras", monto=300000)
+    revisar("6 cuotas de $50.000, sin intereses" in r.text and db.ultimos(ADMIN, 1)[0]["sin_interes"] == 1,
+            "«sin interés» no cobra intereses")
+    await dice("le pagué al mecánico en 2 cuotas por Nequi, 90 mil", categoria="moto", monto=90000, medio_pago="debito")
+    m = db.ultimos(ADMIN, 1)[0]
+    revisar((m["medio_pago"], m["cuotas"]) == ("debito", None), "si dices otro medio de pago, no hay cuotas")
+    u, c = escribe(""), contexto()
+    u.message.voice = SimpleNamespace(file_id="abc", mime_type="audio/ogg")
+    c.bot.get_file.return_value = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(b"OggS")))
+    with gemini_contesta(categoria="compras", monto=300000, transcripcion="Unos zapatos de 300 mil a tres cuotas"):
+        await bot.procesar_audio(u, c)
+    revisar(db.ultimos(ADMIN, 1)[0]["cuotas"] == 3 and "3 cuotas" in u.message.enviados[1].text, "también en una nota de voz")
+    texto = await comando(bot.registrar_gasto, "300000 compras Zapatos a 3 cuotas")
+    m = db.ultimos(ADMIN, 1)[0]
+    revisar((m["medio_pago"], m["cuotas"]) == ("tarjeta", 3) and "3 cuotas de unos $104.000" in texto, "y en /gasto")
+
+    # Los topes y las vistas no cambian: la compra cuenta completa el día que la hiciste
+    base_nueva()
+    with dia(2026, 12, 18):
+        r = await dice("zapatos 300 mil a 3 cuotas", categoria="salidas", monto=300000)
+    with db.conectar() as con:
+        fila = con.execute("SELECT monto, mes, medio_pago FROM v_movimientos WHERE categoria = 'salidas'").fetchone()
+    revisar("llevas $300.000 de $200.000" in r.text and tuple(fila) == (300000, "2026-12", "tarjeta")
+            and "Gastos: $380.000" in bot.reporte_mes(ADMIN, "2026-12"),
+            "los topes, /mes y v_movimientos cuentan la compra completa ese mes")
+
+    r = await dice("computador 300 mil a 3 cuotas", categoria="compras", monto=300000)
+    mov = db.ultimos(ADMIN, 1)[0]["id"]
+    r2 = await dice("zapatos 300 mil con la tarjeta", categoria="compras", monto=300000, medio_pago="tarjeta")
+    for data in ("cuotas:abc:3", f"cuotas:{mov}:0", f"cuotas:{mov}:99", f"cuotas:{mov}:muchas", "cuotas:1:2:3"):
+        b = toca_boton(r2)
+        b.callback_query.data = data
+        await bot.responder_cuotas(b, contexto())
+        revisar(b.callback_query.answer.await_count == 1 and db.movimiento(ADMIN, mov)["cuotas"] == 3,
+                f"botón con datos raros ({data.split(':', 1)[1]}): deja de cargar y no cambia nada")
+    b = toca_boton(r2, boton="6")
+    with patch.object(db, "fijar_cuotas", side_effect=sqlite3.OperationalError("database is locked")):
+        await bot.responder_cuotas(b, contexto())
+    revisar("Intenta de nuevo" in b.callback_query.answer.await_args.args[0] and r2.text.endswith(bot.PREGUNTA_CUOTAS),
+            "si la base falla, lo dice y la pregunta sigue ahí")
+    b, r2.edit_text = toca_boton(r2, boton="6"), AsyncMock(side_effect=TimedOut("lento"))
+    b.callback_query.edit_message_text = r2.edit_text
+    await bot.responder_cuotas(b, contexto())
+    revisar(db.ultimos(ADMIN, 1)[0]["cuotas"] == 6 and "No pude" not in str(b.callback_query.answer.await_args_list),
+            "si Telegram falla después de guardar, no dice que no pudo")
+    b = toca(f"cuotas:{mov}:12")
+    b.callback_query.message = SimpleNamespace(message_id=1)  # de los mensajes muy viejos ya no llega el texto
+    await bot.responder_cuotas(b, contexto())
+    revisar(db.movimiento(ADMIN, mov)["cuotas"] == 12 and "12 cuotas" in b.callback_query.answer.await_args.args[0],
+            "en un mensaje muy viejo también las guarda")
+
+
+async def prueba_corregir_cuotas():
+    """/cuotas, y que nadie pueda cambiar las cuotas de otra persona."""
+    base_nueva()
+    db.fijar_tasa(ADMIN, "2026-12", 28)
+    mov = db.agregar_movimiento(ADMIN, "2026-12-18", "gasto", "compras", 300000, "Zapatos <3", "debito")
+    texto = await comando(bot.fijar_cuotas, f"{mov} 3")
+    m = db.movimiento(ADMIN, mov)
+    revisar((m["medio_pago"], m["cuotas"], m["sin_interes"]) == ("tarjeta", 3, 0) and "Zapatos <3 · $300.000" in texto
+            and "$12.471" in texto, "/cuotas ID 3 lo pasa a crédito, a 3 cuotas")
+    revisar("Crédito a 3 cuotas" in await comando(bot.ver_gastos), "/gastos dice a cuántas cuotas quedó")
+    texto = await comando(bot.fijar_cuotas, f"{mov} 3 sin interés")
+    revisar(db.movimiento(ADMIN, mov)["sin_interes"] == 1 and "3 cuotas de $100.000, sin intereses" in texto,
+            "/cuotas ID 3 sin interes no cobra intereses")
+    await comando(bot.fijar_cuotas, f"{mov} 6")
+    revisar([db.movimiento(ADMIN, mov)[c] for c in ("cuotas", "sin_interes")] == [6, 0], "y se puede volver a corregir")
+    for orden in ("", f"{mov}", f"{mov} 0", f"{mov} 61", f"{mov} tres", f"{mov} 3 con interes", "x 3"):
+        revisar("Uso" in await comando(bot.fijar_cuotas, orden) and db.movimiento(ADMIN, mov)["cuotas"] == 6,
+                f"/cuotas {orden.replace(str(mov), 'ID')}: lo explica y no cambia nada")
+
+    db.agregar_movimiento(ANA, "2026-12-18", "gasto", "compras", 50000, "Camisa", "tarjeta")
+    revisar("No encontré" in await comando(bot.fijar_cuotas, f"{mov} 12", ANA), "/cuotas no toca lo ajeno")
+    b = toca(f"cuotas:{mov}:12", ANA, bot.PREGUNTA_CUOTAS)
+    await bot.responder_cuotas(b, contexto())
+    revisar(b.callback_query.answer.await_args.kwargs["show_alert"] and db.movimiento(ADMIN, mov)["cuotas"] == 6,
+            "tampoco con los botones")
+    ingreso = db.agregar_movimiento(ADMIN, "2026-12-18", "ingreso", "extra", 50000, "Venta")
+    revisar("No encontré" in await comando(bot.fijar_cuotas, f"{ingreso} 3") and db.movimiento(ADMIN, ingreso)["cuotas"] is None,
+            "un ingreso no tiene cuotas")
+    db.cambiar_estado(ANA, "rechazado")
+    suyo = db.ultimos(ANA, 1)[0]["id"]
+    await bot.responder_cuotas(toca(f"cuotas:{suyo}:3", ANA, bot.PREGUNTA_CUOTAS), contexto())
+    revisar(db.movimiento(ANA, suyo)["cuotas"] is None, "una cuenta rechazada ya no cambia nada")
+    await comando(bot.fijar_cuotas, f"{mov} 3 sin interes")
+    db.fijar_medio(ADMIN, mov, "efectivo")
+    m = db.movimiento(ADMIN, mov)
+    revisar((m["medio_pago"], m["cuotas"], m["sin_interes"]) == ("efectivo", None, 0), "si pasa a efectivo, pierde las cuotas")
+
+
+async def prueba_tasa():
+    base_nueva()
+    with dia(2026, 12, 18):
+        r = await dice("zapatos 300 mil a 3 cuotas", categoria="compras", monto=300000)
+        revisar("3 cuotas de $100.000 más intereses" in r.text and r.text.count("/tasa 29,1") == 1
+                and "diciembre de 2026: /tasa 29,1\n" in r.text, "si no sabe la tasa, la pide")
+        r = await dice("ayer zapatos 300 mil a 3 cuotas", categoria="compras", monto=300000, fecha="2026-11-30")
+        revisar("noviembre de 2026: /tasa 29,1 11 2026\n" in r.text, "si la compra es de otro mes, pide la de ese mes")
+        revisar("Todavía no sé" in await comando(bot.fijar_tasa), "/tasa sin ninguna guardada dice cómo escribirla")
+
+        for texto, tasa in [("28", 28), ("29,1", 29.1), ("29.1", 29.1), ("27,5%", 27.5), ("28 % E.A.", 28)]:
+            respuesta = await comando(bot.fijar_tasa, texto)
+            revisar(db.tasa(ADMIN, "2026-12")["tasa_ea"] == tasa and "diciembre de 2026" in respuesta, f"/tasa {texto}")
+        for texto, pista in [("2,1", "mensual"), ("291", "coma"), ("29,", "así: /tasa"), ("veinte", "así: /tasa"),
+                             ("-28", "así: /tasa"), ("29,1 13", "número de un mes"), ("29,1 enero", "número de un mes"),
+                             ("29,1 1 2027", "ya empezó")]:
+            revisar(pista in await comando(bot.fijar_tasa, texto) and [t["tasa_ea"] for t in db.tasas(ADMIN)] == [28],
+                    f"/tasa {texto}: lo explica y no la guarda")
+        await comando(bot.fijar_tasa, "24 11")
+        texto = await comando(bot.fijar_tasa)
+        revisar("Tu tasa: 28 % E.A.</b> (2,08 % mensual)" in texto
+                and "Diciembre de 2026: 28 %\n• Noviembre de 2026: 24 %" in texto, "/tasa muestra la actual y las anteriores")
+        revisar("Todavía no sé" in await comando(bot.fijar_tasa, uid=ANA) and db.tasa(ANA, "2026-12") is None,
+                "la tasa de una persona no es la de otra")
+
+        # Cada compra usa la tasa de su mes, hasta la última cuota
+        for fecha, tasa in [("2026-11-30", "24 %"), ("2026-12-01", "28 %")]:
+            r = await dice("zapatos 300 mil a 3 cuotas", categoria="compras", monto=300000, fecha=fecha)
+            revisar(f"({tasa} E.A.)" in r.text, f"una compra del {fecha} usa la tasa de ese mes")
+    with dia(2027, 2, 10):
+        mov = db.agregar_movimiento(ADMIN, "2027-02-10", "gasto", "compras", 300000, "Zapatos", "tarjeta")
+        revisar("(28 % E.A.)" in await comando(bot.fijar_cuotas, f"{mov} 3"),
+                "si ese mes no tiene tasa, usa la última anterior")
+        await comando(bot.fijar_tasa, "31,5")
+        await comando(bot.fijar_tasa, "20 12")
+        revisar("(31,5 % E.A.)" in await comando(bot.fijar_cuotas, f"{mov} 3")
+                and [t["tasa_ea"] for t in db.tasas(ADMIN)] == [31.5, 20, 24],
+                "cambiar la de un mes no toca las demás, y en febrero «12» es el diciembre que pasó")
+        revisar(db.tasa(ADMIN, "2026-10") is None, "una tasa nueva no sirve para lo que compraste antes")
+
+
+async def prueba_tasa_dia_1():
+    """La pregunta del día 1: a quién, cuándo y una sola vez."""
+    async def nuevo_mes(falla=None):
+        c = contexto(falla=falla)
+        await bot.nuevo_mes(c)
+        return [(a.args[0], Enviado(a.args[1], a.kwargs)) for a in c.bot.send_message.await_args_list]
+
+    base_nueva()
+    db.registrar_pendiente(LAURA, "Laura")
+    db.cambiar_estado(LAURA, "activo")
+    db.fijar_tasa(ADMIN, "2026-11", 28)
+    db.agregar_movimiento(ANA, "2026-12-18", "gasto", "compras", 300000, "Zapatos", "tarjeta", 3)
+    db.agregar_movimiento(LAURA, "2026-12-18", "gasto", "comida", 50000, "Mercado", "tarjeta", 1)
+    with dia(2027, 1, 1, 9):
+        mandados = await nuevo_mes()
+        preguntas = {uid: e for uid, e in mandados if "¿Qué tasa tiene" in e.text}
+        revisar([uid for uid, _ in mandados[-2:]] == [ADMIN, ANA] and set(preguntas) == {ADMIN, ANA},
+                "el día 1, después de los topes, solo pregunta a quien usa crédito")
+        revisar(preguntas[ADMIN].text == "💳 ¿Qué tasa tiene tu tarjeta este mes? La última fue 28 % E.A."
+                and list(botones(preguntas[ADMIN])[0]) == ["Sigue igual", "Cambió"], "ofrece dejar la última")
+        revisar("Escríbela así: /tasa 29,1" in preguntas[ANA].text and preguntas[ANA].kw["reply_markup"] is None,
+                "a quien nunca ha escrito una, se la pide")
+        revisar(not await nuevo_mes(), "no pregunta dos veces el mismo mes")
+
+        r = preguntas[ADMIN]
+        for data in ("tasa:igual:enero", "tasa:otra:2027-01", "tasa:igual"):
+            b = toca_boton(r)
+            b.callback_query.data = data
+            await bot.responder_tasa(b, contexto())
+            revisar(b.callback_query.answer.await_count == 1 and len(db.tasas(ADMIN)) == 1,
+                    f"botón con datos raros ({data}): deja de cargar y no guarda nada")
+        b = toca_boton(r)
+        with patch.object(db, "repetir_tasa", side_effect=sqlite3.OperationalError("database is locked")):
+            await bot.responder_tasa(b, contexto())
+        revisar("Intenta de nuevo" in b.callback_query.answer.await_args.args[0] and r.text.startswith("💳 ¿Qué tasa"),
+                "si la base falla, lo dice y la pregunta sigue ahí")
+        await bot.responder_tasa(toca_boton(r, contesta=BadRequest("Query is too old")), contexto())
+        revisar(db.tasa(ADMIN, "2027-01")["mes"] == "2027-01" and r.text == "💳 Tasa de enero de 2027: 28 % E.A.",
+                "«Sigue igual» guarda la misma para este mes")
+
+    with dia(2027, 2, 2):  # el bot estaba apagado el día 1
+        db.marcar_hecho(f"tasa:2027-02:{ANA}")
+        app = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+        with patch.object(bot, "reporte_mensual", AsyncMock()):
+            await bot.ponerse_al_dia(app)
+            await bot.ponerse_al_dia(app)
+        preguntas = [a for a in app.bot.send_message.await_args_list if "¿Qué tasa tiene" in a.args[1]]
+        revisar(len(preguntas) == 1, "si estaba apagado, pregunta al prender, una sola vez")
+        r = Enviado(preguntas[0].args[1], preguntas[0].kwargs)
+        igual, cambio = toca_boton(r, boton="Sigue igual"), toca_boton(r, boton="Cambió")
+        await bot.responder_tasa(cambio, contexto())
+        revisar("febrero de 2027 así: /tasa 29,1\n" in r.text and len(db.tasas(ADMIN)) == 2, "«Cambió» dice cómo escribirla")
+        await comando(bot.fijar_tasa, "30")
+        await bot.responder_tasa(igual, contexto())
+        revisar(db.tasa(ADMIN, "2027-02")["tasa_ea"] == 30 and "30 %" in r.text,
+                "un «Sigue igual» atrasado no borra la que ya escribiste")
+    with dia(2027, 3, 5):
+        await bot.responder_tasa(cambio, contexto())
+        revisar("febrero de 2027 así: /tasa 29,1 2 2027" in r.text, "y un «Cambió» atrasado pide la de su mes")
+
+    with dia(2027, 3, 1, 9):
+        await comando(bot.fijar_tasa, "31")
+        db.cambiar_estado(ANA, "rechazado")
+        revisar(not [e for _, e in await nuevo_mes() if "tasa" in e.text],
+                "no pregunta si ya la escribiste, ni a una cuenta rechazada")
+    b = toca("tasa:igual:2027-03", ANA)
+    db.fijar_tasa(ANA, "2027-02", 25)
+    await bot.responder_tasa(b, contexto())
+    revisar(len(db.tasas(ANA)) == 1, "una cuenta rechazada ya no guarda nada")
+    with db.conectar() as con:
+        con.execute("UPDATE usuarios SET corte_tarjeta = 20 WHERE telegram_id = ?", (LAURA,))
+    with dia(2027, 4, 1, 9):
+        db.marcar_hecho("aviso_mes:2027-04:" + str(ADMIN))
+        db.marcar_hecho("tasa:2027-04:" + str(ADMIN))
+        primera, segunda = await nuevo_mes(falla=[None, TimedOut("lento")]), await nuevo_mes()
+        revisar([uid for uid, _ in primera] == [LAURA, LAURA] and [uid for uid, _ in segunda] == [LAURA],
+                "también pregunta a quien configuró su tarjeta, y si no le llega se reintenta")
+
+
+# Lo que la versión 1.3 crea y escribe en la base, tal como era. actualizar.sh puede devolver el código a una
+# versión anterior, pero no los datos: esa versión tiene que poder trabajar con la base nueva.
+TABLA_1_3 = """
+CREATE TABLE transacciones (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    tipo TEXT CHECK (tipo IN ('ingreso', 'gasto')), subtipo TEXT, monto REAL, descripcion TEXT, usuario_id INTEGER,
+    medio_pago TEXT, plan_id INTEGER, creado TEXT)
+"""
+VISTAS_1_3 = """
+DROP VIEW IF EXISTS v_movimientos;
+CREATE VIEW v_movimientos AS
+SELECT t.id, t.usuario_id, date(t.fecha) AS fecha, substr(t.fecha, 1, 7) AS mes, t.tipo, t.subtipo AS categoria,
+       COALESCE(c.nombre, t.subtipo) AS categoria_nombre, t.monto, t.descripcion, t.medio_pago, t.plan_id,
+       (t.plan_id IS NOT NULL) AS planeado
+FROM transacciones t LEFT JOIN categorias c ON c.clave = t.subtipo;
+DROP VIEW IF EXISTS v_presupuesto_mes;
+CREATE VIEW v_presupuesto_mes AS
+SELECT m.usuario_id, m.mes, m.categoria, COALESCE(c.nombre, m.categoria) AS categoria_nombre,
+       SUM(m.presupuesto) AS presupuesto, SUM(m.gastado) AS gastado, SUM(m.presupuesto) - SUM(m.gastado) AS restante,
+       CASE WHEN SUM(m.presupuesto) > 0 THEN ROUND(100.0 * SUM(m.gastado) / SUM(m.presupuesto), 1) END AS pct
+FROM (SELECT usuario_id, mes, categoria, monto AS presupuesto, 0.0 AS gastado FROM presupuestos
+      UNION ALL
+      SELECT usuario_id, substr(fecha, 1, 7), subtipo, 0.0, COALESCE(monto, 0) FROM transacciones WHERE tipo = 'gasto') m
+LEFT JOIN categorias c ON c.clave = m.categoria
+GROUP BY m.usuario_id, m.mes, m.categoria
+"""
+GUARDAR_1_3 = """
+INSERT INTO transacciones (fecha, tipo, subtipo, monto, descripcion, usuario_id, medio_pago, creado)
+VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+"""
+
+
+async def prueba_cambio_de_version():
+    """Una base de la 1.3 recibe el bot nuevo, y una base nueva vuelve a manos de la 1.3."""
+    os.environ["DB_PATH"] = os.path.join(TMP, "vieja.db")
+    gasto = ("2026-12-05", "gasto", "comida", 50000, "Mercado", ADMIN, "tarjeta")
+    with db.conectar() as con:
+        con.execute(TABLA_1_3)
+        con.execute(GUARDAR_1_3, gasto)
+        con.execute("PRAGMA user_version = 2")
+    db.preparar(ADMIN, "Admin")
+    db.preparar(ADMIN, "Admin")  # la segunda vez ya no hay nada que agregar
+    m = db.ultimos(ADMIN, 9)
+    revisar([(x["monto"], x["medio_pago"], x["cuotas"], x["sin_interes"]) for x in m] == [(50000, "tarjeta", None, 0)],
+            "una base de la 1.3 recibe las columnas nuevas y conserva sus gastos")
+    revisar("3 cuotas" in await comando(bot.fijar_cuotas, f"{m[0]['id']} 3"), "y se les pueden poner cuotas")
+
+    vieja = db.ruta_base()
+    base_nueva()
+    with db.conectar() as una, db.conectar(vieja) as otra:
+        columnas = [[tuple(c) for c in con.execute("PRAGMA table_info(transacciones)")] for con in (una, otra)]
+    revisar(columnas[0] == columnas[1], "una base nueva y una actualizada quedan con las mismas columnas")
+
+    db.fijar_tasa(ADMIN, "2026-12", 28)
+    compra = db.agregar_movimiento(ADMIN, "2026-12-18", "gasto", "salidas", 300000, "Concierto", "tarjeta", 3)
+
+    def vistas(con):
+        return [[tuple(f) for f in con.execute(f"SELECT * FROM {v} ORDER BY 1, 2, 3")]
+                for v in ("v_movimientos", "v_presupuesto_mes")]
+    with db.conectar() as con:  # aquí trabaja la 1.3
+        antes = vistas(con)
+        db.ejecutar_sql(con, VISTAS_1_3)
+        mov = con.execute(GUARDAR_1_3, gasto).lastrowid
+        durante = vistas(con)
+        con.execute("DELETE FROM transacciones WHERE id = ? AND usuario_id = ?", (mov, ADMIN))
+        revisar(vistas(con) == antes and len(durante[0]) == len(antes[0]) + 1,
+                "la 1.3 rehace sus vistas, registra y borra en la base nueva")
+    db.preparar(ADMIN, "Admin")
+    revisar(db.movimiento(ADMIN, compra)["cuotas"] == 3 and db.tasa(ADMIN, "2026-12")["tasa_ea"] == 28,
+            "al volver el bot nuevo, las cuotas y las tasas siguen ahí")
+
+
+async def prueba_probar_ia():
+    """probar_ia.py, con un Gemini de mentira que siempre acierta."""
+    acierta = {frase: esperado for frase, esperado in probar_ia.EJEMPLOS}
+
+    async def interpretar(frase, turnos):
+        if acierta.get(frase, {}) is None:
+            raise ia_gemini.MensajeSinRegistro("No es un registro")
+        return entiende().return_value | acierta.get(frase, {})
+
+    async def correr_con(*args):
+        with patch.object(ia_gemini, "interpretar_texto", interpretar), patch.object(sys, "argv", ["probar_ia.py", *args]), \
+                patch.object(asyncio, "sleep", AsyncMock()) as espera, contextlib.redirect_stdout(io.StringIO()) as salida:
+            resultado = await probar_ia.main()
+        return resultado, [a.args[0] for a in espera.await_args_list], salida.getvalue()
+
+    resultado, esperas, salida = await correr_con()
+    revisar(resultado == 0 and "Todo bien" in salida and esperas == [probar_ia.ESPERA] * (len(acierta) - 1),
+            "espera entre una consulta y otra")
+    revisar(60 / probar_ia.ESPERA <= 12, "hace máximo 12 consultas por minuto")
+    revisar((await correr_con("pan 8 mil"))[1] == [], "con una sola frase no espera")
 
 
 async def prueba_topes():
@@ -846,7 +1256,8 @@ async def prueba_fallas():
         await bot.procesar_texto(u, contexto())
     ultimo = u.message.enviados[0].edit_text.await_args
     revisar(len(db.ultimos(ADMIN, 99)) == antes + 1 and "Guardado (ID" in ultimo.args[0]
-            and ultimo.kwargs["reply_markup"] is not None, "si falla la confirmación, dice que sí guardó y deja los botones")
+            and ultimo.args[0].endswith(bot.PREGUNTA_MEDIO) and ultimo.kwargs["reply_markup"] is not None,
+            "si falla la confirmación, dice que sí guardó y deja la pregunta con sus botones")
     with patch.object(db, "agregar_movimiento", side_effect=sqlite3.OperationalError("disk full")):
         r, _ = await manda()
         u = escribe("/gasto")
@@ -883,9 +1294,9 @@ async def prueba_arranque():
     comandos = [h for h in manejadores if isinstance(h, CommandHandler)]
     revisar("callback_query" in capturado["kwargs"]["allowed_updates"], "le pide a Telegram también los toques de los botones")
     revisar(sorted(h.pattern.pattern for h in manejadores if isinstance(h, CallbackQueryHandler))
-            == ["^acceso:", "^gasto:", "^medio:"], "los tres tipos de botón están conectados")
-    revisar(len(comandos) == 15 and all("ChatType.PRIVATE" in str(h.filters) for h in comandos),
-            "los 15 comandos solo funcionan en chats privados")
+            == ["^acceso:", "^cuotas:", "^gasto:", "^medio:", "^tasa:"], "los cinco tipos de botón están conectados")
+    revisar(len(comandos) == 17 and all("ChatType.PRIVATE" in str(h.filters) for h in comandos),
+            "los 17 comandos solo funcionan en chats privados")
     trabajos = {j.name: j.job for j in capturado["app"].job_queue.jobs()}
     revisar(set(trabajos) == {"reporte_mensual", "nuevo_mes", "ponerse_al_dia_luego"}
             and trabajos["reporte_mensual"].misfire_grace_time == trabajos["nuevo_mes"].misfire_grace_time == 3600,
@@ -896,6 +1307,9 @@ async def correr():
     grupos = [("Utilidades", prueba_utilidades), ("Base de datos", prueba_base), ("Acceso y permisos", prueba_acceso),
               ("Registrar", prueba_registrar), ("Medio de pago", prueba_medio_de_pago),
               ("Pago de la tarjeta", prueba_pago_de_tarjeta), ("Botón «gasto normal»", prueba_gasto_normal),
+              ("Cuotas", prueba_cuotas), ("Corregir las cuotas", prueba_corregir_cuotas),
+              ("Tasa de la tarjeta", prueba_tasa), ("La tasa, el día 1", prueba_tasa_dia_1),
+              ("Cambio de versión", prueba_cambio_de_version), ("probar_ia.py", prueba_probar_ia),
               ("Topes y alertas", prueba_topes), ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar),
               ("Tareas del día 1", prueba_dia_1), ("Gemini (sin llamar a Google)", prueba_gemini),
               ("Turnos", prueba_turnos), ("Cuando algo falla", prueba_fallas), ("Arranque", prueba_arranque)]

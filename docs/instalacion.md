@@ -26,7 +26,7 @@ cp .env.ejemplo .env && chmod 600 .env
 nano .env
 ```
 
-Comprueba que todo funciona antes de seguir. Las primeras pruebas no usan internet; las segundas hacen quince consultas a Gemini:
+Comprueba que todo funciona antes de seguir. Las primeras pruebas no usan internet; las segundas hacen dieciocho consultas a Gemini y tardan unos dos minutos:
 
 ```bash
 ./venv/bin/python pruebas/pruebas_bot.py
