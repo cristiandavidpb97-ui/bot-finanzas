@@ -251,10 +251,15 @@ def usuarios(estado: str | None = None) -> list[dict]:
 # ----------------------------------------------------------------------------- movimientos
 
 def agregar_movimiento(usuario_id: int, fecha: str, tipo: str, categoria: str, monto: float,
-                       descripcion: str, medio: str | None = None) -> int:
+                       descripcion: str, medio: str | None = None, una_vez: str | None = None) -> int | None:
+    """Guarda un movimiento y devuelve su ID. Con 'una_vez' (una clave para la tabla hechos) solo guarda la
+    primera vez y después devuelve None: así, tocar dos veces un botón no repite el gasto. La clave y el
+    movimiento van en la misma transacción: quedan los dos o no queda ninguno."""
     if medio not in MEDIOS:
         medio = None
     with conectar() as con:
+        if una_vez and con.execute("INSERT OR IGNORE INTO hechos (clave) VALUES (?)", (una_vez,)).rowcount == 0:
+            return None
         cur = con.execute(
             """INSERT INTO transacciones (fecha, tipo, subtipo, monto, descripcion, usuario_id, medio_pago, creado)
                VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))""",

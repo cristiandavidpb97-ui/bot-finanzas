@@ -10,6 +10,7 @@ Está hecho en Python y corre las 24 horas en una Raspberry Pi 4.
 - **Varias cuentas.** Cada persona usa el mismo bot y solo ve lo suyo. Quien llega nuevo queda pendiente hasta que el administrador lo aprueba con un botón.
 - **Presupuesto por categoría.** Topes mensuales, con un aviso al llegar al 80 % y otro si te pasas. El día 1 manda el reporte del mes que terminó y trae los topes al mes nuevo.
 - **Medio de pago.** Si no lo dijiste, lo pregunta con botones: tarjeta, débito o efectivo.
+- **No cuenta dos veces.** Pagar la factura de la tarjeta no es un gasto, porque cada compra ya se registró. El bot lo reconoce y no la suma.
 - **Tus datos son tuyos.** `/exportar` manda todos tus movimientos en Excel.
 - **Turnos de trabajo.** El administrador anota horas extra y recargos, que van a una hoja de Google Sheets.
 

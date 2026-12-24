@@ -26,7 +26,7 @@ GASTOS = [
     ("regalos", "Regalos y celebraciones", "regalos, cumpleaños, flores, celebraciones y Navidad"),
     ("salud", "Salud y droguería", "citas médicas, medicamentos, droguería, vitaminas y exámenes"),
     ("formacion", "Formación", "cursos, libros, universidad y certificaciones"),
-    ("otros", "Otros e imprevistos", "cosas de la casa, herramientas, aseo, corte de pelo, trámites, pagos de créditos "
+    ("otros", "Otros e imprevistos", "cosas de la casa, herramientas, aseo, corte de pelo, trámites, cuotas de préstamos "
                                      "y todo lo que no encaje en otra categoría"),
     ("viajes", "Viajes", "vuelos, hospedaje, paseos, vacaciones y gastos durante un viaje"),
     ("grado", "Grado", "derechos de grado, toga, ceremonia y celebración del grado"),

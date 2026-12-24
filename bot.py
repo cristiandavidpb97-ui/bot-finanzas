@@ -1,8 +1,9 @@
 # =============================================================================
-# bot.py - Asistente de finanzas personales en Telegram (versión 2, etapa 1.3)
+# bot.py - Asistente de finanzas personales en Telegram (versión 2, etapa 2)
 #
 #   * Escribes o mandas una nota de voz con lo que gastaste o recibiste; Gemini la convierte en
 #     un registro (ia_gemini.py) y queda guardado en SQLite (db.py).
+#   * Pagar la factura de la tarjeta no se guarda como gasto: cada compra ya se registró cuando se hizo.
 #   * Varias cuentas: cada persona usa el mismo bot desde su Telegram y solo ve lo suyo.
 #     Quien escribe /start queda pendiente hasta que el administrador lo aprueba.
 #   * Topes por mes y categoría, con un aviso al llegar al 80 % y otro si te pasas.
@@ -49,6 +50,7 @@ PESTANA_NOMINA = "Registro_Bot"
 ZONA = ZoneInfo("America/Bogota")
 HTML = ParseMode.HTML
 PREGUNTA_MEDIO = "¿Cómo lo pagaste?"
+PAGO_TARJETA = "Pago de tarjeta"  # la descripción, si no hay otra
 MAX_DESCRIPCION = 200       # letras; más largo no cabe en los mensajes de Telegram
 MAX_TRANSCRIPCION = 500     # letras de una nota de voz que se muestran de vuelta
 MESES = ["", "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
@@ -90,6 +92,11 @@ def fecha_mensaje(update: Update) -> datetime.date:
 
 def nombre_mes(mes: str) -> str:
     return f"{MESES[int(mes[5:7])]} de {mes[:4]}"
+
+
+def fecha_bonita(fecha: str) -> str:
+    """'2026-12-18' -> '18/12/2026'"""
+    return datetime.date.fromisoformat(fecha).strftime("%d/%m/%Y")
 
 
 async def enviar(context, uid: int, texto: str, **kwargs) -> bool:
@@ -373,31 +380,38 @@ async def revisar_tope(context: ContextTypes.DEFAULT_TYPE, uid: int, categoria: 
 
 
 async def guardar_registro(update: Update, context: ContextTypes.DEFAULT_TYPE, fila: dict, datos: dict, mensaje):
-    fecha = datetime.date.fromisoformat(datos["fecha"])
-    fecha_bonita = fecha.strftime("%d/%m/%Y")
-    descripcion = datos["descripcion"][:MAX_DESCRIPCION]
+    datos = {**datos, "descripcion": datos["descripcion"][:MAX_DESCRIPCION]}
 
     if datos["tipo"] == "turno":
         if not es_admin(fila):
             await mensaje.edit_text("Las horas de trabajo todavía no están activas para tu cuenta.")
             return
-        await anotar_turno(mensaje, fecha_bonita, datos["categoria"], float(datos["monto"]), descripcion)
+        await anotar_turno(mensaje, fecha_bonita(datos["fecha"]), datos["categoria"], float(datos["monto"]),
+                           datos["descripcion"])
+        return
+    if datos["tipo"] == "pago_tarjeta":
+        await avisar_pago_tarjeta(mensaje, datos)
         return
 
     uid = fila["telegram_id"]
-    medio = datos.get("medio_pago")
     mov_id = db.agregar_movimiento(uid, datos["fecha"], datos["tipo"], datos["categoria"], datos["monto"],
-                                   descripcion, medio)
-    # Desde aquí el movimiento YA quedó guardado: pase lo que pase con Telegram, nunca decir que no.
+                                   datos["descripcion"], datos["medio_pago"])
+    await mostrar_registro(context, uid, mov_id, datos, mensaje)
+
+
+async def mostrar_registro(context: ContextTypes.DEFAULT_TYPE, uid: int, mov_id: int, datos: dict, mensaje) -> None:
+    """Muestra lo que quedó guardado, revisa el tope y pregunta el medio de pago si falta.
+    El movimiento YA está en la base: pase lo que pase con Telegram, aquí nunca se dice que no."""
+    medio = datos["medio_pago"]
     respaldo = f"✅ Guardado (ID {mov_id}). No pude mostrar el detalle; míralo con /gastos."
     try:
         icono, tipo = ("💸", "Gasto") if datos["tipo"] == "gasto" else ("💵", "Ingreso")
         lineas = [
             f"✨ <b>Registrado</b> (ID {mov_id})",
-            f"🗓️ {fecha_bonita}",
+            f"🗓️ {fecha_bonita(datos['fecha'])}",
             f"{icono} {tipo} · {esc(cats.nombre(datos['categoria']))}",
             f"💰 {pesos(datos['monto'])}",
-            f"📝 {esc(descripcion)}",
+            f"📝 {esc(datos['descripcion'])}",
         ]
         if medio:
             lineas.append(f"💳 Medio de pago: {db.NOMBRE_MEDIO[medio]}")
@@ -419,6 +433,58 @@ async def guardar_registro(update: Update, context: ContextTypes.DEFAULT_TYPE, f
         await editar(mensaje, respaldo, respaldo)
         return
     await editar(mensaje, "\n".join(lineas), respaldo, parse_mode=HTML, reply_markup=teclado)
+
+
+async def avisar_pago_tarjeta(mensaje, datos: dict) -> None:
+    """Pagar la factura no se guarda: cada compra ya se registró cuando se hizo, y se contaría dos veces.
+    Por si el bot entendió mal, un botón lo guarda como gasto. Los datos van en el botón y en la primera
+    línea del mensaje: así el botón sirve aunque el bot se reinicie antes de que lo toquen."""
+    primera = f"💳 {datos['descripcion'] or PAGO_TARJETA}"
+    teclado = None
+    if datos["monto"] >= 1:  # "ya pagué la tarjeta" no trae monto: no habría qué guardar
+        primera += f" · {pesos(datos['monto'])}"
+        boton = f"gasto:{datos['fecha']}:{datos['monto']:.0f}:{datos['categoria']}:{datos['medio_pago'] or ''}"
+        teclado = InlineKeyboardMarkup([[InlineKeyboardButton("Es un gasto normal, guárdalo", callback_data=boton)]])
+    explicacion = "No lo guardé como gasto: tus compras ya están una por una."
+    await editar(mensaje, f"{primera}\n{explicacion}", explicacion, reply_markup=teclado)
+
+
+async def responder_gasto_normal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """El botón «Es un gasto normal, guárdalo»: lo que parecía el pago de la tarjeta sí era un gasto."""
+    consulta = update.callback_query
+    mensaje = consulta.message
+    try:
+        _, fecha, monto, categoria, medio = consulta.data.split(":")
+        fecha, monto = datetime.date.fromisoformat(fecha).isoformat(), leer_monto(monto)
+        if categoria not in cats.CLAVES_GASTO or medio not in ("", *db.MEDIOS):
+            raise ValueError("datos raros en el botón")
+    except ValueError:
+        await contestar(consulta)
+        return
+    if not getattr(mensaje, "text", None):  # Telegram ya no deja leer ni cambiar los mensajes muy viejos
+        await contestar(consulta, "Ese mensaje ya es muy viejo. Escríbeme el gasto otra vez.", alerta=True)
+        return
+    # La primera línea es "💳 Pago de tarjeta · $770.000": de ahí sale la descripción.
+    descripcion = mensaje.text.split("\n")[0].removeprefix("💳 ").rpartition(" · ")[0] or PAGO_TARJETA
+    datos = {"tipo": "gasto", "categoria": categoria, "monto": monto, "descripcion": descripcion,
+             "fecha": fecha, "medio_pago": medio or None}
+    uid = consulta.from_user.id
+    try:
+        fila = db.usuario(uid)
+        if not fila or fila["estado"] != "activo":
+            await contestar(consulta)
+            return
+        mov_id = db.agregar_movimiento(uid, fecha, "gasto", categoria, monto, descripcion, medio,
+                                       una_vez=f"gasto_normal:{uid}:{mensaje.message_id}")
+    except Exception:
+        log.exception("No pude guardar como gasto normal lo que parecía un pago de tarjeta")
+        await contestar(consulta, "No pude guardarlo. Intenta de nuevo.", alerta=True)
+        return
+    if mov_id is None:
+        await contestar(consulta, "Ese ya lo guardé.")
+        return
+    await contestar(consulta, "Listo, lo guardé como gasto")
+    await mostrar_registro(context, uid, mov_id, datos, mensaje)
 
 
 async def responder_medio(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -520,7 +586,8 @@ async def registrar_gasto(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"No conozco la categoría «{texto_categoria}». Mira /categorias.")
         return
     descripcion = " ".join(context.args[2:]).strip() or cats.nombre(clave)
-    datos = {"tipo": "gasto", "categoria": clave, "monto": monto,
+    es_pago = ia_gemini.parece_pago_tarjeta(descripcion, clave)
+    datos = {"tipo": "pago_tarjeta" if es_pago else "gasto", "categoria": clave, "monto": monto,
              "descripcion": descripcion[:1].upper() + descripcion[1:],
              "fecha": fecha_mensaje(update).isoformat(), "medio_pago": None}
     mensaje = await update.message.reply_text("💾 Guardando...")
@@ -947,6 +1014,7 @@ def main():
     app.add_handler(CommandHandler("testreporte", probar_reporte, filters=solo_nuevos))
     app.add_handler(CallbackQueryHandler(responder_acceso, pattern=r"^acceso:"))
     app.add_handler(CallbackQueryHandler(responder_medio, pattern=r"^medio:"))
+    app.add_handler(CallbackQueryHandler(responder_gasto_normal, pattern=r"^gasto:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & solo_nuevos, procesar_texto))
     app.add_handler(MessageHandler(filters.VOICE & solo_nuevos, procesar_audio))
     app.add_error_handler(manejar_error)

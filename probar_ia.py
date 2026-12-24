@@ -36,6 +36,14 @@ EJEMPLOS = [
     ("medio palo en ropa", {"categoria": "compras", "monto": 500000}),
     ("me pagaron 150 mil por una reunión", {"tipo": "ingreso", "categoria": "extra", "monto": 150000}),
     ("ayer trabajé 7 horas dominical", {"tipo": "turno", "categoria": "DOMINGO", "monto": 7, "fecha": AYER}),
+    # Pagar la tarjeta no es un gasto; comprar con ella, su seguro o la cuota de un préstamo sí.
+    ("pagué la tarjeta de crédito, 770 mil por PSE", {"tipo": "pago_tarjeta", "monto": 770000}),
+    ("le aboné 200 mil a la Visa", {"tipo": "pago_tarjeta", "monto": 200000}),
+    ("pagué unos zapatos con la tarjeta, 150 mil",
+     {"tipo": "gasto", "categoria": "compras", "monto": 150000, "medio_pago": "tarjeta"}),
+    ("pago tarjeta almuerzo 18 mil", {"tipo": "gasto", "categoria": "comida", "monto": 18000, "medio_pago": "tarjeta"}),
+    ("seguro de la tarjeta 15 mil", {"tipo": "gasto", "categoria": "seguros", "monto": 15000}),
+    ("pagué la cuota del préstamo, 200 mil", {"tipo": "gasto", "categoria": "otros", "monto": 200000}),
     ("¿cuánto llevo gastado este mes?", None),
 ]
 TIPOS_AUDIO = {".ogg": "audio/ogg", ".oga": "audio/ogg", ".mp3": "audio/mp3", ".wav": "audio/wav"}

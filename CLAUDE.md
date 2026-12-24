@@ -2,6 +2,8 @@
 
 Bot de Telegram para finanzas personales. `README.md` explica qué hace y cómo está armado; `docs/instalacion.md`, cómo corre en la Raspberry Pi.
 
+El plan de la etapa 2, ya aprobado, está en `docs/plan-etapa-2.md`: léelo antes de empezar una fase y anota ahí la que termines.
+
 ## Este repositorio es público
 
 - Nada personal en el código, las pruebas, los documentos ni los mensajes de commit: nombres, ID de Telegram, gastos de verdad, usuario de la Pi, direcciones IP. Lo personal va en `.env` y su variable se documenta en `.env.ejemplo`.

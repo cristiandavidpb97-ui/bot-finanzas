@@ -4,6 +4,8 @@ ia_gemini.py - La parte de IA del bot de finanzas: convierte un mensaje o una no
   * Gemini responde con la estructura exacta de la clase Registro (salida estructurada con Pydantic),
     y _limpiar() revisa todo antes de guardarlo: montos, fechas, categorías y horas.
   * Detecta el medio de pago si lo dices ("con tarjeta", "en efectivo", "por Nequi").
+  * Separa el pago de la factura de la tarjeta ("pagué la tarjeta"): no es un gasto, porque las compras
+    ya se registraron una por una.
   * Calcula "hoy", "ayer" o "el martes" desde la fecha en que mandaste el mensaje,
     no desde la hora en que el bot lo lee (sirve si estuvo apagado un rato).
   * Los turnos (horas de trabajo) solo se aceptan para quien tiene nómina activa.
@@ -27,6 +29,7 @@ import datetime
 import logging
 import math
 import os
+import re
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -53,6 +56,18 @@ ALIAS = {"transporte": "uber", "entretenimiento": "salidas", "vivienda": "aporte
          "ropa": "compras", "educacion": "formacion", "dulces": "comida", "motocicleta": "moto",
          "deporte": "otros", "hogar": "otros", "casa": "otros"}
 
+# Para reconocer el pago de la tarjeta sin Gemini (ver parece_pago_tarjeta). Van sin tildes y en minúsculas.
+PALABRAS_DE_PAGO = {"pague", "pago", "pagar", "pagamos", "abone", "abono", "abonar", "cancele", "factura", "extracto"}
+# Las que pueden ir junto a "tarjeta" sin cambiar el sentido: "AYER pagué 200 MIL DE LA tarjeta DE CRÉDITO".
+PALABRAS_NEUTRAS = PALABRAS_DE_PAGO | {
+    "ya", "hoy", "ayer", "antier", "acabo", "hice", "realice", "le", "lo", "un", "una", "el", "la", "las", "mi", "mis",
+    "de", "del", "a", "al", "y", "toda", "todo", "parte", "pagada", "credito", "cuota", "deuda", "saldo", "total",
+    "minimo", "mensual", "medio", "mil", "millon", "millones", "palo", "palos", "lucas", "pesos"}
+# Tarjetas que no son de crédito: pagar la profesional o la de propiedad de la moto sí es un gasto.
+OTRAS_TARJETAS = {"profesional", "propiedad", "identidad", "debito", "regalo", "cumpleanos", "navidad",
+                  "invitacion", "presentacion", "sim", "memoria", "grafica", "video", "tullave", "civica",
+                  "transmilenio", "metro", "bus"}
+
 
 class IAError(Exception):
     """Error de la IA, con un mensaje apto para mostrar en Telegram."""
@@ -65,10 +80,11 @@ class MensajeSinRegistro(IAError):
 class Registro(BaseModel):
     """Lo que Gemini debe devolver. Todos los campos son obligatorios."""
 
-    es_registro: bool = Field(description="true si el mensaje trae un gasto, un ingreso o un turno")
-    tipo: Literal["gasto", "ingreso", "turno"] = Field(description="gasto, ingreso o turno")
+    es_registro: bool = Field(description="true si el mensaje trae un gasto, un ingreso, un pago de tarjeta o un turno")
+    tipo: Literal["gasto", "ingreso", "pago_tarjeta", "turno"] = Field(
+        description="gasto, ingreso, pago_tarjeta o turno")
     categoria: str = Field(description="Clave de la categoría del gasto o ingreso, o tipo de turno")
-    monto: float = Field(description="Pesos colombianos (gasto o ingreso) u horas (turno)")
+    monto: float = Field(description="Pesos colombianos (gasto, ingreso o pago de tarjeta) u horas (turno)")
     descripcion: str = Field(description="Qué fue, máximo 8 palabras")
     fecha: str = Field(description="Fecha del evento en formato YYYY-MM-DD")
     medio_pago: Literal["tarjeta", "debito", "efectivo", "ninguno"] = Field(
@@ -104,8 +120,9 @@ def _lista(categorias) -> str:
 
 def _instrucciones(hoy: datetime.date, turnos: bool) -> str:
     ayer = hoy - datetime.timedelta(days=1)
-    tipos = ('Hay 3 tipos de registro: "gasto", "ingreso" y "turno".' if turnos
-             else 'Hay 2 tipos de registro: "gasto" e "ingreso". Esta persona no registra turnos.')
+    tipos = ('Hay 4 tipos de registro: "gasto", "ingreso", "pago_tarjeta" y "turno".' if turnos
+             else 'Hay 3 tipos de registro: "gasto", "ingreso" y "pago_tarjeta". '
+                  'Esta persona no registra turnos.')
     bloque_turnos = (f'\n- "turno": horas trabajadas. categoria: una de {", ".join(TURNOS)}. '
                      f'monto: cantidad de horas.' if turnos else "")
     ejemplos_turnos = (f'\n"Ayer trabajé 7 horas dominical" -> turno, DOMINGO, monto 7, fecha {ayer.isoformat()}, ninguno'
@@ -122,7 +139,12 @@ La fecha va siempre en formato YYYY-MM-DD y nunca puede ser posterior a hoy.
 - "gasto": dinero que sale. categoria: escribe SOLO la clave de una de estas:
 {_lista(cats.GASTOS)}
 - "ingreso": dinero que entra. categoria: escribe SOLO la clave de una de estas:
-{_lista(cats.INGRESOS)}{bloque_turnos}
+{_lista(cats.INGRESOS)}
+- "pago_tarjeta": pagar la factura de la tarjeta de crédito, toda o una parte ("pagué la tarjeta", "abono a la
+  Mastercard"). No es un gasto, porque esas compras ya se registraron una por una. categoria: otros. Si no
+  dice cuánto pagó, monto 0. Ojo: si dice qué compró es un "gasto", aunque empiece por "pago tarjeta": ahí la
+  tarjeta es el medio de pago. También son "gasto" el seguro de la tarjeta, la cuota de manejo y la cuota de
+  un préstamo.{bloque_turnos}
 
 Cómo leer montos en Colombia:
 - "lucas", "luquitas", "barras" o "k" significan mil: 20 lucas = 20000.
@@ -143,7 +165,9 @@ Ejemplos:
 "ayer tanqueé la moto, 45 mil" -> gasto, gasolina, monto 45000, fecha {ayer.isoformat()}, ninguno
 "Netflix 26.900 con la tarjeta" -> gasto, suscripciones, monto 26900, tarjeta
 "uber a la casa 12 mil en efectivo" -> gasto, uber, monto 12000, efectivo
-"me pagaron 150 mil por una reunión" -> ingreso, extra, monto 150000, ninguno{ejemplos_turnos}"""
+"me pagaron 150 mil por una reunión" -> ingreso, extra, monto 150000, ninguno
+"pagué la tarjeta, 770 mil" -> pago_tarjeta, otros, monto 770000, ninguno
+"pagué el mercado con la tarjeta, 120 mil" -> gasto, comida, monto 120000, tarjeta{ejemplos_turnos}"""
 
 
 _cliente: genai.Client | None = None
@@ -230,13 +254,46 @@ def _categoria(tipo: str, valor: str) -> str:
     return "otros" if tipo == "gasto" else "otros_ingresos"
 
 
-def _limpiar(reg: Registro, hoy: datetime.date, turnos: bool) -> dict:
-    """Revisa y ordena lo que devolvió Gemini antes de guardarlo."""
+def parece_pago_tarjeta(texto: str, categoria: str) -> bool:
+    """True si el texto es el pago de la factura: "pagué la tarjeta", "abono a la TC", "factura tarjeta".
+
+    Es el seguro por si Gemini lo deja como gasto, y lo que usa /gasto, que no pasa por Gemini. Solo revisa
+    lo que quedó en "otros": con otra categoría es una compra ("pago tarjeta almuerzo 18 mil" es comida).
+    Luego mira las palabras que van antes de "tarjeta": si hay una que no sea neutra, el mensaje habla de
+    otra cosa ("pagué CON la tarjeta", "pagué el SEGURO de la tarjeta", "ALMUERZO 18 mil, pago tarjeta")."""
+    if categoria not in ("otros", "otros_ingresos"):
+        return False
+    palabras = re.findall(r"[a-z0-9]+", cats.normalizar(texto))
+    lugares = [i for i, p in enumerate(palabras) if p in ("tarjeta", "tarjetas", "tc", "tdc")]
+    if not lugares:
+        return False
+    antes, despues = palabras[:lugares[0]], palabras[lugares[0] + 1:]
+
+    def neutras(lista: list[str]) -> bool:
+        return all(p in PALABRAS_NEUTRAS or p[0].isdigit() for p in lista)
+
+    cual = next((p for p in despues if p not in ("de", "del", "la")), "")  # tarjeta PROFESIONAL, tarjeta de PROPIEDAD
+    if not neutras(antes) or cual in OTRAS_TARJETAS:
+        return False
+    # Si antes no dice "pagué" ni "factura" ("tarjeta 770 mil"), solo cuenta cuando no hay nada más después.
+    return any(p in PALABRAS_DE_PAGO for p in antes) or neutras(despues)
+
+
+def _limpiar(reg: Registro, hoy: datetime.date, turnos: bool, dicho: str = "") -> dict:
+    """Revisa y ordena lo que devolvió Gemini antes de guardarlo. 'dicho' es lo que escribió o dijo la persona."""
     if not reg.es_registro:
         raise MensajeSinRegistro("No encontré un gasto ni un ingreso en tu mensaje. Ejemplo: \"almuerzo 18 mil\".")
-    if not math.isfinite(reg.monto) or reg.monto <= 0:
+    tipo, monto = reg.tipo, float(reg.monto)
+    if tipo != "turno":
+        categoria = _categoria("ingreso" if tipo == "ingreso" else "gasto", reg.categoria)
+        if tipo != "pago_tarjeta" and parece_pago_tarjeta(dicho, categoria):
+            log.info("Gemini lo dejó como %s, pero es el pago de la tarjeta", tipo)
+            tipo, categoria = "pago_tarjeta", "otros"
+    if tipo == "pago_tarjeta" and not monto > 0:
+        monto = 0.0  # "ya pagué la tarjeta": sin monto también sirve, porque no se guarda como gasto
+    elif not math.isfinite(monto) or monto <= 0:
         raise MensajeSinRegistro("No encontré el monto. Intenta de nuevo diciendo cuánto fue.")
-    if reg.monto > (HORAS_MAXIMAS if reg.tipo == "turno" else MONTO_MAXIMO):
+    if monto > (HORAS_MAXIMAS if tipo == "turno" else MONTO_MAXIMO):
         raise MensajeSinRegistro("Entendí un número demasiado grande. Dime otra vez cuánto fue.")
 
     try:
@@ -248,7 +305,7 @@ def _limpiar(reg: Registro, hoy: datetime.date, turnos: bool) -> dict:
         log.warning("Fecha futura de Gemini (%s); uso la de hoy", fecha)
         fecha = hoy
 
-    if reg.tipo == "turno":
+    if tipo == "turno":
         if not turnos:
             raise MensajeSinRegistro("Las horas de trabajo todavía no están activas para tu cuenta. "
                                      "Si era un gasto o un ingreso, dilo con el monto en pesos.")
@@ -256,22 +313,23 @@ def _limpiar(reg: Registro, hoy: datetime.date, turnos: bool) -> dict:
         if categoria not in TURNOS:
             raise MensajeSinRegistro(f"No reconocí el tipo de turno \"{reg.categoria}\". "
                                      f"Usa uno de estos: {', '.join(TURNOS)}.")
-    else:
-        categoria = _categoria(reg.tipo, reg.categoria)
 
+    medio = reg.medio_pago if reg.medio_pago in MEDIOS else None
+    if tipo == "pago_tarjeta" and medio == "tarjeta":
+        medio = None  # la tarjeta es lo que se pagó, no con qué se pagó
     descripcion = reg.descripcion.strip()
     return {
-        "tipo": reg.tipo,
+        "tipo": tipo,
         "categoria": categoria,
-        "monto": float(reg.monto),
+        "monto": monto,
         "descripcion": descripcion[:1].upper() + descripcion[1:],
         "fecha": fecha.isoformat(),
-        "medio_pago": reg.medio_pago if reg.medio_pago in MEDIOS else None,
+        "medio_pago": medio,
         "transcripcion": reg.transcripcion.strip(),
     }
 
 
-async def _interpretar(contenido: list, hoy: datetime.date | None, turnos: bool) -> dict:
+async def _interpretar(contenido: list, hoy: datetime.date | None, turnos: bool, texto: str = "") -> dict:
     hoy = hoy or hoy_colombia()
     config = types.GenerateContentConfig(
         system_instruction=_instrucciones(hoy, turnos),
@@ -291,16 +349,16 @@ async def _interpretar(contenido: list, hoy: datetime.date | None, turnos: bool)
             raise IAError("Gemini se confundió con el mensaje. Intenta decirlo de otra forma.") from e
     log.info("Gemini entendió un %s (%s)", reg.tipo, reg.categoria)  # sin montos ni textos de nadie
     log.debug("Detalle: %s", reg.model_dump())
-    return _limpiar(reg, hoy, turnos)
+    return _limpiar(reg, hoy, turnos, texto or reg.transcripcion)
 
 
 async def interpretar_texto(texto: str, hoy: datetime.date | None = None, turnos: bool = False) -> dict:
-    """Extrae un gasto, ingreso o turno de un mensaje escrito."""
-    return await _interpretar([texto], hoy, turnos)
+    """Extrae un gasto, un ingreso, un pago de tarjeta o un turno de un mensaje escrito."""
+    return await _interpretar([texto], hoy, turnos, texto)
 
 
 async def interpretar_audio(audio: bytes, mime_type: str = "audio/ogg",
                             hoy: datetime.date | None = None, turnos: bool = False) -> dict:
-    """Extrae un gasto, ingreso o turno de una nota de voz, en una sola llamada."""
+    """Extrae un gasto, un ingreso, un pago de tarjeta o un turno de una nota de voz, en una sola llamada."""
     parte = types.Part.from_bytes(data=bytes(audio), mime_type=mime_type)
     return await _interpretar([parte, "Esta es una nota de voz. Extrae el registro."], hoy, turnos)
