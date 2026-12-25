@@ -12,8 +12,11 @@
 #      a la versión anterior (código y librerías) y lo prende otra vez.
 #
 # Si se cae la conexión SSH a mitad de camino, el script sigue solo y deja todo escrito en
-# ~/actualizar.log. Tus datos (.env, credenciales.json, finanzas.db) no están en GitHub y
-# este script no los toca.
+# ~/actualizar.log. Si se va la luz, córrelo otra vez: devuelve la versión que tenías y empieza
+# de nuevo. Tus datos (.env, credenciales.json, finanzas.db) no están en GitHub y este script
+# no los toca.
+#
+# Si le cambias algo, pruébalo antes en una Pi de mentira: python3 pruebas/pruebas_actualizar.py
 
 set -uo pipefail
 
@@ -23,6 +26,8 @@ ESPERA_LISTO=60   # segundos máximos para que el bot avise que arrancó
 VIGILANCIA=20     # segundos que debe seguir prendido, con el mismo proceso, después de avisar
 RESPALDOS="$HOME/respaldos_actualizar"
 REGISTRO="$HOME/actualizar.log"
+A_MEDIAS="$HOME/.actualizar.a_medias"   # existe mientras se actualiza: la versión de antes y la nueva
+ESPACIO_MINIMO=300   # MB libres para empezar: si la tarjeta se llena, los archivos quedan cortados
 # Archivos que nunca deben venir de GitHub: pisarían o expondrían tus datos de la Pi.
 PROHIBIDO='(^|/)(\.env([.~-].*)?|[^/]*\.(db|sqlite3?)([.-].*)?|(credenciales|credentials|client_secret|service_account|token)[^/]*\.json|presupuestos_[^/]*\.json|[^/]*\.(conf|pem|key)|deploy_key[^/]*|id_(rsa|ed25519|ecdsa)[^/]*)$'
 
@@ -55,6 +60,58 @@ if ! git rev-parse --verify -q HEAD >/dev/null 2>&1; then
   exit 1
 fi
 
+LIBRES="$(df --output=avail -m . | tail -n 1 | tr -d ' ')"
+if [ "$LIBRES" -lt "$ESPACIO_MINIMO" ]; then
+  echo "❌ En la tarjeta quedan $LIBRES MB libres, y necesito $ESPACIO_MINIMO. No cambié nada."
+  echo "   Libera espacio (df -h dice cuánto hay) y corre este script otra vez."
+  exit 1
+fi
+
+FASE=0          # 0: nada cambió · 1: código nuevo en la carpeta · 2: código nuevo corriendo
+PIP_CAMBIO=0
+CONGELADO=""    # la lista de librerías que había
+
+# Los archivos que la versión $NUEVA trae por primera vez.
+nuevos() { git diff -z --no-renames --name-only --diff-filter=A "$ANTES" "$NUEVA"; }
+
+# Devuelve el código y las librerías a la versión $ANTES. Solo dice que volvió si de verdad pudo;
+# si no, deja la marca para que este script lo termine la próxima vez.
+volver() {
+  if ! git -c core.fileMode=false reset --quiet --hard "$ANTES"; then
+    echo "⚠️  No pude volver a la versión anterior. Corrige lo que dice arriba y corre este script otra vez."
+    return 1
+  fi
+  nuevos | xargs -0 -r rm -f --   # si git no terminó de copiarlos, no los borra él mismo
+  if [ "$PIP_CAMBIO" -eq 1 ]; then
+    echo "📦 Devolviendo las librerías como estaban..."
+    if ! "$PY" -m pip install --quiet -r "$CONGELADO"; then
+      echo "⚠️  No pude devolver las librerías. Revisa el internet de la Pi y corre este script otra vez."
+      return 1
+    fi
+  fi
+  sync   # escribe en la tarjeta lo que siga en memoria: así un corte de luz no lo deja a medias
+  rm -f "$A_MEDIAS"
+  echo "↩️  Volví a la versión anterior: $(git log -1 --format='%h %s')"
+}
+
+if [ -s "$A_MEDIAS" ]; then
+  echo "⚠️  La última actualización se cortó antes de terminar. Primero devuelvo la versión que tenías..."
+  read -r ANTES NUEVA < "$A_MEDIAS"
+  mkdir -p "$RESPALDOS"
+  CAMBIOS="$RESPALDOS/cambios_$(date +%Y%m%d_%H%M%S).diff"
+  git -c core.fileMode=false diff HEAD > "$CAMBIOS" 2>/dev/null
+  if [ -s "$CAMBIOS" ]; then
+    echo "   Si después del corte cambiaste algo a mano, quedó anotado en $CAMBIOS"
+  else
+    rm -f "$CAMBIOS"
+  fi
+  find .git -name '*.lock' -delete   # los candados que git no alcanzó a quitar
+  PIP_CAMBIO=1
+  CONGELADO=requirements.txt         # cuando se usa, ya es otra vez el de la versión anterior
+  volver || exit 1
+  PIP_CAMBIO=0
+fi
+
 if ! git -c core.fileMode=false diff --quiet || ! git -c core.fileMode=false diff --cached --quiet; then
   echo "❌ Hay cambios hechos a mano en la Pi y no quiero pisarlos:"
   git -c core.fileMode=false status --short --untracked-files=no
@@ -78,11 +135,21 @@ if ! git merge-base --is-ancestor "$ANTES" "$NUEVA"; then
   exit 1
 fi
 
-MALOS="$(git ls-tree -r --name-only "$NUEVA" | grep -vx '.env.ejemplo' | grep -Ei "$PROHIBIDO" || true)"
+# Con -z, git no cambia los nombres que tienen ñ o tildes; con LC_ALL=C, grep los lee letra por letra.
+MALOS="$(git ls-tree -r -z --name-only "$NUEVA" | tr '\0' '\n' | grep -avxF '.env.ejemplo' \
+  | LC_ALL=C grep -aEi "$PROHIBIDO" || true)"
 if [ -n "$MALOS" ]; then
   echo "❌ GitHub trae archivos que nunca deberían estar ahí, así que no instalo nada:"
   printf '     %s\n' "$MALOS"
   echo "   Bórralos del repositorio. Si alguno tenía una clave o un token, cámbialo: ya quedó en GitHub."
+  exit 1
+fi
+
+MIOS="$(nuevos | xargs -0 -r ls -d -- 2>/dev/null)"
+if [ -n "$MIOS" ]; then
+  echo "❌ En la Pi ya hay archivos con el mismo nombre que unos nuevos de GitHub, y no quiero pisarlos:"
+  printf '     %s\n' "$MIOS"
+  echo "   Cámbiales el nombre y corre este script otra vez."
   exit 1
 fi
 
@@ -104,33 +171,21 @@ else
   echo "⚠️  No encontré finanzas.db en esta carpeta, así que no hice copia de la base."
 fi
 
-echo "🔑 Si te pide una clave, es la de tu usuario en la Pi (para reiniciar el bot)."
-if ! sudo -v; then
-  echo "❌ Sin la clave no puedo reiniciar el bot. No cambié nada."
-  exit 1
-fi
+# Si usaste sudo hace poco, la Pi lo deja abierto unos minutos. Se cierra, y la clave se pide solo al
+# final: así lo que se descarga corre en las pruebas sin poder usar sudo.
+sudo -k
+echo "🔑 Si al final te pide una clave, es la de tu usuario en la Pi (para reiniciar el bot)."
 
-FASE=0        # 0: nada cambió · 1: código nuevo en la carpeta · 2: código nuevo corriendo
-PIP_CAMBIO=0
 CONGELADO="$(mktemp)"
-
-volver() {
-  git -c core.fileMode=false reset --quiet --hard "$ANTES"
-  if [ "$PIP_CAMBIO" -eq 1 ]; then
-    echo "📦 Devolviendo las librerías como estaban..."
-    "$PY" -m pip install --quiet -r "$CONGELADO" \
-      || echo "⚠️  No pude devolver todas las librerías. Revisa: $PY -m pip list"
-  fi
-}
 
 # shellcheck disable=SC2329  # la llama el trap de más abajo
 interrumpido() {
   trap '' INT TERM
   echo
   echo "⚠️  Me interrumpieron a mitad de camino."
-  if [ "$FASE" -ge 1 ]; then
-    volver
-    echo "↩️  Volví a la versión anterior: $(git log -1 --format='%h %s')"
+  if [ "$FASE" -ge 1 ] && ! volver; then
+    rm -f "$CONGELADO"
+    exit 130
   fi
   if [ "$FASE" -ge 2 ]; then
     if sudo -n systemctl restart "$SERVICIO"; then
@@ -145,12 +200,18 @@ interrumpido() {
 trap interrumpido INT TERM
 
 FASE=1
+if ! echo "$ANTES $NUEVA" > "$A_MEDIAS" || ! sync; then
+  echo "❌ No pude escribir en $A_MEDIAS, así que no sigo. No cambié nada."
+  rm -f "$CONGELADO" "$A_MEDIAS"
+  exit 1
+fi
 if ! git -c core.fileMode=false merge --ff-only --quiet "$NUEVA"; then
-  FASE=0
-  echo "❌ No pude aplicar los cambios de GitHub sin pisar algo de la Pi. Revisa: git status"
+  echo "❌ No pude aplicar los cambios de GitHub."
+  volver && echo "   El bot sigue igual."
   rm -f "$CONGELADO"
   exit 1
 fi
+sync
 echo "Cambios nuevos:"
 git log --format='  %h %s (%cr)' "$ANTES..HEAD"
 chmod +x actualizar.sh servicios/backup_finanzas.sh 2>/dev/null || true   # por si el permiso se perdió en el camino
@@ -161,8 +222,7 @@ if ! git diff --quiet "$ANTES" HEAD -- requirements.txt; then
   PIP_CAMBIO=1
   if ! "$PY" -m pip install --quiet -r requirements.txt; then
     echo "❌ Falló la instalación de librerías."
-    volver
-    echo "↩️  Volví a la versión anterior; el bot sigue igual."
+    volver && echo "   El bot sigue igual."
     rm -f "$CONGELADO"
     exit 1
   fi
@@ -178,8 +238,7 @@ if ! timeout 300 "$PY" pruebas/pruebas_bot.py > "$SALIDA_PRUEBAS" 2>&1; then
   fi
   rm -f "$SALIDA_PRUEBAS"
   echo "❌ Las pruebas fallaron."
-  volver
-  echo "↩️  Volví a la versión anterior; el bot sigue igual."
+  volver && echo "   El bot sigue igual."
   rm -f "$CONGELADO"
   exit 1
 fi
@@ -189,11 +248,10 @@ echo "   Pruebas OK."
 echo "♻️  Reiniciando el bot..."
 rm -f .listo
 FASE=2
-if ! sudo -n systemctl restart "$SERVICIO"; then
+if ! sudo systemctl restart "$SERVICIO"; then
   FASE=1
   echo "❌ No pude reiniciar el bot."
-  volver
-  echo "↩️  Volví a la versión anterior; el bot sigue con ella."
+  volver && echo "   El bot sigue igual."
   rm -f "$CONGELADO"
   exit 1
 fi
@@ -221,7 +279,7 @@ fi
 
 if [ "$SANO" -eq 1 ]; then
   trap - INT TERM
-  rm -f "$CONGELADO"
+  rm -f "$CONGELADO" "$A_MEDIAS"
   echo "✅ Bot actualizado y prendido: $(git log -1 --format='%h %s')"
   if ! git diff --quiet "$ANTES" HEAD -- 'servicios/*.service' 'servicios/*.timer'; then
     echo "ℹ️  También cambiaron los servicios de systemd, y esos no se instalan solos."
@@ -233,8 +291,10 @@ fi
 trap '' INT TERM
 echo "❌ El bot no arrancó bien con la versión nueva. Esto decía su registro:"
 journalctl -u "$SERVICIO" -n 15 --no-pager 2>/dev/null || true
-echo "↩️  Vuelvo a la versión anterior..."
-volver
+if ! volver; then
+  rm -f "$CONGELADO"
+  exit 1
+fi
 if ! sudo -n systemctl restart "$SERVICIO"; then
   echo "⚠️  El código ya volvió a la versión anterior, pero no pude reiniciar el bot."
   echo "   Reinícialo tú: sudo systemctl restart $SERVICIO"

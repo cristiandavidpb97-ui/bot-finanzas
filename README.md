@@ -40,6 +40,7 @@ flowchart LR
 | `probar_ia.py` | Frases de ejemplo contra el Gemini de verdad, con calificación |
 | `pruebas/pruebas_bot.py` | Pruebas de todo el bot, sin red y con datos inventados |
 | `actualizar.sh` | Instala la última versión en la Pi y vuelve atrás sola si algo falla |
+| `pruebas/pruebas_actualizar.py` | Pruebas de `actualizar.sh`, con un GitHub y una Pi de mentira |
 | `servicios/` | Servicios de systemd y respaldo diario |
 
 ## Los datos
@@ -67,7 +68,7 @@ ORDER BY pct DESC;
 - **La IA propone y el código decide.** Gemini responde con una estructura fija (Pydantic) y después el código revisa montos, fechas, categorías y horas. Una fecha futura se corrige; un turno de 70 horas se rechaza.
 - **Nunca decir «no pude guardar» si sí se guardó.** Si Telegram falla después de escribir en la base, el bot lo aclara. De lo contrario, la persona repite el gasto y el presupuesto queda inflado.
 - **Tareas que se pueden repetir sin daño.** Cada reporte y cada aviso queda anotado, para no repetirlo. Si el día 1 el bot estaba apagado o sin internet, lo intenta cada 15 minutos hasta el día 3.
-- **Actualizar con marcha atrás.** `actualizar.sh` copia la base, baja los cambios, corre las pruebas, reinicia el bot y espera a que avise que arrancó. Si algo falla, devuelve el código y las librerías.
+- **Actualizar con marcha atrás.** `actualizar.sh` copia la base, baja los cambios, corre las pruebas, reinicia el bot y espera a que avise que arrancó. Si algo falla, devuelve el código y las librerías; si se fue la luz a mitad de camino, lo hace la próxima vez que lo corras.
 - **El repositorio no conoce a nadie.** Claves, nombres y pistas personales van en `.env`, y `.gitignore` es una lista de lo permitido: lo que no está nombrado no se sube.
 
 ## Pruébalo
@@ -90,6 +91,8 @@ Las pruebas no necesitan ninguna clave:
 ```bash
 ./venv/bin/python pruebas/pruebas_bot.py
 ```
+
+Si cambias `actualizar.sh`, corre también `python3 pruebas/pruebas_actualizar.py` (solo sirve en Linux).
 
 Para dejarlo corriendo en una Raspberry Pi, con respaldo diario y actualizaciones desde GitHub, sigue [docs/instalacion.md](docs/instalacion.md).
 
