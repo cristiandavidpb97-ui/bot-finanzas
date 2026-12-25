@@ -282,7 +282,9 @@ def agregar_movimiento(usuario_id: int, fecha: str, tipo: str, categoria: str, m
     if medio not in MEDIOS:
         medio = None
     if medio != "tarjeta":  # las cuotas son solo de lo que se paga con crédito
-        cuotas, sin_interes = None, False
+        cuotas = None
+    if medio in ("debito", "efectivo"):  # si no dijo el medio, la marca se queda esperando lo que responda
+        sin_interes = False
     with conectar() as con:
         if una_vez and con.execute("INSERT OR IGNORE INTO hechos (clave) VALUES (?)", (una_vez,)).rowcount == 0:
             return None
@@ -350,16 +352,30 @@ def fijar_medio(usuario_id: int, mov_id: int, medio: str) -> bool:
         return cur.rowcount == 1
 
 
-def fijar_cuotas(usuario_id: int, mov_id: int, cuotas: int, sin_interes: bool = False) -> dict | None:
-    """Dice a cuántas cuotas quedó un gasto propio, y lo devuelve; None si no existe o es de otra persona.
-    Si tenía otro medio de pago, pasa a crédito: solo con crédito hay cuotas."""
+def gasto(usuario_id: int, mov_id: int) -> dict | None:
+    """Un gasto propio; None si no existe, es de otra persona o es un ingreso."""
+    fila = movimiento(usuario_id, mov_id)
+    return fila if fila and fila["tipo"] == "gasto" else None
+
+
+def fijar_cuotas(usuario_id: int, mov_id: int, cuotas: int, sin_interes: bool | None = None) -> dict | None:
+    """Dice a cuántas cuotas quedó un gasto propio, y lo devuelve; None si no lo encuentra. Si tenía otro medio de
+    pago, pasa a crédito: solo con crédito hay cuotas. Con sin_interes en None conserva la marca que tenía: es lo
+    que hacen los botones, porque ahí la persona solo dice el número."""
     with conectar() as con:
-        con.execute("""UPDATE transacciones SET medio_pago = 'tarjeta', cuotas = ?, sin_interes = ?
+        con.execute("""UPDATE transacciones SET medio_pago = 'tarjeta', cuotas = ?,
+                                                sin_interes = COALESCE(?, sin_interes)
                        WHERE id = ? AND usuario_id = ? AND tipo = 'gasto'""",
-                    (cuotas, int(sin_interes), mov_id, usuario_id))
-        fila = con.execute("SELECT * FROM transacciones WHERE id = ? AND usuario_id = ? AND tipo = 'gasto'",
-                           (mov_id, usuario_id)).fetchone()
-    return dict(fila) if fila else None
+                    (cuotas, None if sin_interes is None else int(sin_interes), mov_id, usuario_id))
+    return gasto(usuario_id, mov_id)
+
+
+def quitar_cuotas(usuario_id: int, mov_id: int) -> dict | None:
+    """Deja un gasto propio como recién registrado: sin cuotas y sin medio de pago, para volver a preguntarlo."""
+    with conectar() as con:
+        con.execute("""UPDATE transacciones SET medio_pago = NULL, cuotas = NULL, sin_interes = 0
+                       WHERE id = ? AND usuario_id = ? AND tipo = 'gasto'""", (mov_id, usuario_id))
+    return gasto(usuario_id, mov_id)
 
 
 def total(usuario_id: int, mes: str, tipo: str = "gasto") -> float:
@@ -538,6 +554,11 @@ def hecho(clave: str) -> bool:
 def marcar_hecho(clave: str) -> None:
     with conectar() as con:
         con.execute("INSERT OR IGNORE INTO hechos (clave) VALUES (?)", (clave,))
+
+
+def desmarcar_hecho(clave: str) -> None:
+    with conectar() as con:
+        con.execute("DELETE FROM hechos WHERE clave = ?", (clave,))
 
 
 # ----------------------------------------------------------------------------- alertas de topes

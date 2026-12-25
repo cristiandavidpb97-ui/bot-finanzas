@@ -11,7 +11,7 @@ El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcula
 - **La base solo agrega:** en total, 4 tablas, 3 columnas y 3 vistas para el dashboard. Una prueba hace lo mismo que haría la 1.3 (rehace sus dos vistas, registra y borra) y revisa que todo siga funcionando.
 - **Las vistas del dashboard leen solo tablas**, nunca otra vista. Así no se dañan si el código vuelve a una versión anterior.
 - **`VERSION` de `db.py` sigue en 2.** Si sube, el bot cree que la base es de la versión 1 y no arranca.
-- **«Hoy» es la fecha de Colombia**, también en las vistas: `date('now', '-5 hours')`. Las pruebas fijan el día.
+- **«Hoy» es la fecha de Colombia**, también en las vistas: `date('now', '-5 hours')`. Las pruebas fijan el día. Un mensaje y un comando son del día en que se escribieron, aunque el bot los lea después.
 - **Meses:** en `/plan` y `/tarjeta`, «1» es el enero más cercano. `/mes` y `/tasa` miran hacia atrás: en diciembre, `/mes 1` es el enero que ya pasó.
 
 ## Fase 1. Pagar la tarjeta no es un gasto
@@ -24,9 +24,11 @@ No lo guardé como gasto: tus compras ya están una por una.
 [Es un gasto normal, guárdalo]
 ```
 
+Es un pago solo si el mensaje no nombra nada más, ni antes ni después de «tarjeta». Se aceptan montos (también en letras), fechas, bancos y con qué se pagó: «pagué la tarjeta de Bancolombia por Nequi». Con una palabra más manda lo que entendió Gemini: «pago tarjeta corte de pelo 25 mil» es una compra. En `/gasto` solo mira lo que escribes en «otros».
+
 **Base:** nada.
 
-**Pruebas:** «pagué la tarjeta» no se guarda; «pagué con la tarjeta», «seguro de la tarjeta» y «cuota del préstamo» sí; `/gasto` también pregunta; tocar el botón dos veces guarda una sola vez.
+**Pruebas:** «pagué la tarjeta» no se guarda, diga lo que diga Gemini; «pagué con la tarjeta», «seguro de la tarjeta» y «cuota del préstamo» sí; `/gasto` también pregunta; tocar el botón dos veces guarda una sola vez.
 
 **Riesgo:** que Gemini confunda esas frases. Cambian sus instrucciones, así que va con `probar_ia.py`.
 
@@ -46,7 +48,11 @@ Pagarás cerca de $12.471 de intereses (28 % E.A.)
 ```
 
 - «A 3 cuotas» ya quiere decir crédito y no pregunta. «Con la tarjeta» pregunta solo las cuotas.
-- `/cuotas 45 3` lo corrige y `/cuotas 45 3 sin interes` sirve para las promociones, que también puedes decir al registrar. «Otro» te muestra cómo escribirlo.
+- `/cuotas 45 3` lo corrige y `/cuotas 45 3 sin interes` sirve para las promociones. «Otro» te muestra cómo escribirlo.
+- `/cuotas 45 0` quita las cuotas y vuelve a preguntar cómo lo pagaste, por si te equivocaste de gasto.
+- «Sin interés», «0 %» o «cero intereses» también valen al registrar. Se guardan aunque no digas cuántas cuotas, y los botones los respetan.
+- Pagar una cuota de algo que ya tenías («la cuota 5 del televisor que saqué a 12 cuotas», «cuota inicial», «aboné») no es comprar a crédito.
+- Un mensaje que es solo un número no se guarda: puede ser las cuotas, la tasa o un gasto. El bot pregunta y te muestra cómo escribirlo.
 - Si no contestas, cuenta como 1 cuota y `/tarjeta` avisa que falta confirmarla.
 - Cada cuota es un abono igual a capital más el interés sobre lo que falta por pagar. A 1 cuota no hay interés.
 - Los topes, `/mes` y `v_movimientos` siguen contando la compra completa el día que la hiciste. Las cuotas y los intereses solo cambian la factura.
@@ -61,7 +67,7 @@ Pagarás cerca de $12.471 de intereses (28 % E.A.)
 - «Sigue igual» guarda la misma para este mes. «Cambió» te pide escribirla con `/tasa 29,1`, con coma o punto. No acepta 2,1 (esa es la mensual) ni 291 (falta la coma).
 - `/tasa` muestra la actual y las anteriores. `/tasa 29,1 12` pone la de diciembre.
 - Cada compra usa la tasa del mes en que la hiciste, hasta la última cuota. Si ese mes no tiene, usa la última anterior. Si no hay ninguna, te la pide.
-- Pregunta una sola vez al mes. Si el bot estaba apagado, lo hace al prender, del 1 al 3, como con los topes.
+- Pregunta una sola vez al mes. Si el bot estaba apagado o sin internet, lo intenta cada 15 minutos, del 1 al 3 y nunca de madrugada, como con el reporte y los topes.
 - Solo les pregunta a quienes tienen la tarjeta configurada, ya escribieron una tasa o tienen compras a más de una cuota.
 
 **Base:** columnas `cuotas` y `sin_interes` en `transacciones`, y tabla `tasas`, con una por persona y mes. Guarda también la tasa mensual ya calculada, porque no todos los SQLite saben sacar raíces.
