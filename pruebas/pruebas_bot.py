@@ -688,7 +688,8 @@ async def prueba_pago_de_tarjeta():
     u = escribe("/gasto")
     await bot.registrar_gasto(u, contexto("770000", "otros", "Pago", "tarjeta"))
     revisar(guardados() == antes and "No lo guardé" in u.message.enviados[0].text, "/gasto también pregunta")
-    for pago in ("Pago tarjeta Falabella", "Pago tarjeta Éxito", "Pago tarjeta corte 15 de diciembre", "Tarjeta de crédito Rappi"):
+    for pago in ("Pago tarjeta Falabella", "Pago tarjeta Éxito", "Pago tarjeta corte 15 de diciembre", "Tarjeta de crédito Rappi",
+                 "Pago tarjeta Visa y Master"):
         texto = await comando(bot.registrar_gasto, f"770000 otros {pago}")
         revisar(guardados() == antes and "No lo guardé" in texto, f"«/gasto 770000 otros {pago}» tampoco cuenta dos veces")
     for orden in ("18000 comida Pago tarjeta almuerzo", "18000 comida Pago tarjeta", "15000 otros Seguro de la tarjeta",

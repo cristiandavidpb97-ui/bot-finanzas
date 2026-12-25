@@ -93,7 +93,7 @@ PALABRAS_DE_PAGO = set("""
 # también cuentan los almacenes que tienen tarjeta y otras palabras que salen en una factura.
 SOLO_EN_GASTO = set("""
     falabella cmr exito tuya rappi codensa alkosto olimpica cencosud lulo occidente bogota popular credito master
-    credencial virtual online titular atrasada vencida mia""".split())
+    credencial virtual online titular atrasada vencida mia y""".split())
 # Y estas solo sirven juntas: "social", "app", "la prima" o "la cuenta" (del restaurante) sí nombrarían algo más.
 FRASES_DE_PAGO = re.compile(
     r"\b(?:tar[jg]etas? (?:de )?credito|corte de (?:la|mi) tarjeta|master card|american express|diners club|bre-b|bre b"
