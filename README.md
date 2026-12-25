@@ -9,7 +9,8 @@ Está hecho en Python y corre las 24 horas en una Raspberry Pi 4.
 - **Entiende español de Colombia.** «Lucas», «palo», «42 de costillas», «ayer», «por Nequi». También notas de voz.
 - **Varias cuentas.** Cada persona usa el mismo bot y solo ve lo suyo. Quien llega nuevo queda pendiente hasta que el administrador lo aprueba con un botón.
 - **Presupuesto por categoría.** Topes mensuales, con un aviso al llegar al 80 % y otro si te pasas. El día 1 manda el reporte del mes que terminó y trae los topes al mes nuevo.
-- **Medio de pago.** Si no lo dijiste, lo pregunta con botones: tarjeta, débito o efectivo.
+- **Medio de pago.** Si no lo dijiste, lo pregunta con botones: crédito, débito o efectivo.
+- **Cuotas e intereses.** «Zapatos 300 mil a 3 cuotas» queda con crédito, y te dice cuántos intereses vas a pagar con la tasa que tenía tu tarjeta ese mes. El día 1 te pregunta si la tasa cambió.
 - **No cuenta dos veces.** Pagar la factura de la tarjeta no es un gasto, porque cada compra ya se registró. El bot lo reconoce y no la suma.
 - **Tus datos son tuyos.** `/exportar` manda todos tus movimientos en Excel.
 - **Turnos de trabajo.** El administrador anota horas extra y recargos, que van a una hoja de Google Sheets.
@@ -32,21 +33,23 @@ flowchart LR
 
 | Archivo | Para qué sirve |
 |---|---|
-| `bot.py` | Conversación en Telegram: cuentas, registro, botones, topes, reportes y tareas del día 1 |
+| `bot.py` | Conversación en Telegram: cuentas, registro, botones, topes, cuotas, reportes y tareas del día 1 |
 | `ia_gemini.py` | Le pide a Gemini que entienda cada mensaje y revisa la respuesta |
 | `db.py` | Todo lo que se guarda y se consulta en SQLite |
 | `categorias.py` | La lista de categorías, con lo que va en cada una |
 | `probar_ia.py` | Frases de ejemplo contra el Gemini de verdad, con calificación |
 | `pruebas/pruebas_bot.py` | Pruebas de todo el bot, sin red y con datos inventados |
 | `actualizar.sh` | Instala la última versión en la Pi y vuelve atrás sola si algo falla |
+| `pruebas/pruebas_actualizar.py` | Pruebas de `actualizar.sh`, con un GitHub y una Pi de mentira |
 | `servicios/` | Servicios de systemd y respaldo diario |
 
 ## Los datos
 
 | Tabla | Qué guarda |
 |---|---|
-| `transacciones` | Cada gasto o ingreso: fecha, categoría, monto, descripción, medio de pago y dueño |
+| `transacciones` | Cada gasto o ingreso: fecha, categoría, monto, descripción, medio de pago, cuotas y dueño |
 | `presupuestos` | El tope de cada categoría, por persona y mes |
+| `tasas` | La tasa de la tarjeta de cada persona, mes por mes |
 | `usuarios` | Cuentas, con su rol y su estado: pendiente, activa o rechazada |
 | `categorias` | Copia de `categorias.py`, para que las consultas muestren nombres |
 | `alertas` y `hechos` | Qué avisos y tareas ya se hicieron, para no repetirlos |
@@ -64,8 +67,8 @@ ORDER BY pct DESC;
 
 - **La IA propone y el código decide.** Gemini responde con una estructura fija (Pydantic) y después el código revisa montos, fechas, categorías y horas. Una fecha futura se corrige; un turno de 70 horas se rechaza.
 - **Nunca decir «no pude guardar» si sí se guardó.** Si Telegram falla después de escribir en la base, el bot lo aclara. De lo contrario, la persona repite el gasto y el presupuesto queda inflado.
-- **Tareas que se pueden repetir sin daño.** Cada reporte y cada aviso queda anotado cuando llega. Si el bot estaba apagado el día 1, al encender manda lo que faltó, una sola vez.
-- **Actualizar con marcha atrás.** `actualizar.sh` copia la base, baja los cambios, corre las pruebas, reinicia el bot y espera a que avise que arrancó. Si algo falla, devuelve el código y las librerías.
+- **Tareas que se pueden repetir sin daño.** Cada reporte y cada aviso queda anotado, para no repetirlo. Si el día 1 el bot estaba apagado o sin internet, lo intenta cada 15 minutos hasta el día 3.
+- **Actualizar con marcha atrás.** `actualizar.sh` copia la base, baja los cambios, corre las pruebas, reinicia el bot y espera a que avise que arrancó. Si algo falla, devuelve el código y las librerías; si se fue la luz a mitad de camino, lo hace la próxima vez que lo corras.
 - **El repositorio no conoce a nadie.** Claves, nombres y pistas personales van en `.env`, y `.gitignore` es una lista de lo permitido: lo que no está nombrado no se sube.
 
 ## Pruébalo
@@ -88,6 +91,8 @@ Las pruebas no necesitan ninguna clave:
 ```bash
 ./venv/bin/python pruebas/pruebas_bot.py
 ```
+
+Si cambias `actualizar.sh`, corre también `python3 pruebas/pruebas_actualizar.py` (solo sirve en Linux).
 
 Para dejarlo corriendo en una Raspberry Pi, con respaldo diario y actualizaciones desde GitHub, sigue [docs/instalacion.md](docs/instalacion.md).
 
