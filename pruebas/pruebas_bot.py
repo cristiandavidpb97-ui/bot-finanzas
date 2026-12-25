@@ -11,10 +11,12 @@ import contextlib
 import datetime
 import io
 import itertools
+import json
 import logging
 import os
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import traceback
@@ -34,11 +36,14 @@ os.chdir(TMP)
 sys.path.insert(0, RAIZ)
 
 import gspread  # noqa: E402
+import httpx  # noqa: E402
 import openpyxl  # noqa: E402
 from google.genai import errors, types  # noqa: E402
+from openpyxl.worksheet.worksheet import Worksheet  # noqa: E402
 from telegram import CallbackQuery, Chat, InaccessibleMessage, User  # noqa: E402
-from telegram.error import BadRequest, Conflict, Forbidden, NetworkError, TimedOut  # noqa: E402
+from telegram.error import BadRequest, Conflict, Forbidden, InvalidToken, NetworkError, TimedOut  # noqa: E402
 from telegram.ext import CallbackQueryHandler, CommandHandler  # noqa: E402
+from telegram.request import HTTPXRequest  # noqa: E402
 
 import bot  # noqa: E402
 import categorias as cats  # noqa: E402
@@ -96,6 +101,7 @@ class Enviado:
     def __init__(self, texto, kw):
         self.text, self.kw, self.message_id = texto, kw, next(_numero)
         self.edit_text = AsyncMock(side_effect=self._editar)
+        self.reply_text = AsyncMock()  # un mensaje nuevo debajo de este
         self.delete = AsyncMock()
 
     async def _editar(self, texto, **kw):
@@ -228,6 +234,13 @@ def ultimo(*columnas, uid=ADMIN):
     """Esas columnas del último movimiento de una persona."""
     m = db.ultimos(uid, 1)[0]
     return tuple(m[c] for c in columnas)
+
+
+def sin_respuesta(causa):
+    """El error con que la librería avisa que Telegram se demoró. La causa dice en qué parte se quedó."""
+    error = TimedOut("Timed out")
+    error.__cause__ = causa
+    return error
 
 
 def falla_con(funcion, uid):
@@ -395,6 +408,15 @@ async def prueba_acceso():
     revisar(db.usuario(LAURA)["estado"] == "activo" and destinos == [ADMIN, LAURA] and "Ya tienes acceso" in avisos(c)[1],
             "si no se deja cambiar el mensaje, el administrador recibe otro y la persona aprobada igual se entera")
 
+    db.cambiar_estado(LAURA, "pendiente")
+    for funcion in ("cambiar_estado", "usuario"):
+        b, c = toca(f"acceso:si:{LAURA}"), contexto()
+        with patch.object(db, funcion, side_effect=sqlite3.OperationalError("database is locked")), TestLog("bot"):
+            await bot.responder_acceso(b, c)
+        revisar(db.usuario(LAURA)["estado"] == "pendiente" and len(avisos(c)) == 1 and "Toca el botón otra vez" in avisos(c)[0]
+                and not b.callback_query.edit_message_text.await_count, f"si la base falla (db.{funcion}), «Aprobar» lo dice")
+    db.cambiar_estado(LAURA, "activo")
+
     # Un mensaje de hace días: Telegram ya no deja leerlo ni cambiarlo, y la librería avisa con un TypeError
     viejo = CallbackQuery("1", User(ADMIN, "Admin", False), "x", data="tasa:cambio:2027-01",
                           message=InaccessibleMessage(Chat(ADMIN, "private"), 1))
@@ -424,6 +446,15 @@ async def prueba_acceso():
     u = escribe("/usuarios")
     await bot.ver_usuarios(u, contexto())
     revisar("Ana" in u.message.enviados[0].text and str(ANA) in u.message.enviados[0].text, "/usuarios para el administrador")
+    desconocidos = range(5000, 5060)
+    for uid in desconocidos:
+        db.registrar_pendiente(uid, "N" * 129)  # el nombre más largo que deja poner Telegram
+        db.cambiar_estado(uid, "rechazado")
+    u = escribe("/usuarios")
+    await bot.ver_usuarios(u, contexto())
+    lista = "\n".join(e.text for e in u.message.enviados)
+    revisar(all(f"<code>{uid}</code>" in lista for uid in (ADMIN, ANA, *desconocidos)),
+            "si la lista de cuentas no cabe en un mensaje, la manda en varios")
 
 
 async def prueba_registrar():
@@ -519,9 +550,22 @@ async def prueba_solo_un_numero():
             "muestra el comando ya armado, con la compra a la que le faltan las cuotas")
     r = await nota_de_voz("Diez.", monto=10000)
     revisar(guardados() == antes and f"/cuotas {mov}" in r[-1].text, "en una nota de voz tampoco lo guarda")
+    r = await nota_de_voz("A doce cuotas.", es_registro=False)
+    revisar(guardados() == antes and f"/cuotas {mov} 12\n" in r[-1].text and "No encontré" not in r[-1].text,
+            "ni aunque Gemini diga que no es un gasto: el número también sirve en letras")
     db.fijar_cuotas(ADMIN, mov, 10)
     revisar("/cuotas ID 10\n" in (await dice("10")).text, "si ya no falta nada, no supone cuál compra es")
-    for texto in ("pan 8 mil", "2 empanadas 5 mil", "uber 12", "🍕 30 mil"):
+    await dice("televisor 1.200.000 a 12 meses sin intereses con la tarjeta", categoria="compras", monto=1200000,
+               medio_pago="tarjeta")
+    revisar(f"/cuotas {ultimo('id')[0]} 12 sin interes\n" in (await dice("12")).text,
+            "si la compra era sin intereses, el comando también lo dice")
+    await dice("me devolvieron 50 mil a la tarjeta", tipo="ingreso", categoria="extra", monto=50000, medio_pago="tarjeta")
+    revisar("/cuotas ID 3\n" in (await dice("3")).text, "un ingreso no tiene cuotas, así que no lo propone")
+    for texto, comando_ in [("28 % E.A.", "/tasa 28"), ("treinta y seis", "/cuotas ID 36\n"), ("veinte mil", "/cuotas ID 3\n"),
+                            ("10.", "/cuotas ID 10\n")]:
+        r = (await dice(texto)).text
+        revisar(comando_ in r + "\n", f"«{texto}»: el ejemplo trae su número, si sirve")
+    for texto in ("pan 8 mil", "2 empanadas 5 mil", "uber 12", "🍕 30 mil", "uña 15 mil"):
         antes = guardados()
         await dice(texto)
         revisar(guardados() == antes + 1, f"«{texto}» sí dice qué es")
@@ -578,7 +622,9 @@ async def prueba_pago_de_tarjeta():
              "pagué la tarjeta del Banco de Bogotá", "abono a la tarjeta setecientos setenta mil pesos",
              "treinta y dos mil a la tarjeta", "le pasé dos millones a la tarjeta", "medio palo a la tarjeta",
              "pago tarjeta diciembre 1'200.000", "pagué la tarjeta con la tarjeta débito", "¡Pagué la tarjeta! 200 lucas...",
-             "pagué la tarjeta desde mi cuenta de ahorros", "pagué la tarjeta por la app el 15/12"]
+             "pagué la tarjeta desde mi cuenta de ahorros", "pagué la tarjeta por la app el 15/12",
+             "pagué la tarjeta un millón de pesos", "le aboné medio millón de pesos a la tarjeta", "pagué las dos tarjetas 900 mil",
+             "hoy pasé 50 mil a la tarjeta", "aboné 200 mil en la tarjeta", "pagué la tarjeta con la prima, 770 mil"]
     otros = ["pagué con la tarjeta 50 mil", "almuerzo 18 mil, pago tarjeta", "seguro de la tarjeta 15 mil",
              "pagué la factura del celular con la tarjeta", "pagué la cuota de manejo de la tarjeta",
              "pagué la cuota del préstamo", "pagué la tarjeta profesional", "pagué la tarjeta de propiedad de la moto",
@@ -587,7 +633,10 @@ async def prueba_pago_de_tarjeta():
              "pago tarjeta corte de pelo 25 mil", "pagué tarjeta ferretería 40 mil", "pago tarjeta cuota de manejo 28 mil",
              "pago tarjeta débito 50 mil", "pagué el crédito y la tarjeta 900 mil", "pagué la tarjeta de mi mamá 200 mil",
              "pagué la cuenta tarjeta 50 mil", "pago tarjeta melón 5 mil", "pagué el pase tarjeta 200 mil",
-             "pago tarjeta línea 30 mil", "pago tarjeta Lucas 50 mil", "pago tarjeta 🍕 30 mil", "pago en tarjeta 20 mil"]
+             "pago tarjeta línea 30 mil", "pago tarjeta Lucas 50 mil", "pago tarjeta 🍕 30 mil", "pago en tarjeta 20 mil",
+             "hoy pasé la tarjeta por 120 mil", "pasé la tarjeta, 50 mil", "una tarjeta de 8 mil", "pagué con esta tarjeta 45 mil",
+             "pagué con las dos tarjetas 500 mil", "lo pagué en la tarjeta 45 mil", "pago tarjeta uña 15 mil",
+             "pago tarjeta Éxito 50 mil"]
     confundidas = ([t for t in pagos if not ia_gemini.parece_pago_tarjeta(t)]
                    + [t for t in otros if ia_gemini.parece_pago_tarjeta(t)])
     revisar(not confundidas, f"distingue pagar la tarjeta de comprar con ella {confundidas or ''}".strip())
@@ -602,13 +651,13 @@ async def prueba_pago_de_tarjeta():
     r = u.message.enviados[0]
     revisar(r.text == "💳 Pago de tarjeta · $770.000\nNo lo guardé como gasto: tus compras ya están una por una."
             and "Es un gasto normal, guárdalo" in str(r.kw["reply_markup"]), "explica por qué y ofrece guardarlo")
-    for error in ({"tipo": "ingreso", "categoria": "otros_ingresos"}, {"categoria": "tarjeta de crédito"},
-                  {"categoria": "compras"}, {"categoria": "seguros"}):
-        antes, u = guardados(), escribe("pagué la tarjeta")
-        with gemini_contesta(**error, monto=770000):
-            await bot.procesar_texto(u, contexto())
-        revisar(guardados() == antes and ":otros:" in str(u.message.enviados[0].kw["reply_markup"]),
-                f"tampoco se guarda si Gemini contesta {error.get('tipo', 'gasto')} de «{error['categoria']}»")
+    for error, queda in [({"tipo": "ingreso", "categoria": "otros_ingresos"}, "otros"), ({"categoria": "tarjeta"}, "otros"),
+                         ({"categoria": "compras"}, "compras"), ({"categoria": "seguros"}, "seguros")]:
+        antes = guardados()
+        r = await dice("pagué la tarjeta", **error, monto=770000)
+        revisar(guardados() == antes and f":{queda}:" in str(r.kw["reply_markup"]),
+                f"tampoco se guarda si Gemini contesta {error.get('tipo', 'gasto')} de «{error['categoria']}»; "
+                f"si tocas el botón, va a «{queda}»")
 
     # Si nombra algo más es una compra, aunque empiece por «pago tarjeta» y sea de «otros»
     for frase, categoria, monto in [("pago tarjeta almuerzo 18 mil", "comida", 18000),
@@ -616,7 +665,9 @@ async def prueba_pago_de_tarjeta():
                                     ("pago tarjeta netflix 26.900", "suscripciones", 26900),
                                     ("pago tarjeta corte de pelo 25 mil", "otros", 25000),
                                     ("pagué tarjeta ferretería 40 mil", "otros", 40000),
-                                    ("pago tarjeta cuota de manejo 28 mil", "otros", 28000)]:
+                                    ("pago tarjeta cuota de manejo 28 mil", "otros", 28000),
+                                    ("hoy pasé la tarjeta por 120 mil", "otros", 120000),
+                                    ("una tarjeta de cumpleaños de 8 mil, con esta tarjeta", "regalos", 8000)]:
         antes = guardados()
         with gemini_contesta(categoria=categoria, monto=monto, medio_pago="tarjeta"):
             await bot.procesar_texto(escribe(frase), contexto())
@@ -637,8 +688,11 @@ async def prueba_pago_de_tarjeta():
     u = escribe("/gasto")
     await bot.registrar_gasto(u, contexto("770000", "otros", "Pago", "tarjeta"))
     revisar(guardados() == antes and "No lo guardé" in u.message.enviados[0].text, "/gasto también pregunta")
+    for pago in ("Pago tarjeta Falabella", "Pago tarjeta Éxito", "Pago tarjeta corte 15 de diciembre", "Tarjeta de crédito Rappi"):
+        texto = await comando(bot.registrar_gasto, f"770000 otros {pago}")
+        revisar(guardados() == antes and "No lo guardé" in texto, f"«/gasto 770000 otros {pago}» tampoco cuenta dos veces")
     for orden in ("18000 comida Pago tarjeta almuerzo", "18000 comida Pago tarjeta", "15000 otros Seguro de la tarjeta",
-                  "25000 otros Pago tarjeta corte de pelo"):
+                  "25000 otros Pago tarjeta corte de pelo", "50000 comida Pago tarjeta Éxito"):
         antes = guardados()
         await bot.registrar_gasto(escribe("/gasto"), contexto(*orden.split()))
         m = db.ultimos(ADMIN, 1)[0]
@@ -683,6 +737,9 @@ async def prueba_gasto_normal():
     revisar(guardados() == antes + 1 and db.ultimos(ADMIN, 1)[0]["medio_pago"] == "debito"
             and "No pude" not in str(b.callback_query.answer.await_args_list),
             "si Telegram falla después de guardar, no dice que no pudo ni lo repite")
+    nuevo = r.reply_text.await_args
+    revisar(r.reply_text.await_count == 1 and nuevo.args[0].startswith(f"✅ Guardado (ID {ultimo('id')[0]})"),
+            "como el mensaje sigue diciendo «No lo guardé», lo aclara con uno nuevo")
 
     antes = guardados()
     b = toca("gasto:2026-12-18:50000:otros:")  # de los mensajes muy viejos, Telegram ya no manda el texto
@@ -713,22 +770,32 @@ async def prueba_cuotas():
     compras = {"zapatos 300 mil a 3 cuotas": (3, False), "Televisor a DOCE cuotas sin interés": (12, True),
                "celular a 1 cuota": (1, False), "la compra fue en una sola cuota": (1, False),
                "sin intereses, a treinta y seis cuotas con la tarjeta": (36, True), "a 3 cuotas de 100 mil": (3, False),
-               "pagué los zapatos a 3 cuotas de un palo": (3, False), "abono festival 800 mil a 6 cuotas": (6, False),
-               "tv a 12 cuotas sin interés, cada cuota de 100 mil": (12, True)}
+               "abono festival 800 mil a 6 cuotas": (6, False), "pagué los zapatos a 3 cuotas con la Visa": (3, False),
+               "tv a 12 cuotas sin interés, cada cuota de 100 mil": (12, True), "moto a 36 cuotas sin cuota inicial": (36, False),
+               "nevera a 12 cuotas de a 165 mil": (12, False), "zapatos que me costaron 300 mil a 3 cuotas": (3, False)}
     otras = ["pagué la cuota 3 de 12 del celular, 80 mil", "pagué 2 cuotas de la tarjeta, 300 mil",
              "le aboné a 2 cuotas del préstamo", "la cuota del celular, quedan 5 cuotas", "cuota de manejo",
              "a 0 cuotas", "a 99 cuotas", "lo saqué a cuotas", "", "pagué 3 cuotas atrasadas, 300 mil",
              "pagué la cuota 5 del televisor que saqué a 12 cuotas, 90 mil", "la cuota 5 del televisor a 12 cuotas",
              "le aboné 540 mil a 3 cuotas", "cuota inicial de la moto 2 millones, el resto a 36 cuotas", "le aboné 540 mil a 3 cuotas de administración",
              "pagué 540 mil a 3 cuotas de administración", "90 mil del celular que compré a 12 cuotas",
-             "abono 540 mil a 3 cuotas", "di 2 millones y el resto a 36 cuotas", "le presté 200 mil a Juan a 2 cuotas",
-             "pagué la mitad a 2 cuotas de una moto"]
-    confundidas = ([t for t, v in compras.items() if ia_gemini.leer_cuotas(t) != v]
-                   + [t for t in otras if ia_gemini.leer_cuotas(t) != (None, False)])
+             "di 2 millones y el resto a 36 cuotas", "le presté 200 mil a Juan a 2 cuotas",
+             "pagué la mitad a 2 cuotas de una moto", "pagué la moto que financié a 36 cuotas, 350 mil",
+             "pagué el televisor que sacó mi mamá a 12 cuotas, 90 mil", "estaba atrasado en 2 cuotas y pagué 600 mil de la moto",
+             "pagué 90 mil de los zapatos que me fiaron a 3 cuotas", "pagué la primera de la nevera a 12 cuotas, 90 mil",
+             "la letra de la moto a 36 cuotas, 350 mil", "voy a 12 cuotas con la moto y pagué 300 mil"]
+    # Con una sola señal de que está pagando, manda Gemini: si dijo «tarjeta», es una compra; si no, se pregunta.
+    dudosas = {"pagué los zapatos a 3 cuotas de un palo": 3, "la chaqueta que compré ayer a 3 cuotas, 240 mil": 3,
+               "silla a 6 cuotas de mercadolibre, 600 mil": 6, "abono 540 mil a 3 cuotas": 3, "mecánico en 2 cuotas por Nequi": 2}
+    confundidas = [(t, con) for con in (False, True) for t, v in (compras | dict.fromkeys(otras, (None, False))).items()
+                   if ia_gemini.leer_cuotas(t, con) != v]
+    confundidas += [t for t, n in dudosas.items() if ia_gemini.leer_cuotas(t)[0] or ia_gemini.leer_cuotas(t, True)[0] != n]
     revisar(not confundidas, f"distingue comprar a cuotas de pagar una cuota {confundidas or ''}".strip())
     gratis = ["sin interés", "sin intereses", "sin ningún interés", "sin ningún tipo de interés", "0 %", "al 0%", "0 % de interés",
-              "cero intereses", "interés 0", "libre de intereses", "tasa cero", "cero por ciento", "no me cobran intereses"]
-    cobran = ["con interés", "10 % de descuento", "0,9 % de interés", "interés 0,9 %", "100 %", "interés del 10 %", ""]
+              "cero intereses", "interés 0", "libre de intereses", "tasa cero", "cero por ciento", "no me cobran intereses",
+              "no me cobraron intereses", "no genera intereses", "sin nada de intereses", "tasa 0 %"]
+    cobran = ["con interés", "10 % de descuento", "0,9 % de interés", "interés 0,9 %", "100 %", "interés del 10 %", "",
+              "con 0 % de IVA", "0 % IVA", "con 0 % de comisión", "cero por ciento de cuota inicial", "0 % de descuento"]
     confundidas = ([t for t in gratis if ia_gemini.leer_cuotas(f"tv 2 millones a 12 cuotas {t}") != (12, True)]
                    + [t for t in gratis if ia_gemini.leer_cuotas(f"tv 2 millones a 12 meses {t}") != (None, True)]
                    + [t for t in cobran if ia_gemini.leer_cuotas(f"tv 2 millones a 12 cuotas {t}") != (12, False)])
@@ -767,6 +834,24 @@ async def prueba_cuotas():
         r = await dice("pagué 2 cuotas de la tarjeta, 300 mil", tipo=tipo, categoria="otros", monto=300000)
         revisar(guardados() == antes and "No lo guardé como gasto" in r.text,
                 f"«pagué 2 cuotas de la tarjeta» es el pago de la tarjeta, aunque Gemini lo entienda {detalle}")
+
+    for frase, monto in [("pagué la moto que financié a 36 cuotas, 350 mil", 350000),
+                         ("pagué 90 mil de los zapatos que me fiaron a 3 cuotas", 90000)]:
+        r = await dice(frase, categoria="otros", monto=monto)
+        texto = await comando(bot.registrar_gasto, f"{monto} otros {frase}")
+        revisar([(m["medio_pago"], m["cuotas"]) for m in db.ultimos(ADMIN, 2)] == [(None, None)] * 2
+                and all(t.endswith(bot.PREGUNTA_MEDIO) for t in (r.text, texto)),
+                f"«{frase}»: ya la tenía, así que no inventa otra compra a crédito, ni por /gasto")
+    for medio, queda in [("tarjeta", ("tarjeta", 3)), ("ninguno", (None, None))]:
+        await dice("la chaqueta que compré ayer a 3 cuotas, 240 mil", categoria="compras", monto=240000, medio_pago=medio)
+        revisar(ultimo("medio_pago", "cuotas") == queda,
+                f"si la frase es dudosa, manda Gemini: entendió «{medio}» y quedan {queda[1] or 'por preguntar las'} cuotas")
+    for frase in ("moto 9 millones a 36 cuotas sin cuota inicial", "nevera a 36 cuotas de a 250 mil"):
+        await dice(frase, categoria="compras", monto=9000000, medio_pago="tarjeta")
+        revisar(ultimo("medio_pago", "cuotas") == ("tarjeta", 36), f"«{frase}»: no pregunta lo que ya le dijeron")
+    r = await dice("cuota del gimnasio 120 mil con la Nu", monto=120000, medio_pago="tarjeta")
+    revisar(ultimo("medio_pago", "cuotas") == ("tarjeta", None) and r.text.endswith(bot.PREGUNTA_CUOTAS),
+            "«con la Nu» también es con la tarjeta")
 
     # Preguntando con los botones
     r = await dice("zapatos 300 mil", categoria="compras", monto=300000)
@@ -807,7 +892,7 @@ async def prueba_cuotas():
     r = await dice("zapatos 300 mil a 6 cuotas sin interés", categoria="compras", monto=300000)
     revisar("6 cuotas de $50.000, sin intereses" in r.text and db.ultimos(ADMIN, 1)[0]["sin_interes"] == 1,
             "«sin interés» no cobra intereses")
-    await dice("le pagué al mecánico en 2 cuotas por Nequi, 90 mil", categoria="moto", monto=90000, medio_pago="debito")
+    await dice("mecánico a 2 cuotas desde la de ahorros, 90 mil", categoria="moto", monto=90000, medio_pago="debito")
     m = db.ultimos(ADMIN, 1)[0]
     revisar((m["medio_pago"], m["cuotas"]) == ("debito", None), "si dices otro medio de pago, no hay cuotas")
     r = await nota_de_voz("Unos zapatos de 300 mil a tres cuotas", categoria="compras", monto=300000)
@@ -815,6 +900,9 @@ async def prueba_cuotas():
     texto = await comando(bot.registrar_gasto, "300000 compras Zapatos a 3 cuotas")
     m = db.ultimos(ADMIN, 1)[0]
     revisar((m["medio_pago"], m["cuotas"]) == ("tarjeta", 3) and "3 cuotas de unos $104.000" in texto, "y en /gasto")
+    texto = await comando(bot.registrar_gasto, "90000 moto Mecánico en 2 cuotas por Nequi")
+    revisar(ultimo("medio_pago", "cuotas") == (None, None) and texto.endswith(bot.PREGUNTA_MEDIO),
+            "pero «en 2 cuotas por Nequi» no es a crédito, tampoco en /gasto")
 
     # Los topes y las vistas no cambian: la compra cuenta completa el día que la hiciste
     base_nueva()
@@ -882,6 +970,15 @@ async def prueba_sin_interes():
     await bot.responder_cuotas(seis, contexto())
     revisar(ultimo("cuotas", "sin_interes") == (6, 1) and "sin intereses" in r.text,
             "después de «/cuotas ID 6 sin interes», tocar 6 no cobra intereses")
+    r = await dice("celular 1.200.000 a 12 cuotas con 0 % de IVA", categoria="compras", monto=1200000, medio_pago="tarjeta")
+    revisar(ultimo("cuotas", "sin_interes") == (12, 0) and "$162.121 de intereses" in r.text,
+            "«0 % de IVA» no quiere decir sin intereses")
+    r = await dice("televisor a 12 cuotas de 100 mil", categoria="compras", monto=1200000, medio_pago="tarjeta")
+    texto = await comando(bot.registrar_gasto, "1200000 compras Televisor a 12 cuotas de 100 mil")
+    revisar(all("12 cuotas de $100.000, sin intereses" in t for t in (r.text, texto)),
+            "si dice de cuánto es cada cuota, no le suma intereses, tampoco en /gasto")
+    revisar([ia_gemini.leer_cuotas(f"tv a 12 cuotas de {t}", True, 1200000) for t in ("100.000", "114 mil", "10 % de interés")]
+            == [(12, True), (12, False), (12, False)], "solo si las cuentas dan: 12 por 100 mil es 1.200.000")
     texto = await comando(bot.registrar_gasto, "600000 compras Celular a 6 meses sin intereses")
     revisar(ultimo("medio_pago", "sin_interes") == (None, 1) and bot.PREGUNTA_MEDIO in texto, "en /gasto tampoco se pierde")
 
@@ -1310,6 +1407,15 @@ async def prueba_exportar():
     await bot.exportar_excel(u, contexto())
     revisar("No pude generar o enviar" in u.message.enviados[0].text and not [f for f in os.listdir(TMP) if f.endswith(".xlsx")],
             "si no llega, lo dice y no deja el archivo tirado")
+    for _ in range(40):
+        db.agregar_movimiento(ANA, "2026-12-18", "gasto", "comida", 5000, "Pan", "efectivo")
+    veces, original = [], Worksheet.max_row.fget  # preguntarle a la hoja cuál es su última fila la recorre toda
+    with patch.object(Worksheet, "max_row", property(lambda hoja: veces.append(1) or original(hoja))):
+        bot.crear_excel(db.para_exportar(ANA), os.path.join(TMP, "largo.xlsx"))
+    hoja = openpyxl.load_workbook(os.path.join(TMP, "largo.xlsx")).active
+    revisar(len(veces) < 5 and hoja.max_row == 42, "con muchos movimientos no recorre toda la hoja por cada uno")
+    revisar({(hoja[f"B{n}"].number_format, hoja[f"E{n}"].number_format) for n in range(2, 43)} == {("dd/mm/yyyy", "#,##0")},
+            "todas las filas quedan con formato de fecha y de plata")
     db.registrar_pendiente(LAURA, "Laura")
     db.cambiar_estado(LAURA, "activo")
     u = escribe("/exportar", LAURA)
@@ -1365,6 +1471,17 @@ async def prueba_dia_1():
         await bot.reporte_mensual(c)
     destinos = [a.args[0] for a in c.bot.send_message.await_args_list]
     revisar(destinos == [ADMIN, ADMIN], "si el reporte no llega se reintenta, y a quien entró en enero no le manda diciembre")
+    # La base anota las horas en UTC: el 31 a las 8:30 p. m. en Colombia ya es 1 de enero allá.
+    for creado, cuando, recibe in [("2027-01-01 01:30:00", "31 de diciembre a las 8:30 p. m., sí recibe", True),
+                                   ("2027-01-01 05:30:00", "1 de enero a las 12:30 a. m., no recibe", False)]:
+        base_nueva()
+        with db.conectar() as con:
+            con.execute("UPDATE usuarios SET creado = ? WHERE telegram_id = ?", (creado, ANA))
+        c = contexto()
+        with dia(2027, 1, 1, 8):
+            await bot.reporte_mensual(c)
+        revisar((ANA in [a.args[0] for a in c.bot.send_message.await_args_list]) == recibe,
+                f"quien entró el {cuando} el reporte de diciembre")
 
 
 async def prueba_dia_1_con_fallas():
@@ -1413,6 +1530,15 @@ async def prueba_dia_1_con_fallas():
             await bot.ponerse_al_dia_luego(luego)
             await bot.ponerse_al_dia_luego(luego)
     revisar(recibidos(c) == {ADMIN: todo, ANA: todo}, "por la mañana manda lo que faltó, una sola vez")
+
+    for causa, veces, nombre in [(httpx.ReadTimeout("x"), 1, "si Telegram se demora en confirmarlo, no repite el mensaje"),
+                                 (httpx.ConnectTimeout("x"), 2, "si el mensaje no alcanzó a salir, lo intenta otra vez")]:
+        base_con_credito()
+        c = contexto(falla=sin_respuesta(causa))
+        with dia(2027, 1, 1, 9), TestLog("bot"):
+            for _ in range(2):
+                await bot.ponerse_al_dia(c)
+        revisar(recibidos(c) == {ADMIN: todo * veces, ANA: todo * veces}, nombre)
 
     base_con_credito()
 
@@ -1512,6 +1638,32 @@ async def prueba_gemini():
             texto = await mensaje_de_error(None)
         revisar("se confundió" in texto and "secreto" not in log.texto,
                 "una respuesta ilegible no deja textos de nadie en el registro")
+
+        async def registro_con_dos_fallas(respuesta=None, falla=None):
+            """Lo que queda en el registro si Gemini contesta eso y, además, Telegram no deja mandar mensajes."""
+            generar.return_value, generar.side_effect, u = respuesta, falla, escribe("algo")
+            espera = Enviado("", {})
+            espera.edit_text = espera.reply_text = AsyncMock(side_effect=TimedOut("lento"))
+            u.message.reply_text = AsyncMock(return_value=espera)
+            with TestLog("bot") as uno, TestLog("ia_gemini") as otro:
+                await bot.procesar_texto(u, contexto())
+            revisar(espera.edit_text.await_count == 3, "con dos fallas seguidas, el bot no se cae")
+            return uno.texto + otro.texto
+
+        cortada = '{"es_registro": true, "monto": 54321, "transcripcion": "el secreto de Ana son 54321'
+        log = await registro_con_dos_fallas(SimpleNamespace(parsed=None, text=cortada))
+        revisar("se confundió" in log and "secreto" not in log and "54321" not in log,
+                "ni aunque Telegram también falle y se anote todo el error")
+        log = ""
+        for raro in ({"categoria": "el secreto de Ana"}, {"fecha": "el secreto de Ana"},
+                     {"tipo": "turno", "categoria": "el secreto de Ana", "monto": 5}):
+            log += await registro_con_dos_fallas(SimpleNamespace(parsed=registro(**raro), text=""))
+        revisar("(otros)" in log and "Fecha inválida" in log and "tipo de turno" in log and "secreto" not in log,
+                "tampoco si Gemini pone palabras de la persona en la categoría, en la fecha o en el turno")
+        clave = "AIza" + "x" * 35
+        with patch.dict(os.environ, GEMINI_API_KEY=clave):
+            log = await registro_con_dos_fallas(falla=error(403, f"Consumer 'api_key:{clave}' has been suspended."))
+        revisar("has been suspended" in log and clave not in log, "si Google repite la clave en un error, el registro la tapa")
     revisar(rechaza(ia_gemini.IAError, ia_gemini._get_cliente), "sin clave de Gemini, lo dice")
 
 
@@ -1574,6 +1726,16 @@ async def prueba_turnos():
         bot.hoja_nomina()
     revisar(cuenta.call_args.kwargs == {"filename": "credenciales.json"}
             and cuenta.return_value.open.call_args.args == ("Nomina de prueba",), "abre la hoja con la cuenta de servicio")
+    google = MagicMock()  # la conexión con Google; lo demás es la librería de verdad
+    google.request.side_effect = TimeoutError("Google no contesta")
+    with patch.object(bot, "_sheets", None), patch.object(gspread, "service_account", return_value=gspread.Client(None, google)):
+        texto = await comando(bot.registrar_turno, "HED 2")
+    revisar(google.request.call_args.kwargs["timeout"] == 20 and "No pude abrir la hoja" in texto,
+            "si Google no contesta, espera 20 segundos y no para siempre")
+    hoja.append_row.side_effect = TimeoutError("Google no contesta")
+    with patch.object(bot, "hoja_nomina", return_value=hoja):
+        texto = await comando(bot.registrar_turno, "HED 2")
+    revisar("mira si quedó en la hoja" in texto, "si no contesta después de mandar el turno, avisa que puede haber quedado")
 
 
 async def prueba_fallas():
@@ -1599,8 +1761,9 @@ async def prueba_fallas():
         await bot.procesar_texto(u, contexto())
     ultimo = u.message.enviados[0].edit_text.await_args
     revisar(len(db.ultimos(ADMIN, 99)) == antes + 1 and "Guardado (ID" in ultimo.args[0]
-            and ultimo.args[0].endswith(bot.PREGUNTA_MEDIO) and ultimo.kwargs["reply_markup"] is not None,
-            "si falla la confirmación, dice que sí guardó y deja la pregunta con sus botones")
+            and ultimo.args[0].endswith(bot.PREGUNTA_MEDIO) and ultimo.kwargs["reply_markup"] is not None
+            and not u.message.enviados[0].reply_text.await_count,
+            "si falla la confirmación, dice una sola vez que sí guardó y deja la pregunta con sus botones")
     with patch.object(db, "agregar_movimiento", side_effect=sqlite3.OperationalError("disk full")):
         r, _ = await manda()
         u = escribe("/gasto")
@@ -1623,16 +1786,71 @@ async def prueba_fallas():
 async def prueba_arranque():
     base_nueva()
     app = SimpleNamespace(bot=SimpleNamespace(set_my_commands=AsyncMock(), send_message=AsyncMock()))
-    with dia(2027, 5, 15):
+    pendiente = escribe("cena 45 mil")  # lo escribió el 31 por la noche, con el bot apagado
+    pendiente.message.date = datetime.datetime(2026, 12, 31, 22, tzinfo=bot.ZONA)
+    with dia(2027, 1, 1, 10):
         await bot.al_iniciar(app)
+        antes = app.bot.send_message.await_count
+        with patch.object(ia_gemini, "interpretar_texto", entiende(monto=45000.0, fecha="2026-12-31")):
+            await bot.procesar_texto(pendiente, contexto())
+        await bot.ponerse_al_dia_luego(SimpleNamespace(application=app))
+    reporte = next(a.args[1] for a in app.bot.send_message.await_args_list if a.args[0] == ADMIN)
     revisar(bot.ARCHIVO_LISTO.read_text() == str(os.getpid()), "al arrancar avisa que está listo (lo usa actualizar.sh)")
+    revisar(not antes and "$125.000" in reporte,
+            "si prende el día 1, primero lee los mensajes pendientes: los gastos del 31 salen en el reporte")
 
-    capturado = {}
+    capturado, el_token = {}, f"123456789:{'A' * 35}"
 
     def polling_falso(self, *args, **kwargs):
         capturado.update(app=self, kwargs=kwargs)
-    with patch("telegram.ext.Application.run_polling", polling_falso):
-        bot.main()
+
+    def enciende(polling):
+        """Corre main() con una base nueva. Devuelve el último mensaje, si no arrancó."""
+        os.environ["DB_PATH"] = os.path.join(TMP, f"base_{next(_numero)}.db")
+        permisos = os.umask(0o022)  # los normales en Linux: lo que se crea lo pueden leer todos
+        try:
+            with patch("telegram.ext.Application.run_polling", polling), patch("logging.basicConfig") as registro_:
+                bot.main()
+        except SystemExit as e:
+            return str(e)
+        finally:
+            os.umask(permisos)
+            capturado["formato"] = registro_.call_args.kwargs["handlers"][0].formatter
+        return ""
+    enciende(polling_falso)
+    if os.name != "nt":  # Windows maneja los permisos de otra forma
+        revisar(stat.S_IMODE(os.stat(os.environ["DB_PATH"]).st_mode) == 0o600, "la base solo la puede leer el usuario del bot")
+    rechazo = InvalidToken(f"The token `{el_token}` was rejected by the server.")  # así lo escribe la librería
+    linea = capturado["formato"].format(logging.LogRecord("telegram", logging.ERROR, "", 0, "x", (), (InvalidToken, rechazo, None)))
+    revisar("was rejected" in linea and el_token not in linea, "si Telegram rechaza el token, el registro no lo muestra")
+    texto = enciende(MagicMock(side_effect=rechazo))
+    revisar("TELEGRAM_TOKEN" in texto and el_token not in texto, "y el bot dice qué revisar")
+
+    pedidos, escuchando = [], asyncio.Event()
+
+    async def telegram_falso(self, url, *args, **kwargs):
+        metodo = url.rsplit("/", 1)[-1]
+        pedidos.append(metodo)
+        if metodo != "getUpdates":
+            quien_soy = {"id": 1, "is_bot": True, "first_name": "Bot", "username": "bot"}
+            return 200, json.dumps({"ok": True, "result": quien_soy if metodo == "getMe" else True}).encode()
+        if pedidos.count(metodo) == 1:
+            return 401, b'{"ok": false, "error_code": 401, "description": "Unauthorized"}'
+        escuchando.set()
+        await asyncio.sleep(0.01)
+        return 200, b'{"ok": true, "result": []}'
+    app = capturado["app"]
+    with patch.object(HTTPXRequest, "do_request", telegram_falso), TestLog("telegram.ext.Updater") as log:
+        await app.initialize()
+        await app.updater.start_polling()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(escuchando.wait(), 5)
+        with contextlib.suppress(InvalidToken):
+            await app.updater.stop()
+        await app.shutdown()
+    revisar(escuchando.is_set() and "rechazó el token" in log.texto,
+            "si Telegram rechaza el token una sola vez, sigue escuchando en vez de quedarse sordo")
+
     manejadores = capturado["app"].handlers[0]
     comandos = [h for h in manejadores if isinstance(h, CommandHandler)]
     revisar("callback_query" in capturado["kwargs"]["allowed_updates"], "le pide a Telegram también los toques de los botones")
@@ -1644,8 +1862,10 @@ async def prueba_arranque():
     revisar(set(trabajos) == {"reporte_mensual", "nuevo_mes", "ponerse_al_dia_luego"}
             and all(t.misfire_grace_time == 3600 for t in trabajos.values()),
             "las tareas del día 1 quedan programadas, con una hora de tolerancia")
-    revisar(trabajos["ponerse_al_dia_luego"].trigger.interval == datetime.timedelta(minutes=15),
-            "y cada 15 minutos se intenta lo que no salió")
+    cada_rato = trabajos["ponerse_al_dia_luego"].trigger
+    revisar(cada_rato.interval == datetime.timedelta(minutes=15), "y cada 15 minutos se intenta lo que no salió")
+    revisar(60 < (cada_rato.start_date - datetime.datetime.now(UTC)).total_seconds() <= 90,
+            "la primera vez, más de un minuto después de arrancar: antes lee los mensajes pendientes")
 
 
 async def correr():

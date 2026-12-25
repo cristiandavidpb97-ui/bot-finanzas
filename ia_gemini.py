@@ -64,12 +64,15 @@ EN_LETRAS = ("dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce|trece|c
              "|diecinueve|veinte|veinti(?:un[oa]?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)|treinta|cuarenta|cincuenta"
              "|sesenta|setenta|ochenta|noventa|cien(?:to)?|(?:dos|tres|cuatro|seis|sete|ocho|nove)cient[oa]s|quinient[oa]s"
              "|mil|millon|millones|medio|media")
-_NUMERO = rf"(?:\$ ?)?\d[\d.,'’/-]*(?:k|mil)?|{EN_LETRAS}"
+# "Un" y "una" solo son un número en "un millón" o "una cuota": en "una tarjeta de cumpleaños" no, y "uña" sin tilde
+# también queda "una".
+_UNO = "(?:una?|uno)(?= (?:mil|millon|palo|luca|barra|sola|cuota))"
+_NUMERO = rf"(?:\$ ?)?\d[\d.,'’/-]*(?:k|mil)?|{EN_LETRAS}|{_UNO}"
 PALABRA = re.compile(r"[^\s.,;:!?¡¿()\"'’$%*+=/-]+")  # un emoji también cuenta: "pago tarjeta 🍕" dice qué compró
-# "770 mil", "$1.200.000", "200k", "medio palo", "setecientos setenta y dos mil pesos". "Palo" y "lucas" solo cuentan
-# después de un número, y "melón" nunca: también es una fruta.
-MONTO = re.compile(rf"(?<![\w.,])(?:{_NUMERO}|una?|uno)"
-                   rf"(?: (?:y )?(?:{_NUMERO}|una?|uno|k|palos?|lucas?|luquitas|barras|pesos|cop|pico))*(?!\w)")
+# "770 mil", "$1.200.000", "200k", "medio palo", "un millón de pesos". "Palo" y "lucas" solo cuentan después de un
+# número, y "melón" nunca: también es una fruta.
+MONTO = re.compile(rf"(?<![\w.,])(?:{_NUMERO})(?: (?:{_NUMERO}|y (?:{_NUMERO}|una?|uno|pico)"
+                   r"|k|palos?|lucas?|luquitas|barras|(?:de )?pesos|cop))*(?!\w)")
 
 # Pagar la factura de la tarjeta (ver parece_pago_tarjeta): cómo, cuándo, con qué y a qué banco. Ninguna de estas
 # palabras nombra una compra. Por eso faltan "corte" (de pelo), "línea" (de celular), "crédito" (un préstamo) y los
@@ -79,50 +82,74 @@ PALABRAS_DE_PAGO = set("""
     consigne transferi transferencia mande envie hice hago realice acabo quedo registra registrame anota anotame apunta
     tarjeta tarjetas targeta targetas tc tdc visa mastercard amex diners gold platinum black signature infinite
     factura extracto deuda saldo cuota cuotas valor total minimo minima parte resto capital completa completo toda todo
-    ya se le lo el la las los mi mis de del a al en con por para desde este esta fue fueron son
+    ya se le lo el la las los mi mis de del a al en con por para desde este esta fue fueron son ambas otra
     hoy ayer antier anteayer anoche manana tarde noche dia semana mes pasado pasada anterior mensual
     lunes martes miercoles jueves viernes sabado domingo
-    enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre
-    pse nequi daviplata transfiya debito automatico efectivo corresponsal efecty cajero
+    enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre dic
+    pse nequi daviplata transfiya breb debito automatico efectivo corresponsal efecty cajero
     banco bancolombia davivienda davibank bbva colpatria scotiabank itau nu nubank serfinanza finandina pichincha
     sudameris bancoomeva citibank rappicard""".split())
-# Y estas solo sirven juntas: "social", "app" o "la cuenta" (del restaurante) sí nombrarían algo más.
+# En /gasto no hay Gemini que decida, y guardar el pago de una tarjeta es contar esa plata dos veces. Por eso ahí
+# también cuentan los almacenes que tienen tarjeta y otras palabras que salen en una factura.
+SOLO_EN_GASTO = set("""
+    falabella cmr exito tuya rappi codensa alkosto olimpica cencosud lulo occidente bogota popular credito master
+    credencial virtual online titular atrasada vencida mia""".split())
+# Y estas solo sirven juntas: "social", "app", "la prima" o "la cuenta" (del restaurante) sí nombrarían algo más.
 FRASES_DE_PAGO = re.compile(
-    r"\b(?:tar[jg]eta (?:de )?credito|corte de (?:la|mi) tarjeta|master card|american express|diners club"
+    r"\b(?:tar[jg]etas? (?:de )?credito|corte de (?:la|mi) tarjeta|master card|american express|diners club|bre-b|bre b"
     r"|banco (?:de )?(?:bogota|occidente|popular|agrario|falabella)|(?:banco )?(?:caja social|av villas)|lulo bank"
     r"|(?:(?:de|desde) )?(?:(?:la|mi) )?cuenta (?:de ahorros|corriente)|(?:de|desde) (?:la|mi) cuenta"
-    r"|por (?:la )?(?:app|internet)|en linea)\b"
-    r"|(?:^|\b(?:le|ya|hoy|ayer) )pase\b")  # "le PASÉ 200 mil a la tarjeta", y no "el PASE" de conducción
+    r"|por (?:la )?(?:app|internet)|en linea|con (?:la (?:prima|quincena)|el sueldo|(?:los )?intereses))\b"
+    r"|\bpase\b(?=.* a (?:(?:la|mi|las|mis) )?(?:tar[jg]etas?|tc|tdc)\b)")  # "PASÉ 200 mil A LA tarjeta"
+CORTE_CON_FECHA = re.compile(r"\bcorte (?:del? )?(?=\d|(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre"
+                             r"|octubre|noviembre|diciembre)\b)")  # y no "corte de pelo"
 TARJETA = re.compile(r"\b(?:tar[jg]etas?|tc|tdc)\b")
 TARJETA_DEBITO = re.compile(r"\b(?:(?:con|por|de) )?(?:(?:la|mi) )?tar[jg]eta (?:de )?debito\b")
-CON_TARJETA = re.compile(r"\b(?:(?:con|por)(?: (?:la|mi|una|su))?|en) (?:tar[jg]etas?|tc|tdc)\b")
-DICE_CREDITO = re.compile(r"\b(?:tar[jg]etas?|tc|tdc|visa|mastercard|amex|(?:a|con) credito)\b")
+# "Pagué CON LA tarjeta", "con las dos tarjetas", "lo puse EN LA tarjeta". Pero "aboné 100 mil en la tarjeta" no: es
+# pagarla.
+CON_TARJETA = re.compile(r"(?:\b(?:con|por)|^(?!.*\b(?:abon|consign)).*\ben)"
+                         r"(?: (?:la|las|mi|mis|su|una|esta|esa|otra|misma|ambas|dos))* (?:tar[jg]etas?|tc|tdc)\b")
+DICE_CREDITO = re.compile(r"\b(?:tar[jg]etas?|tc|tdc|visa|master|mastercard|amex|american express|diners|nu|nubank"
+                          r"|(?:a|con|la de) credito)\b")
+OTRO_MEDIO = re.compile(r"\b(?:nequi|daviplata|pse|bre-?b|transfiya|transferencia|transferi|debito|efectivo|cash)\b")
 
 # Comprar a cuotas (ver leer_cuotas): "a 3 cuotas", "en doce cuotas", "a una sola cuota". En las notas de voz el
 # número puede llegar en letras.
 CUOTAS_EN_LETRAS = {"una": 1, "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5, "seis": 6, "siete": 7, "ocho": 8,
                     "nueve": 9, "diez": 10, "once": 11, "doce": 12, "quince": 15, "dieciocho": 18, "veinte": 20,
                     "veinticuatro": 24, "treinta": 30, "treinta y seis": 36, "cuarenta y ocho": 48}
-COMPRA_A_CUOTAS = re.compile(rf"\b(?:a|en) (\d{{1,3}}|{'|'.join(CUOTAS_EN_LETRAS)}) (?:solas? )?cuotas?\b")
-# Pagar cuotas de algo que ya se tenía: "la CUOTA 5 del televisor", "CUOTA inicial", "le ABONÉ 540 mil a 3 cuotas",
-# "EL RESTO a 36 cuotas", "el televisor QUE SAQUÉ a 12 cuotas", "le PRESTÉ 200 mil a 2 cuotas".
-PAGA_CUOTAS = re.compile(rf"\bcuota\b|\babon(?:e|amos|ar|ando)\b|\babono (?:de )?(?:al?\b|\$|\d|(?:un )?(?:{EN_LETRAS})\b)"
-                         r"|\b(?:el resto|el saldo|lo demas|lo que falta|la diferencia)\b|\bprest(?:e|o|ar|amos?)\b"
-                         r"|\bque (?:(?:me|nos|lo|la|los|las|ya) )*(?:saque|sacamos|compre|compramos|tengo|debo|diferi)\b")
-# "A 3 cuotas DE ADMINISTRACIÓN" también es pagarlas; "a 3 cuotas DE 100 MIL" no, porque dice cuánto vale cada una.
-CUOTAS_DE_ALGO = re.compile(rf" (?:del|de (?!\$|\d|(?:un )?(?:{EN_LETRAS}|palo)\b))")
-# "Sin interés", "sin ningún interés", "cero intereses", "interés 0", "0 % de interés", "al 0 %". El 0 de "10 %" no
-# cuenta, ni el de "0,9 %".
+_CUANTAS_CUOTAS = rf"(\d{{1,3}}|{'|'.join(CUOTAS_EN_LETRAS)}) (?:solas? )?cuotas?\b"
+CUANTAS_CUOTAS = re.compile(rf"\b(?:(?:a|en) )?{_CUANTAS_CUOTAS}")
+COMPRA_A_CUOTAS = re.compile(rf"\b(?:a|en) {_CUANTAS_CUOTAS}")
+# Pagar algo que ya se tenía a cuotas (ver paga_cuotas). Aquí "@" es "a 12 cuotas" y "#" es un monto, para que las
+# reglas sean cortas. Estas son seguras: "la CUOTA 5 del televisor", "ABONÉ # a la moto", "EL RESTO @", "ATRASADO @".
+PAGA_CUOTAS = re.compile(r"^[^@]*\b(?:cuota|letra)\b|\babon(?:e|amos|ar|ando)\b|\bprest(?:e|o|ar|amos?)\b"
+                         r"|\b(?:el resto|el saldo|lo demas|lo otro|lo que falta|la diferencia)\b"
+                         r"|\b(?:voy|vamos|atrasad[oa]s?|al dia) @")
+# Y estas dos dicen poco por separado: "PAGUÉ los zapatos @" y "la chaqueta QUE compré ayer @" son compras. Juntas sí:
+# "PAGUÉ la moto QUE financié @", "PAGUÉ LA PRIMERA @", "90 mil DEL televisor QUE saqué @".
+HABLA_DE_PAGAR = re.compile(r"\b(?:pag(?:ue|o|os|ar|amos|ando|ado|ada)|di|dimos|consigne|mensualidad)\b"
+                            r"|\babono (?:de )?(?:al?\b|#)|# (?:del|de (?:la|los|las|mis?|lo))\b")
+YA_LO_TENIA = re.compile(r"\bque (?!(?:me |nos |se )?(?:val|cuest|cost|sal))(?=.*@)"  # y no "zapatos QUE valen # @"
+                         r"|@ (?:del|de (?!(?:a |unos )?#))|@.*\bcuota\b"
+                         r"|\b(?:la primera|la segunda|la ultima|primer pago|primer mes|deuda|prestamo|acuerdo"
+                         r"|debia|debo|fiaron)\b")
+# "Sin interés", "sin ningún interés", "no me cobraron intereses", "interés 0", "0 % de interés", "al 0 %". El 0 de
+# "10 %" no cuenta, ni el de "0,9 %", ni un 0 % de otra cosa: "0 % DE IVA", "0 % CUOTA inicial".
 SIN_INTERES = re.compile(
-    r"\b(?:sin|cero|libres? de|no (?:me )?(?:cobran?|tiene)) (?:(?:ningun|tipo|de|cobro|cobrar|pagar) )*interes(?:es)?\b"
-    r"|\binteres(?:es)? (?:de |del |al )?(?:cero|0)(?![\d.,]*\d)|\b(?:tasa cero|cero por ciento)\b"
-    r"|(?<![\d.,])0 ?(?:%|por ciento|interes(?:es)?\b)")
+    r"\b(?:sin|cero|libres? de|no (?:(?:me|nos|le) )?(?:cobr\w+|pag\w+|genera\w*|tiene\w*|lleva\w*|hay))"
+    r" (?:(?:ningun|nada|tipo|de|cobro|cobrar|pagar) )*interes(?:es)?\b"
+    r"|\binteres(?:es)? (?:de |del |al )?(?:cero|0)(?![\d.,]*\d)|\btasa (?:cero\b|0(?![\d.,]*\d))"
+    r"|(?:(?<![\d.,])0 ?(?:%|por ciento|interes(?:es)?\b)|\bcero por ciento\b)"
+    r"(?! (?:de (?!interes)|iva|cuota|comision|descuento|grasa|alcohol|azucar))")
 # Lo que puede ir con un número sin decir de qué es (ver es_solo_numero): "a 10 cuotas", "28 % E.A.", "son 3".
-JUNTO_A_UN_NUMERO = re.compile(r"\b(?:a|en|son|fue|fueron|cuotas?|por ciento|e ?\.? ?a|sin interes(?:es)?)\b")
+JUNTO_A_UN_NUMERO = re.compile(r"\b(?:a|en|son|fue|fueron|solas?|cuotas?|por ciento|e ?\.? ?a|sin interes(?:es)?)\b")
 
 
 class IAError(Exception):
-    """Error de la IA, con un mensaje apto para mostrar en Telegram."""
+    """Error de la IA, con un mensaje apto para mostrar en Telegram. Si Telegram también falla, el mensaje queda en el
+    registro del servidor: por eso nunca repite lo que dijo la persona."""
+    transcripcion = ""  # lo que se oyó en una nota de voz, si se alcanzó a leer
 
 
 class MensajeSinRegistro(IAError):
@@ -196,14 +223,14 @@ La fecha va siempre en formato YYYY-MM-DD y nunca puede ser posterior a hoy.
 - "pago_tarjeta": pagar la factura de la tarjeta de crédito, toda o una parte ("pagué la tarjeta", "abono a la
   Mastercard"). No es un gasto, porque esas compras ya se registraron una por una. categoria: otros. Si no
   dice cuánto pagó, monto 0. Ojo: si dice qué compró es un "gasto", aunque empiece por "pago tarjeta": ahí la
-  tarjeta es el medio de pago. También son "gasto" el seguro de la tarjeta, la cuota de manejo y la cuota de
-  un préstamo.{bloque_turnos}
+  tarjeta es el medio de pago. "Pasé la tarjeta" también es un "gasto" pagado con ella. Y son "gasto" el seguro
+  de la tarjeta, la cuota de manejo y la cuota de un préstamo.{bloque_turnos}
 
 Si habla de cuotas, fíjate si compró algo o si está pagando:
 - Compró a cuotas ("a 12 cuotas", "en seis cuotas"): "gasto", medio_pago "tarjeta". El monto es el valor total
   de la compra, no el de cada cuota.
-- Pagó una cuota de algo que ya tenía ("la cuota 5 del televisor", "la cuota del carro"): "gasto" por lo que
-  pagó ahora. Si no dice con qué lo pagó, medio_pago "ninguno".
+- Pagó una cuota de algo que ya tenía ("la cuota 5 del televisor", "la cuota del carro", "pagué la moto que
+  financié a 36 cuotas"): "gasto" por lo que pagó ahora. Si no dice con qué lo pagó, medio_pago "ninguno".
 - Pagó cuotas de la tarjeta ("dos cuotas de la Visa"): "pago_tarjeta".
 
 Cómo leer montos en Colombia:
@@ -236,15 +263,18 @@ Ejemplos:
 _cliente: genai.Client | None = None
 
 
+def _clave() -> str:
+    return os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
+
+
 def _get_cliente() -> genai.Client:
     """Crea el cliente de Gemini la primera vez que se necesita."""
     global _cliente
     if _cliente is None:
-        clave = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-        if not clave:
+        if not _clave():
             raise IAError("Falta la clave de Gemini: revisa GEMINI_API_KEY en el archivo .env")
         _cliente = genai.Client(
-            api_key=clave,
+            api_key=_clave(),
             http_options=types.HttpOptions(
                 timeout=30_000,  # milisegundos; el bot atiende un mensaje a la vez, así que no conviene más
                 retry_options=types.HttpRetryOptions(attempts=3, initial_delay=2.0, max_delay=15.0),
@@ -264,8 +294,10 @@ def _razonamiento(modelo: str) -> types.ThinkingConfig | None:
 
 
 def _error_para_usuario(e: errors.APIError) -> IAError:
-    codigo = getattr(e, "code", None)
-    log.error("Error de Gemini (%s): %s", codigo, e)
+    codigo, detalle = getattr(e, "code", None), str(e)
+    if _clave():  # Google a veces la repite en el error: "Consumer 'api_key:...' has been suspended"
+        detalle = detalle.replace(_clave(), "<clave>")
+    log.error("Error de Gemini (%s): %s", codigo, detalle)
     if codigo == 429:
         return IAError("Superaste el límite de consultas a Gemini. Espera un minuto y vuelve a intentar.")
     if codigo in (401, 403) or "api key" in str(e).lower():  # la clave inválida llega como error 400
@@ -292,10 +324,10 @@ async def _pedir(contenido: list, config: types.GenerateContentConfig) -> types.
                     model=modelo, contents=contenido, config=sin_razonamiento
                 )
             except errors.APIError as e2:
-                raise _error_para_usuario(e2) from e2
-        raise _error_para_usuario(e) from e
+                raise _error_para_usuario(e2) from None  # el detalle ya quedó en el registro, y sin la clave
+        raise _error_para_usuario(e) from None
     except errors.APIError as e:
-        raise _error_para_usuario(e) from e
+        raise _error_para_usuario(e) from None
     except Exception as e:  # sin internet, tiempo agotado, etc.
         log.exception("No pude comunicarme con Gemini")
         raise IAError("No pude comunicarme con Gemini. Revisa la conexión a internet de la Pi.") from e
@@ -313,7 +345,7 @@ def _categoria(tipo: str, valor: str) -> str:
     encontrada = cats.buscar(valor, tipo)
     if encontrada:
         return encontrada
-    log.info("Categoría desconocida %r para %s; la guardo en otros", valor[:40], tipo)
+    log.info("Categoría desconocida para un %s; la guardo en otros", tipo)
     return "otros" if tipo == "gasto" else "otros_ingresos"
 
 
@@ -326,48 +358,71 @@ def dice_sin_interes(texto: str) -> bool:
     return SIN_INTERES.search(_ordenar(texto)) is not None
 
 
-def paga_cuotas(texto: str) -> bool:
-    """True si está pagando cuotas de algo que ya tenía ("la cuota 5 del televisor"), y no comprando a cuotas."""
-    t = _ordenar(texto).replace("cada cuota", "cada una")  # "a 12 cuotas, cada cuota de 100 mil" sí es una compra
-    compra = COMPRA_A_CUOTAS.search(t)
-    if not compra:
-        return PAGA_CUOTAS.search(t) is not None and "cuota" in t
-    lo_demas = f"{t[:compra.start()]} {t[compra.end():]}"  # si ahí se vuelve a hablar de cuotas, no es una compra
-    return ("cuota" in lo_demas or PAGA_CUOTAS.search(lo_demas) is not None
-            or CUOTAS_DE_ALGO.match(t, compra.end()) is not None)
+def paga_cuotas(texto: str, con_tarjeta: bool = False) -> bool:
+    """True si está pagando algo que ya tenía a cuotas ("la cuota 5 del televisor"), y no comprándolo ahora.
+
+    Con 'con_tarjeta' Gemini ya entendió que es una compra con crédito, y para llevarle la contraria hacen falta dos
+    señales. Si no lo dijo, basta una: preguntar de más es mejor que guardar una compra a crédito que no existe."""
+    # "Cada cuota de 100 mil", "sin cuota inicial" y "0 % de cuota inicial" son de una compra, no de un pago.
+    t = re.sub(r"\b(?:cada|sin|(?:cero|0) ?(?:%|por ciento)?(?: de)?) cuota\b", " ", _ordenar(texto))
+    t = MONTO.sub("#", CUANTAS_CUOTAS.sub("@", t))  # "pagué 90 mil del tv a 12 cuotas" -> "pague # del tv @"
+    if PAGA_CUOTAS.search(t):
+        return True
+    paga, ya_lo_tenia = HABLA_DE_PAGAR.search(t) is not None, YA_LO_TENIA.search(t) is not None
+    otro_medio = OTRO_MEDIO.search(t) is not None  # "en 2 cuotas por Nequi" no es crédito
+    if con_tarjeta or (DICE_CREDITO.search(t) and not otro_medio):
+        return paga and ya_lo_tenia
+    return paga or ya_lo_tenia or otro_medio
 
 
-def leer_cuotas(texto: str) -> tuple[int | None, bool]:
+def leer_cuotas(texto: str, con_tarjeta: bool = False, monto: float = 0) -> tuple[int | None, bool]:
     """A cuántas cuotas fue la compra y si fue sin intereses: "a 3 cuotas sin interés" -> (3, True).
 
     Lo lee el código y no Gemini, para que /gasto y las notas de voz sigan la misma regla. Solo cuenta "a" o "en"
-    tantas cuotas. Si no es claro el número va en None, y el bot pregunta: preguntar de más es mejor que guardar
-    una compra a crédito que no existe. El "sin interés" se devuelve aunque falte el número: "a 12 meses sin
-    intereses" -> (None, True)."""
-    compra, sin_interes = COMPRA_A_CUOTAS.search(_ordenar(texto)), dice_sin_interes(texto)
-    if not compra or paga_cuotas(texto):
+    tantas cuotas. Si no es claro, el número va en None y el bot pregunta (ver paga_cuotas). El "sin interés" se
+    devuelve aunque falte el número: "a 12 meses sin intereses" -> (None, True)."""
+    t, sin_interes = _ordenar(texto), dice_sin_interes(texto)
+    compra = COMPRA_A_CUOTAS.search(t)
+    if not compra or paga_cuotas(texto, con_tarjeta):
         return None, sin_interes
     cuotas = CUOTAS_EN_LETRAS.get(compra[1]) or int(compra[1])
-    return (cuotas if 1 <= cuotas <= CUOTAS_MAXIMAS else None), sin_interes
+    if not 1 <= cuotas <= CUOTAS_MAXIMAS:
+        return None, sin_interes
+    # "A 12 cuotas de 100 mil", y la compra es de 1.200.000: ya dijo cuánto paga cada mes, y no hay nada que sumarle.
+    cada_una = re.match(r" de (?:a )?\$? ?(\d[\d.,]*)(?!\d| ?%| por ciento)", t[compra.end():])
+    if cada_una and f"{monto / cuotas:.0f}".startswith(re.sub(r"\D", "", cada_una[1])):
+        sin_interes = True
+    return cuotas, sin_interes
 
 
-def parece_pago_tarjeta(texto: str) -> bool:
+def parece_pago_tarjeta(texto: str, en_gasto: bool = False) -> bool:
     """True si el mensaje es el pago de la factura y no nombra nada más: "pagué la tarjeta", "abono a la TC".
 
-    Es el seguro por si Gemini se equivoca, y lo que usa /gasto, que no pasa por Gemini. Con una sola palabra que no
-    esté en la lista, antes o después de "tarjeta", manda lo que dijo Gemini: "pago tarjeta CORTE DE PELO 25 mil",
-    "SEGURO de la tarjeta". En "pagué CON la tarjeta" la tarjeta es el medio de pago, igual que la tarjeta débito."""
+    Es el seguro por si Gemini se equivoca. Con una sola palabra que no esté en la lista, antes o después de
+    "tarjeta", manda lo que dijo Gemini: "pago tarjeta CORTE DE PELO 25 mil", "SEGURO de la tarjeta". En "pagué CON
+    la tarjeta" la tarjeta es el medio de pago, igual que la tarjeta débito. Con 'en_gasto' acepta unas palabras
+    más: /gasto no pasa por Gemini."""
     t = TARJETA_DEBITO.sub("debito", _ordenar(texto))
     if not TARJETA.search(t) or CON_TARJETA.search(t) or leer_cuotas(texto)[0]:
         return False
-    return all(p in PALABRAS_DE_PAGO for p in PALABRA.findall(FRASES_DE_PAGO.sub(" ", MONTO.sub(" ", t))))
+    aceptadas = PALABRAS_DE_PAGO
+    if en_gasto:
+        t, aceptadas = CORTE_CON_FECHA.sub(" ", t), PALABRAS_DE_PAGO | SOLO_EN_GASTO
+    return all(p in aceptadas for p in PALABRA.findall(FRASES_DE_PAGO.sub(" ", MONTO.sub(" ", t))))
 
 
 def es_solo_numero(texto: str) -> bool:
-    """True si el mensaje es un número y no dice de qué: "10", "29,1 %", "a 10 cuotas", "veinte mil"."""
+    """True si el mensaje es un número y no dice de qué: "10", "29,1 %", "a 10 cuotas", "veinte mil", "una"."""
     t = _ordenar(texto)
     sobra = MONTO.sub(" ", t)
-    return sobra != t and not PALABRA.search(JUNTO_A_UN_NUMERO.sub(" ", sobra))
+    return t in ("un", "una", "uno") or (sobra != t and not PALABRA.search(JUNTO_A_UN_NUMERO.sub(" ", sobra)))
+
+
+def cuotas_de_un_numero(texto: str) -> int | None:
+    """Si el mensaje es solo un número y sirven tantas cuotas, cuántas son: "10" -> 10, "a doce cuotas" -> 12."""
+    numero = " ".join(PALABRA.findall(JUNTO_A_UN_NUMERO.sub(" ", _ordenar(texto))))
+    cuotas = CUOTAS_EN_LETRAS.get(numero) or (int(numero) if re.fullmatch(r"[0-9]{1,3}", numero) else 0)
+    return cuotas if 1 <= cuotas <= CUOTAS_MAXIMAS else None
 
 
 def _limpiar(reg: Registro, hoy: datetime.date, turnos: bool, dicho: str = "") -> dict:
@@ -379,7 +434,8 @@ def _limpiar(reg: Registro, hoy: datetime.date, turnos: bool, dicho: str = "") -
         categoria = _categoria("ingreso" if tipo == "ingreso" else "gasto", reg.categoria)
         if tipo != "pago_tarjeta" and parece_pago_tarjeta(dicho):
             log.info("Gemini lo dejó como %s, pero es el pago de la tarjeta", tipo)
-            tipo, categoria = "pago_tarjeta", "otros"
+            # La categoría se conserva: si el que se equivocó fue el bot, el botón «Es un gasto normal» la usa.
+            tipo, categoria = "pago_tarjeta", categoria if tipo == "gasto" else "otros"
     if tipo == "pago_tarjeta" and not monto > 0:
         monto = 0.0  # "ya pagué la tarjeta": sin monto también sirve, porque no se guarda como gasto
     elif not math.isfinite(monto) or monto <= 0:
@@ -390,7 +446,7 @@ def _limpiar(reg: Registro, hoy: datetime.date, turnos: bool, dicho: str = "") -
     try:
         fecha = datetime.date.fromisoformat(reg.fecha.strip())
     except ValueError:
-        log.warning("Fecha inválida de Gemini (%r); uso la de hoy", reg.fecha)
+        log.warning("Fecha inválida de Gemini; uso la de hoy")
         fecha = hoy
     if fecha > hoy:
         log.warning("Fecha futura de Gemini (%s); uso la de hoy", fecha)
@@ -402,18 +458,17 @@ def _limpiar(reg: Registro, hoy: datetime.date, turnos: bool, dicho: str = "") -
                                      "Si era un gasto o un ingreso, dilo con el monto en pesos.")
         categoria = cats.normalizar(reg.categoria).upper()
         if categoria not in TURNOS:
-            raise MensajeSinRegistro(f"No reconocí el tipo de turno \"{reg.categoria}\". "
-                                     f"Usa uno de estos: {', '.join(TURNOS)}.")
+            raise MensajeSinRegistro(f"No reconocí el tipo de turno. Usa uno de estos: {', '.join(TURNOS)}.")
 
     medio = reg.medio_pago if reg.medio_pago in MEDIOS else None
     if tipo == "pago_tarjeta" and medio == "tarjeta":
         medio = None  # la tarjeta es lo que se pagó, no con qué se pagó
-    cuotas, sin_interes = leer_cuotas(dicho) if tipo == "gasto" else (None, False)
+    cuotas, sin_interes = leer_cuotas(dicho, medio == "tarjeta", monto) if tipo == "gasto" else (None, False)
     if medio in ("debito", "efectivo"):  # "a 2 cuotas por Nequi": manda el medio, y ahí no hay cuotas
         cuotas, sin_interes = None, False
     elif cuotas:
         medio = "tarjeta"  # "a 3 cuotas" ya quiere decir crédito
-    elif medio == "tarjeta" and paga_cuotas(dicho) and not DICE_CREDITO.search(_ordenar(dicho)):
+    elif medio == "tarjeta" and paga_cuotas(dicho, True) and not DICE_CREDITO.search(_ordenar(dicho)):
         medio = None  # "la cuota 5 del televisor que saqué a 12 cuotas" no dice con qué pagó la cuota: se pregunta
     descripcion = reg.descripcion.strip()
     return {
@@ -443,14 +498,21 @@ async def _interpretar(contenido: list, hoy: datetime.date | None, turnos: bool,
     if not isinstance(reg, Registro):
         try:
             reg = Registro.model_validate_json(respuesta.text or "")
-        except ValidationError as e:
-            # El texto puede traer datos personales: en el registro solo queda el tamaño.
+        except ValidationError:
+            # El texto puede traer datos personales: en el registro solo queda el tamaño. Por eso también el "from
+            # None": el error de Pydantic copia un pedazo de la respuesta.
             log.error("Respuesta de Gemini que no se pudo leer (%d caracteres)", len(respuesta.text or ""))
             log.debug("Texto: %r", respuesta.text)
-            raise IAError("Gemini se confundió con el mensaje. Intenta decirlo de otra forma.") from e
-    log.info("Gemini entendió un %s (%s)", reg.tipo, reg.categoria)  # sin montos ni textos de nadie
+            raise IAError("Gemini se confundió con el mensaje. Intenta decirlo de otra forma.") from None
     log.debug("Detalle: %s", reg.model_dump())
-    return _limpiar(reg, hoy, turnos, texto or reg.transcripcion)
+    try:
+        datos = _limpiar(reg, hoy, turnos, texto or reg.transcripcion)
+    except IAError as e:
+        e.transcripcion = reg.transcripcion.strip()
+        raise
+    # Se anota la categoría ya revisada, que sale de la lista. La que mandó Gemini puede traer palabras de la persona.
+    log.info("Gemini entendió un %s (%s)", datos["tipo"], datos["categoria"])
+    return datos
 
 
 async def interpretar_texto(texto: str, hoy: datetime.date | None = None, turnos: bool = False,

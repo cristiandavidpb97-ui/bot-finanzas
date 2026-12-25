@@ -24,7 +24,7 @@ No lo guardé como gasto: tus compras ya están una por una.
 [Es un gasto normal, guárdalo]
 ```
 
-Es un pago solo si el mensaje no nombra nada más, ni antes ni después de «tarjeta». Se aceptan montos (también en letras), fechas, bancos y con qué se pagó: «pagué la tarjeta de Bancolombia por Nequi». Con una palabra más manda lo que entendió Gemini: «pago tarjeta corte de pelo 25 mil» es una compra. En `/gasto` solo mira lo que escribes en «otros».
+Es un pago solo si el mensaje no nombra nada más, ni antes ni después de «tarjeta». Se aceptan montos (también en letras), fechas, bancos y con qué se pagó: «pagué la tarjeta de Bancolombia por Nequi». Con una palabra más manda lo que entendió Gemini: «pago tarjeta corte de pelo 25 mil» es una compra. En `/gasto` no hay Gemini que decida: solo mira lo que escribes en «otros», y ahí también conoce las tarjetas de almacén («pago tarjeta Falabella»).
 
 **Base:** nada.
 
@@ -47,10 +47,10 @@ El botón «Tarjeta» pasa a decir «Crédito»; en la base sigue siendo `tarjet
 Pagarás cerca de $12.471 de intereses (28 % E.A.)
 ```
 
-- «A 3 cuotas» ya quiere decir crédito y no pregunta. «Con la tarjeta» pregunta solo las cuotas.
+- «A 3 cuotas» ya quiere decir crédito y no pregunta. «Con la tarjeta» pregunta solo las cuotas. Si la frase es dudosa («la chaqueta que compré ayer a 3 cuotas») y Gemini tampoco lo tiene claro, pregunta cómo pagaste.
 - `/cuotas 45 3` lo corrige y `/cuotas 45 3 sin interes` sirve para las promociones. «Otro» te muestra cómo escribirlo.
 - `/cuotas 45 0` quita las cuotas y vuelve a preguntar cómo lo pagaste, por si te equivocaste de gasto.
-- «Sin interés», «0 %» o «cero intereses» también valen al registrar. Se guardan aunque no digas cuántas cuotas, y los botones los respetan.
+- «Sin interés», «0 %» o «cero intereses» también valen al registrar. Se guardan aunque no digas cuántas cuotas, y los botones los respetan. «A 12 cuotas de 100 mil» por algo de $1.200.000 es lo mismo: no hay nada que sumarle.
 - Pagar una cuota de algo que ya tenías («la cuota 5 del televisor que saqué a 12 cuotas», «cuota inicial», «aboné») no es comprar a crédito.
 - Un mensaje que es solo un número no se guarda: puede ser las cuotas, la tasa o un gasto. El bot pregunta y te muestra cómo escribirlo.
 - Si no contestas, cuenta como 1 cuota y `/tarjeta` avisa que falta confirmarla.

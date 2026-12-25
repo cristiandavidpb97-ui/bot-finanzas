@@ -44,6 +44,7 @@ EJEMPLOS = [
      {"tipo": "gasto", "categoria": "compras", "monto": 150000, "medio_pago": "tarjeta"}),
     ("pago tarjeta almuerzo 18 mil", {"tipo": "gasto", "categoria": "comida", "monto": 18000, "medio_pago": "tarjeta"}),
     ("pago tarjeta corte de pelo 25 mil", {"tipo": "gasto", "monto": 25000, "medio_pago": "tarjeta"}),
+    ("hoy pasé la tarjeta por 120 mil", {"tipo": "gasto", "monto": 120000, "medio_pago": "tarjeta"}),
     ("seguro de la tarjeta 15 mil", {"tipo": "gasto", "categoria": "seguros", "monto": 15000}),
     ("pagué la cuota del préstamo, 200 mil", {"tipo": "gasto", "categoria": "otros", "monto": 200000}),
     # Comprar a cuotas es crédito; pagar una cuota de algo no; y pagar cuotas de la tarjeta es pagar la tarjeta.
@@ -52,6 +53,8 @@ EJEMPLOS = [
      {"tipo": "gasto", "monto": 80000, "medio_pago": None, "cuotas": None}),
     ("pagué la cuota 5 del televisor que saqué a 12 cuotas, 90 mil",
      {"tipo": "gasto", "monto": 90000, "medio_pago": None, "cuotas": None}),
+    ("pagué la moto que financié a 36 cuotas, 350 mil",
+     {"tipo": "gasto", "monto": 350000, "medio_pago": None, "cuotas": None}),
     ("cuota inicial de la moto 2 millones, el resto a 36 cuotas",
      {"tipo": "gasto", "monto": 2000000, "medio_pago": None, "cuotas": None}),
     ("pagué 2 cuotas de la tarjeta, 300 mil", {"tipo": "pago_tarjeta", "monto": 300000, "cuotas": None}),
