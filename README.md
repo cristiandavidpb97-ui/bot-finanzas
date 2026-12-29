@@ -11,7 +11,7 @@ Está hecho en Python y corre las 24 horas en una Raspberry Pi 4.
 - **Presupuesto por categoría.** Topes mensuales, con un aviso al llegar al 80 % y otro si te pasas. El día 1 manda el reporte del mes que terminó y trae los topes al mes nuevo.
 - **Medio de pago.** Si no lo dijiste, lo pregunta con botones: crédito, débito o efectivo.
 - **Cuotas e intereses.** «Zapatos 300 mil a 3 cuotas» queda con crédito, y te dice cuántos intereses vas a pagar con la tasa que tenía tu tarjeta ese mes. El día 1 te pregunta si la tasa cambió.
-- **Plan de gastos.** Le mandas un Excel con lo que piensas gastar, te muestra un resumen y solo lo guarda si confirmas. `/plan` dice qué falta.
+- **Plan de gastos.** Le mandas un Excel con lo que piensas gastar, te muestra un resumen y solo lo guarda si confirmas. Al registrar un gasto te pregunta si es alguno de los que tenías planeados, y `/plan` dice qué falta.
 - **No cuenta dos veces.** Pagar la factura de la tarjeta no es un gasto, porque cada compra ya se registró. El bot lo reconoce y no la suma.
 - **Tus datos son tuyos.** `/exportar` manda todos tus movimientos en Excel.
 - **Turnos de trabajo.** El administrador anota horas extra y recargos, que van a una hoja de Google Sheets.
@@ -27,6 +27,8 @@ flowchart LR
     I -->|"registro validado"| B
     B -->|"Excel del plan"| E["plan_excel.py"]
     E -->|"gastos planeados"| B
+    B -->|"un gasto y el plan"| C["parecidos.py"]
+    C -->|"a qué se parece"| B
     B --> D["db.py"]
     D --> S[("SQLite")]
     S -->|"vistas"| T["Tablero web<br/>(otro proyecto)"]
@@ -39,6 +41,7 @@ flowchart LR
 | `bot.py` | Conversación en Telegram: cuentas, registro, botones, topes, cuotas, plan, reportes y tareas del día 1 |
 | `ia_gemini.py` | Le pide a Gemini que entienda cada mensaje y revisa la respuesta |
 | `plan_excel.py` | Lee el Excel del plan en un proceso aparte, con un tope de memoria y otro de tiempo |
+| `parecidos.py` | Busca a qué cosas del plan se parece un gasto, y en qué orden ofrecerlas |
 | `db.py` | Todo lo que se guarda y se consulta en SQLite |
 | `categorias.py` | La lista de categorías, con lo que va en cada una |
 | `probar_ia.py` | Frases de ejemplo contra el Gemini de verdad, con calificación |
@@ -51,7 +54,7 @@ flowchart LR
 
 | Tabla | Qué guarda |
 |---|---|
-| `transacciones` | Cada gasto o ingreso: fecha, categoría, monto, descripción, medio de pago, cuotas y dueño |
+| `transacciones` | Cada gasto o ingreso: fecha, categoría, monto, descripción, medio de pago, cuotas, dueño y a qué cosa del plan pertenece |
 | `presupuestos` | El tope de cada categoría, por persona y mes |
 | `tasas` | La tasa de la tarjeta de cada persona, mes por mes |
 | `plan` | Lo que cada persona planea gastar, con lo que corrigió en el bot |

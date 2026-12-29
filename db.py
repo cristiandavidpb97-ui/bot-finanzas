@@ -100,7 +100,7 @@ CREATE TABLE IF NOT EXISTS plan (
     semanal     INTEGER NOT NULL DEFAULT 0,
     fecha_bot   TEXT,                                -- lo que se corrige en el bot: manda sobre el Excel
     medio_bot   TEXT,
-    cierre      TEXT,                                -- 'completo' o 'descartado' (no lo voy a hacer)
+    cierre      TEXT,                                -- 'completo', 'abierto' (faltan compras) o 'descartado' (no lo voy a hacer)
     creado      TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (usuario_id, fecha, concepto)
 );
@@ -159,6 +159,7 @@ GROUP BY m.usuario_id, m.mes, m.categoria;
 
 # Vista interna: la usa el bot, no el dashboard. Junta lo que dice el Excel con lo que se corrigió en el bot, y suma los
 # gastos unidos a cada cosa planeada. «Hecho» no se guarda, se calcula: si se borra el gasto, vuelve a quedar pendiente.
+# El - 1 es para que no falten solo los centavos: una fórmula del Excel puede dar 33.333,33.
 VISTA_PLAN = """
 DROP VIEW IF EXISTS plan_detalle;
 CREATE VIEW plan_detalle AS
@@ -177,7 +178,7 @@ SELECT p.id,
        (p.cierre IS 'descartado'
         OR (COUNT(t.id) > 0
             AND (p.cierre IS 'completo'
-                 OR SUM(t.monto) >= p.presupuesto
+                 OR SUM(t.monto) > p.presupuesto - 1
                  OR (p.semanal = 1 AND date('now', '-5 hours') > date(COALESCE(p.fecha_bot, p.fecha), '+6 days')))
            ))                               AS hecho
 FROM plan p
@@ -364,6 +365,7 @@ def borrar_movimiento(usuario_id: int, mov_id: int) -> dict | None:
                            (mov_id, usuario_id)).fetchone()
         if fila is None:
             return None
+        _soltar(con, usuario_id, mov_id)
         con.execute("DELETE FROM transacciones WHERE id = ? AND usuario_id = ?", (mov_id, usuario_id))
         if fila["tipo"] == "gasto":
             _soltar_alertas(con, usuario_id, mes_de(fila["fecha"]), fila["subtipo"])
@@ -550,6 +552,7 @@ def _mes_con_topes(con: sqlite3.Connection, usuario_id: int, mes: str) -> str | 
 # ----------------------------------------------------------------------------- plan de gastos
 
 CAMPOS_PLAN = ("concepto", "presupuesto", "medio_pago", "categoria", "nota", "semanal")  # lo que puede cambiar en el Excel
+CIERRES = ("completo", "abierto")  # lo que se contesta con «Ya está completo» y «Faltan compras»
 
 
 def plan(usuario_id: int) -> list[dict]:
@@ -557,6 +560,55 @@ def plan(usuario_id: int) -> list[dict]:
     with conectar() as con:
         filas = con.execute("SELECT * FROM plan_detalle WHERE usuario_id = ? ORDER BY fecha, id", (usuario_id,))
         return [dict(f) for f in filas]
+
+
+def _del_plan(con: sqlite3.Connection, usuario_id: int, plan_id: int) -> dict | None:
+    fila = con.execute("SELECT * FROM plan_detalle WHERE usuario_id = ? AND id = ?", (usuario_id, plan_id)).fetchone()
+    return dict(fila) if fila else None
+
+
+def unir(usuario_id: int, mov_id: int, plan_id: int) -> dict | None:
+    """Une un gasto propio con algo de su plan, y devuelve cómo queda eso; None si alguno de los dos no es suyo. La unión
+    se guarda solo en el gasto: por eso, al unirlo con otra cosa se suelta de la anterior."""
+    with conectar() as con:
+        gasto = con.execute("SELECT plan_id FROM transacciones WHERE id = ? AND usuario_id = ? AND tipo = 'gasto'",
+                            (mov_id, usuario_id)).fetchone()
+        planeado = _del_plan(con, usuario_id, plan_id)
+        if gasto is None or planeado is None:
+            return None
+        if gasto["plan_id"] != plan_id:  # con un doble toque ya están unidos, y lo que contestó sigue valiendo
+            _soltar(con, usuario_id, mov_id)
+            if not planeado["compras"]:  # lo que dijera su cierre hablaba de una compra que ya no está
+                con.execute("UPDATE plan SET cierre = NULL WHERE id = ? AND usuario_id = ?", (plan_id, usuario_id))
+            con.execute("UPDATE transacciones SET plan_id = ? WHERE id = ? AND usuario_id = ?",
+                        (plan_id, mov_id, usuario_id))
+        return _del_plan(con, usuario_id, plan_id)
+
+
+def soltar(usuario_id: int, mov_id: int) -> None:
+    """Deja un gasto propio por fuera del plan."""
+    with conectar() as con:
+        _soltar(con, usuario_id, mov_id)
+
+
+def _soltar(con: sqlite3.Connection, usuario_id: int, mov_id: int) -> None:
+    """Quita un gasto de lo que tenía planeado. Si eso estaba completo vuelve a quedar abierto, aunque tenga más compras:
+    la persona dijo «Ya está completo» contando con este gasto."""
+    con.execute("""UPDATE plan SET cierre = NULL WHERE cierre = 'completo' AND usuario_id = ?
+                   AND id = (SELECT plan_id FROM transacciones WHERE id = ? AND usuario_id = ?)""",
+                (usuario_id, mov_id, usuario_id))
+    con.execute("UPDATE transacciones SET plan_id = NULL WHERE id = ? AND usuario_id = ?", (mov_id, usuario_id))
+
+
+def cerrar(usuario_id: int, mov_id: int, plan_id: int, cierre: str) -> dict | None:
+    """Guarda si algo del plan ya está completo o le faltan compras, y devuelve cómo queda. None si ese gasto ya no está
+    unido con eso: lo borró, lo soltó o lo unió con otra cosa."""
+    with conectar() as con:
+        cambio = con.execute(
+            """UPDATE plan SET cierre = ? WHERE id = ? AND usuario_id = ?
+               AND id = (SELECT plan_id FROM transacciones WHERE id = ? AND usuario_id = ?)""",
+            (cierre, plan_id, usuario_id, mov_id, usuario_id))
+        return _del_plan(con, usuario_id, plan_id) if cambio.rowcount else None
 
 
 def _identidad(gasto: dict) -> tuple[str, str]:
