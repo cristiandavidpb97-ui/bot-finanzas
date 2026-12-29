@@ -1923,38 +1923,67 @@ async def prueba_ver_plan():
                       planeo(el(5, 1), "Regalo", 80000, "Regalos"),
                       planeo(datetime.date(2028, 2, 29), "Viaje", 10 ** 6, "Viajes"))
         numero = {p["concepto"]: p["id"] for p in db.plan(ADMIN)}
-        revisar(await comando(bot.ver_plan) == (
+        r = await orden_a(bot.ver_plan)
+        revisar(r.text == (
             "📋 <b>Tu plan de diciembre de 2026</b>\n"
             "2 pendientes · $80.000\n\n"
             f"{numero['Mercado (semana)']} · 20 dic · Mercado (semana) · $20.000\n"
             f"{numero['Droguería <3']} · 28 dic · Droguería &lt;3 · $60.000\n\n"
-            "Otros meses: /plan 1 2027 · /plan 2 2028"), "/plan muestra lo pendiente del mes, por fecha y con su número")
+            "Otros meses:"), "/plan muestra lo pendiente del mes, por fecha y con su número")
+        revisar(botones(r) == [{"Enero 2027": "verplan:2027-01", "Febrero 2028": "verplan:2028-02"}],
+                "los otros meses van en botones: al tocar un «/plan 1» escrito, Telegram manda solo «/plan»")
+        b, c = toca_boton(r, contesta=BadRequest("Query is too old")), contexto()
+        await bot.responder_mes_plan(b, c)
+        enero = Enviado(avisos(c)[0], c.bot.send_message.await_args.kwargs)
+        revisar(enero.text == (await comando(bot.ver_plan, "1")) and "Tu plan de enero de 2027" in enero.text
+                and list(botones(enero)[0]) == ["Diciembre 2026", "Febrero 2028"] and "diciembre" in r.text
+                and b.callback_query.answer.await_count == 1,
+                "al tocar uno sale ese mes en otro mensaje, aunque el toque sea viejo, y desde ahí se puede volver")
         revisar("1 pendiente · $80.000" in await comando(bot.ver_plan, "1"), "en diciembre, /plan 1 es el enero que viene")
         revisar("febrero de 2027" in await comando(bot.ver_plan, "2")
                 and "29 feb 2028 · Viaje" in await comando(bot.ver_plan, "2 2028"), "y para uno más lejano se escribe el año")
         for malo in ("enero", "13", "0"):
             revisar("Usa un número de mes" in await comando(bot.ver_plan, malo), f"/plan {malo}: lo explica")
-        revisar("Todavía no tienes un plan" in await comando(bot.ver_plan, uid=ANA), "nadie ve el plan de otro")
+        c = contexto()
+        await bot.responder_mes_plan(toca("verplan:2027-01", ANA), c)
+        revisar("Todavía no tienes un plan" in await comando(bot.ver_plan, uid=ANA) and "Todavía no" in avisos(c)[0],
+                "nadie ve el plan de otro, ni con sus botones")
+        c = contexto()
+        for datos in ("verplan", "verplan:", "verplan:2027-13", "verplan:2027-1", "verplan:enero", "verplan:2027-01:x"):
+            b = toca(datos)
+            await bot.responder_mes_plan(b, c)
+            revisar(b.callback_query.answer.await_count == 1 and not avisos(c), f"un botón raro ({datos}): deja de cargar y ya")
+        b = toca("verplan:2027-01")
+        with patch.object(db, "plan", side_effect=sqlite3.OperationalError("database is locked")), TestLog("bot"):
+            await bot.responder_mes_plan(b, c)
+        revisar("Intenta de nuevo" in b.callback_query.answer.await_args.args[0] and not avisos(c), "si la base falla, lo dice")
         with db.conectar() as con:
-            con.execute("UPDATE plan SET cierre = 'descartado' WHERE concepto = 'Mercado (semana)'")
+            con.execute("UPDATE plan SET cierre = 'descartado' WHERE concepto IN ('Mercado (semana)', 'Viaje')")
             con.execute("""INSERT INTO transacciones (fecha, tipo, subtipo, monto, usuario_id, plan_id)
                            VALUES ('2026-12-18', 'gasto', 'salud', 60000, ?, ?)""", (ADMIN, numero["Droguería <3"]))
-        texto = await comando(bot.ver_plan)
-        revisar("No tienes nada pendiente" in texto and "/plan 1 2027" in texto, "lo que ya está hecho no sale")
+        r = await orden_a(bot.ver_plan)
+        revisar("No tienes nada pendiente" in r.text and [list(fila) for fila in botones(r)] == [["Enero 2027"]],
+                "lo que ya está hecho no sale, ni su mes")
 
         for hoy, meses in ((el(18), {"1": "2027-01", "6": "2027-06", "7": "2026-07", "11": "2026-11", "12": "2026-12"}),
                            (el(18, 1), {"12": "2026-12", "8": "2026-08", "7": "2027-07", "1": "2027-01"})):
             revisar({m: bot.leer_mes([m], hoy, cercano=True) for m in meses} == meses,
                     f"desde {hoy}, un mes sin año es el más cercano, para atrás o para adelante")
         await importa(*(planeo(datetime.date(2027 + i // 12, i % 12 + 1, 1), "Arriendo") for i in range(14)), uid=ANA)
-        revisar(re.findall(r"/plan (\d+ \d+)", await comando(bot.ver_plan, uid=ANA))
-                == [f"{m} 2027" for m in range(3, 13)] + ["1 2028", "2 2028"], "muestra máximo 12 meses más, los últimos")
-        await importa(*(planeo(el(28), f"Cosa {i} " + "&" * 90) for i in range(130)), uid=ANA)
+        meses = [dato.partition(":")[2] for fila in botones(await orden_a(bot.ver_plan, uid=ANA)) for dato in fila.values()]
+        revisar(meses == [f"2027-{m:02d}" for m in range(3, 13)] + ["2028-01", "2028-02"], "muestra máximo 12 meses más, los últimos")
+        await importa(*(planeo(el(28), f"Cosa {i} " + "&" * 90) for i in range(130)), planeo(el(28, 1), "Cine"), uid=ANA)
         u = escribe("/plan", ANA)
         await bot.ver_plan(u, contexto())
         partes = [e.text for e in u.message.enviados]
         revisar(len(partes) > 1 and sum(p.count("Cosa") for p in partes) == 100 and "… y 30 más" in partes[-1]
                 and "130 pendientes" in partes[0], "un mes con muchas cosas sale en varios mensajes, hasta 100")
+        revisar([bool(e.kw["reply_markup"]) for e in u.message.enviados] == [False] * (len(partes) - 1) + [True],
+                "con los botones solo debajo del último")
+        db.cambiar_estado(ANA, "rechazado")
+        c = contexto()
+        await bot.responder_mes_plan(toca_boton(u.message.enviados[-1], ANA), c)
+        revisar(not avisos(c), "a quien ya no tiene acceso no se le muestra nada")
     with dia(2026, 12, 31, 23, 58):
         tarde = escribe("/plan")
     with dia(2027, 1, 1, 0, 5):
@@ -2592,7 +2621,8 @@ async def prueba_arranque():
     comandos = [h for h in manejadores if isinstance(h, CommandHandler)]
     revisar("callback_query" in capturado["kwargs"]["allowed_updates"], "le pide a Telegram también los toques de los botones")
     revisar(sorted(h.pattern.pattern for h in manejadores if isinstance(h, CallbackQueryHandler))
-            == ["^acceso:", "^cuotas:", "^gasto:", "^medio:", "^plan:", "^tasa:"], "los seis tipos de botón están conectados")
+            == ["^acceso:", "^cuotas:", "^gasto:", "^medio:", "^plan:", "^tasa:", "^verplan:"],
+            "los siete tipos de botón están conectados")
     revisar(len(comandos) == 18 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
                                         if not isinstance(h, CallbackQueryHandler)),
             "los 18 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")

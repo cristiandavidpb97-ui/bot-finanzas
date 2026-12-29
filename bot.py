@@ -1074,10 +1074,16 @@ async def ver_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await update.message.reply_text("⚠️ Usa un número de mes. Ejemplo: /plan 1 o /plan 1 2027")
         return
-    plan = db.plan(fila["telegram_id"])
+    for texto, teclado in mensajes_plan(fila["telegram_id"], mes):
+        await update.message.reply_text(texto, parse_mode=HTML, reply_markup=teclado)
+
+
+def mensajes_plan(uid: int, mes: str) -> list[tuple[str, InlineKeyboardMarkup | None]]:
+    """Lo que falta del plan de un mes, en los mensajes que hagan falta. Los otros meses van en botones debajo del último:
+    un «/plan 1» escrito ahí no serviría, porque al tocarlo Telegram manda solo «/plan»."""
+    plan = db.plan(uid)
     if not plan:
-        await update.message.reply_text(f"📋 Todavía no tienes un plan.\n{COMO_PLANEAR}")
-        return
+        return [(f"📋 Todavía no tienes un plan.\n{COMO_PLANEAR}", None)]
     pendientes = [p for p in plan if not p["hecho"]]
     del_mes = [p for p in pendientes if db.mes_de(p["fecha"]) == mes]
     lineas = [f"📋 <b>Tu plan de {nombre_mes(mes)}</b>"]
@@ -1088,11 +1094,36 @@ async def ver_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lineas.append(f"… y {len(del_mes) - 100} más")
     else:
         lineas.append("No tienes nada pendiente.")
-    otros = sorted({db.mes_de(p["fecha"]) for p in pendientes} - {mes})[-12:]  # un mensaje no da para años enteros
+    otros = sorted({db.mes_de(p["fecha"]) for p in pendientes} - {mes})[-12:]  # para no llenar la pantalla de botones
+    teclado = None
     if otros:
-        lineas += ["", "Otros meses: " + " · ".join(f"/plan {int(m[5:7])} {m[:4]}" for m in otros)]
-    for texto in en_mensajes(lineas):
-        await update.message.reply_text(texto, parse_mode=HTML)
+        lineas += ["", "Otros meses:"]
+        botones = [InlineKeyboardButton(f"{MESES[int(m[5:7])].capitalize()} {m[:4]}", callback_data=f"verplan:{m}")
+                   for m in otros]
+        teclado = InlineKeyboardMarkup([botones[i:i + 2] for i in range(0, len(botones), 2)])
+    *primeros, ultimo = en_mensajes(lineas)
+    return [(texto, None) for texto in primeros] + [(ultimo, teclado)]
+
+
+async def responder_mes_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Los botones con los otros meses, debajo de /plan: cada uno muestra el suyo en un mensaje nuevo."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        mes = consulta.data.partition(":")[2]
+        datetime.date.fromisoformat(f"{mes}-01")
+    except ValueError:
+        await contestar(consulta)
+        return
+    try:
+        mensajes = mensajes_plan(uid, mes) if esta_activa(uid) else []
+    except Exception:
+        log.exception("No pude mostrar el plan de %s", uid)
+        await contestar(consulta, "No pude mirar tu plan. Intenta de nuevo.", alerta=True)
+        return
+    await contestar(consulta)
+    for texto, teclado in mensajes:
+        await enviar(context, uid, texto, reply_markup=teclado)
 
 
 # ============================================================================ consultas
@@ -1586,6 +1617,7 @@ def main():
     app.add_handler(CallbackQueryHandler(responder_cuotas, pattern=r"^cuotas:"))
     app.add_handler(CallbackQueryHandler(responder_tasa, pattern=r"^tasa:"))
     app.add_handler(CallbackQueryHandler(responder_plan, pattern=r"^plan:"))
+    app.add_handler(CallbackQueryHandler(responder_mes_plan, pattern=r"^verplan:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & solo_nuevos, procesar_texto))
     app.add_handler(MessageHandler(filters.VOICE & solo_nuevos, procesar_audio))
     # block=False: no hay que esperar a que termine para atender el siguiente mensaje

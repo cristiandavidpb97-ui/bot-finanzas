@@ -96,7 +96,7 @@ Mandas el Excel por Telegram, ves el resumen y solo se guarda si confirmas.
 - **Importar otra vez** no duplica ni suelta nada: reconoce cada gasto por fecha y concepto. Lo que corregiste en el bot manda sobre el Excel. Lo que quitaste del Excel sale del plan, salvo que tenga gastos unidos.
 - Si cancelas, no contestas o el bot se reinicia antes de confirmar, no se guarda nada.
 - **El archivo:** solo `.xlsx`, de máximo 1 MB, 20 MB descomprimido y 1.000 gastos. Nunca se guarda en la Pi. Se abre en otro proceso, con un tope de 256 MB de memoria y 20 segundos, porque con 34 KB se puede armar un Excel que gasta 2 GB. Mientras tanto, el bot sigue contestando.
-- `/plan` muestra por ahora solo lo pendiente, con su número. El ahorro llega en la fase 5: sin gastos unidos diría que todo está fuera del plan.
+- `/plan` muestra por ahora solo lo pendiente, con su número, y un botón por cada uno de los otros meses. El ahorro llega en la fase 5: sin gastos unidos diría que todo está fuera del plan.
 - Dos mensajes de hoy llaman «plan» a los topes. Pasan a decir «topes».
 
 **Base:** tabla `plan` y una vista interna, `plan_detalle`. `v_plan` todavía no existe.
