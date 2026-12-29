@@ -9,6 +9,7 @@
 #     Quien escribe /start queda pendiente hasta que el administrador lo aprueba.
 #   * Topes por mes y categoría, con un aviso al llegar al 80 % y otro si te pasas.
 #   * Mandas el Excel con lo que piensas gastar y, si confirmas el resumen, queda como tu plan (plan_excel.py).
+#     Al registrar un gasto, te pregunta si es alguno de los que tenías planeados (parecidos.py).
 #   * El día 1 manda el reporte del mes que terminó y trae los topes del mes anterior. Si el bot
 #     estaba apagado o sin internet, lo intenta otra vez más tarde.
 #   * Los turnos de trabajo van a una hoja de Google Sheets (solo el administrador).
@@ -46,6 +47,7 @@ from telegram.request import HTTPXRequest  # noqa: E402
 import categorias as cats  # noqa: E402
 import db  # noqa: E402
 import ia_gemini  # noqa: E402
+import parecidos  # noqa: E402
 import plan_excel  # noqa: E402
 from ia_gemini import leer_monto  # noqa: E402
 
@@ -55,6 +57,7 @@ NOMBRE_HOJA = os.getenv("HOJA_NOMINA", "").strip() or "Nomina"   # tu archivo de
 PESTANA_NOMINA = "Registro_Bot"
 ZONA = ZoneInfo("America/Bogota")
 HTML = ParseMode.HTML
+PREGUNTA_PLAN = "🔗 ¿Es de tu plan?"
 PREGUNTA_MEDIO = "¿Cómo lo pagaste?"
 PREGUNTA_CUOTAS = "💳 Crédito. ¿A cuántas cuotas?"
 DONDE_TASA = "Sale en el extracto como tasa efectiva anual (E.A.)."
@@ -62,6 +65,8 @@ PAGO_TARJETA = "Pago de tarjeta"  # la descripción, si no hay otra
 MAX_DESCRIPCION = 200       # letras; más largo no cabe en los mensajes de Telegram
 MAX_TRANSCRIPCION = 500     # letras de una nota de voz que se muestran de vuelta
 MAX_MENSAJE = 4000          # letras; Telegram recibe hasta 4.096
+MAX_BOTON = 40              # letras que caben en un botón, en un celular angosto
+MAX_OPCIONES = 3            # cosas del plan que se ofrecen a la vez
 MESES = ["", "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
          "septiembre", "octubre", "noviembre", "diciembre"]
 SALUDOS = {"hola", "hola tú", "hola gemini", "hola bot", "buenas", "buenos dias", "buenos días",
@@ -260,6 +265,7 @@ def texto_ayuda(fila: dict) -> str:
         "/mes – cómo vas este mes (o /mes 11 para noviembre)\n"
         "/tope – tus topes del mes; /tope comida 300000 lo cambia\n"
         "/plan – lo que tienes planeado (para cargarlo, mándame tu Excel)\n"
+        "/unir 12 5 – el gasto 12 es el 5 de tu plan; /unir 12 0 lo suelta\n"
         "/gastos – tus últimos movimientos\n"
         "/borrar 12 – borra el movimiento 12\n"
         "/cuotas 12 3 – el gasto 12 fue con crédito, a 3 cuotas; /cuotas 12 0 se las quita\n"
@@ -455,8 +461,8 @@ async def guardar_registro(update: Update, context: ContextTypes.DEFAULT_TYPE, f
 
 
 async def mostrar_registro(context: ContextTypes.DEFAULT_TYPE, uid: int, mov_id: int, datos: dict, mensaje) -> None:
-    """Muestra lo que quedó guardado, revisa el tope y pregunta lo que falte: el medio de pago o las cuotas.
-    El movimiento YA está en la base: pase lo que pase con Telegram, aquí nunca se dice que no."""
+    """Muestra lo que quedó guardado, revisa el tope y hace la primera pregunta: si es del plan, el medio de pago o las
+    cuotas. El movimiento YA está en la base: pase lo que pase con Telegram, aquí nunca se dice que no."""
     medio = datos["medio_pago"]
     con_credito = datos["tipo"] == "gasto" and medio == "tarjeta"
     respaldo = f"✅ Guardado (ID {mov_id}). No pude mostrar el detalle; míralo con /gastos."
@@ -483,10 +489,8 @@ async def mostrar_registro(context: ContextTypes.DEFAULT_TYPE, uid: int, mov_id:
                 lineas.extend(extra)
 
         pregunta = teclado = None
-        if datos["tipo"] == "gasto" and not medio:
-            pregunta, teclado = PREGUNTA_MEDIO, teclado_medio(mov_id)
-        elif con_credito and not datos["cuotas"]:
-            pregunta, teclado = PREGUNTA_CUOTAS, teclado_cuotas(mov_id)
+        if datos["tipo"] == "gasto":
+            pregunta, teclado = primera_pregunta(uid, {**datos, "id": mov_id, "subtipo": datos["categoria"]})
         if pregunta:  # siempre de última: responder un botón la cambia por la respuesta
             lineas.append(f"\n{pregunta}")
             respaldo += f"\n\n{pregunta}"
@@ -495,6 +499,31 @@ async def mostrar_registro(context: ContextTypes.DEFAULT_TYPE, uid: int, mov_id:
         await editar(mensaje, respaldo, respaldo)
         return
     await editar(mensaje, "\n".join(lineas), respaldo, parse_mode=HTML, reply_markup=teclado)
+
+
+def primera_pregunta(uid: int, gasto: dict) -> tuple[str | None, InlineKeyboardMarkup | None]:
+    """Lo primero que se pregunta de un gasto recién guardado, con sus botones: si es del plan o, si no se parece a nada
+    de lo planeado, cómo lo pagó."""
+    try:
+        opciones = parecidos.buscar(db.plan(uid), gasto)
+        if opciones:
+            return PREGUNTA_PLAN, teclado_plan(gasto["id"], opciones)
+    except Exception:  # el gasto ya está guardado: se sigue sin esa pregunta
+        log.exception("No pude buscar en el plan de %s", uid)
+    return pregunta_pago(gasto)
+
+
+def pregunta_pago(gasto: dict, planeado: dict | None = None) -> tuple[str | None, InlineKeyboardMarkup | None]:
+    """Lo que falta por saber de cómo se pagó un gasto, con sus botones: el medio o las cuotas. (None, None) si ya se
+    sabe todo."""
+    if not gasto["medio_pago"]:
+        recuerdo = ""
+        if planeado and planeado["medio_pago"]:
+            recuerdo = f" Lo planeaste con {db.NOMBRE_MEDIO[planeado['medio_pago']].lower()}."
+        return PREGUNTA_MEDIO + recuerdo, teclado_medio(gasto["id"])
+    if gasto["medio_pago"] == "tarjeta" and not gasto["cuotas"]:
+        return PREGUNTA_CUOTAS, teclado_cuotas(gasto["id"])
+    return None, None
 
 
 async def avisar_pago_tarjeta(mensaje, datos: dict) -> None:
@@ -1074,25 +1103,231 @@ async def ver_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except ValueError:
         await update.message.reply_text("⚠️ Usa un número de mes. Ejemplo: /plan 1 o /plan 1 2027")
         return
-    plan = db.plan(fila["telegram_id"])
+    for texto, teclado in mensajes_plan(fila["telegram_id"], mes):
+        await update.message.reply_text(texto, parse_mode=HTML, reply_markup=teclado)
+
+
+def mensajes_plan(uid: int, mes: str) -> list[tuple[str, InlineKeyboardMarkup | None]]:
+    """Lo que falta del plan de un mes, en los mensajes que hagan falta. Los otros meses van en botones debajo del último:
+    un «/plan 1» escrito ahí no serviría, porque al tocarlo Telegram manda solo «/plan»."""
+    plan = db.plan(uid)
     if not plan:
-        await update.message.reply_text(f"📋 Todavía no tienes un plan.\n{COMO_PLANEAR}")
-        return
+        return [(f"📋 Todavía no tienes un plan.\n{COMO_PLANEAR}", None)]
     pendientes = [p for p in plan if not p["hecho"]]
     del_mes = [p for p in pendientes if db.mes_de(p["fecha"]) == mes]
     lineas = [f"📋 <b>Tu plan de {nombre_mes(mes)}</b>"]
     if del_mes:
-        lineas += [f"{cuantos(len(del_mes), 'pendiente', 'pendientes')} · {pesos(sum(p['presupuesto'] for p in del_mes))}", "",
-                   *(f"{p['id']} · {linea_plan(p)}" for p in del_mes[:100])]
+        falta = sum(p["presupuesto"] - p["van"] for p in del_mes)
+        lineas += [f"{cuantos(len(del_mes), 'pendiente', 'pendientes')} · {pesos(falta)}", ""]
+        for p in del_mes[:100]:
+            lineas.append(f"{p['id']} · {linea_plan(p)}" + (f" (van {pesos(p['van'])})" if p["compras"] else ""))
         if len(del_mes) > 100:
             lineas.append(f"… y {len(del_mes) - 100} más")
     else:
         lineas.append("No tienes nada pendiente.")
-    otros = sorted({db.mes_de(p["fecha"]) for p in pendientes} - {mes})[-12:]  # un mensaje no da para años enteros
+    otros = sorted({db.mes_de(p["fecha"]) for p in pendientes} - {mes})[-12:]  # para no llenar la pantalla de botones
+    teclado = None
     if otros:
-        lineas += ["", "Otros meses: " + " · ".join(f"/plan {int(m[5:7])} {m[:4]}" for m in otros)]
-    for texto in en_mensajes(lineas):
-        await update.message.reply_text(texto, parse_mode=HTML)
+        lineas += ["", "Otros meses:"]
+        botones = [InlineKeyboardButton(f"{MESES[int(m[5:7])].capitalize()} {m[:4]}", callback_data=f"verplan:{m}")
+                   for m in otros]
+        teclado = InlineKeyboardMarkup([botones[i:i + 2] for i in range(0, len(botones), 2)])
+    *primeros, ultimo = en_mensajes(lineas)
+    return [(texto, None) for texto in primeros] + [(ultimo, teclado)]
+
+
+async def responder_mes_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Los botones con los otros meses, debajo de /plan: cada uno muestra el suyo en un mensaje nuevo."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        mes = consulta.data.partition(":")[2]
+        datetime.date.fromisoformat(f"{mes}-01")
+    except ValueError:
+        await contestar(consulta)
+        return
+    try:
+        mensajes = mensajes_plan(uid, mes) if esta_activa(uid) else []
+    except Exception:
+        log.exception("No pude mostrar el plan de %s", uid)
+        await contestar(consulta, "No pude mirar tu plan. Intenta de nuevo.", alerta=True)
+        return
+    await contestar(consulta)
+    for texto, teclado in mensajes:
+        await enviar(context, uid, texto, reply_markup=teclado)
+
+
+# ============================================================================ unir un gasto con el plan
+
+def boton_planeado(mov_id: int, planeado: dict) -> InlineKeyboardButton:
+    """«12 · Droguería · 28 dic · $60.000», o «8 · Mercado · sem. 14 dic · $120.000» si es para toda la semana. A un botón
+    muy largo Telegram le corta el final, que es el monto: si no cabe, se acorta el concepto. Se le quita del medio, porque
+    muchos empiezan igual («Regalo de…»)."""
+    concepto, cuando = planeado["concepto"], dia_corto(planeado["fecha"])
+    if planeado["semanal"]:
+        concepto, cuando = re.sub(r"\s*\(semana\)$", "", concepto, flags=re.IGNORECASE) or concepto, f"sem. {cuando}"
+    antes, despues = f"{planeado['id']} · ", f" · {cuando} · {pesos(planeado['presupuesto'])}"
+    caben = max(MAX_BOTON - len(antes) - len(despues), 9)
+    if len(concepto) > caben:
+        mitad = caben // 2
+        concepto = f"{concepto[:caben - mitad - 1].strip()}…{concepto[-mitad:].strip()}"
+    return InlineKeyboardButton(antes + concepto + despues, callback_data=f"unir:{mov_id}:{planeado['id']}")
+
+
+def teclado_plan(mov_id: int, opciones: list[dict], desde: int = 0) -> InlineKeyboardMarkup:
+    """Los botones de «¿Es de tu plan?»: máximo tres opciones, «No está en el plan» y, si hay más parecidas, «Ver otros»."""
+    hasta = desde + MAX_OPCIONES
+    filas = [[boton_planeado(mov_id, planeado)] for planeado in opciones[desde:hasta]]
+    filas.append([InlineKeyboardButton("No está en el plan", callback_data=f"unir:{mov_id}:0")])
+    if len(opciones) > MAX_OPCIONES:
+        siguiente = hasta if hasta < len(opciones) else 0  # después de las últimas, otra vez las primeras
+        filas[-1].append(InlineKeyboardButton("Ver otros", callback_data=f"otros:{mov_id}:{siguiente}"))
+    return InlineKeyboardMarkup(filas)
+
+
+def linea_union(planeado: dict | None) -> str:
+    """'🔗 Droguería: van $35.000 de $60.000'"""
+    if planeado is None:
+        return "🔗 No está en tu plan"
+    return f"🔗 {esc(planeado['concepto'])}: van {pesos(planeado['van'])} de {pesos(planeado['presupuesto'])}"
+
+
+def con_pregunta_pago(linea: str, gasto: dict, planeado: dict | None) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Un renglón y, debajo, lo que falte por preguntar de cómo pagó."""
+    pregunta, teclado = pregunta_pago(gasto, planeado)
+    return f"{linea}\n{pregunta}" if pregunta else linea, teclado
+
+
+def como_quedo(gasto: dict, planeado: dict | None, al_registrar: bool = True) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Con qué quedó unido un gasto, y la pregunta que sigue: si ya está completo o, si eso no hace falta, cómo lo pagó."""
+    linea = linea_union(planeado)
+    if planeado is None or planeado["presupuesto"] - planeado["van"] < 1:  # llegó a lo planeado, sin contar los centavos
+        return con_pregunta_pago(linea, gasto, planeado)
+    if planeado["semanal"] and (al_registrar or planeado["hecho"]):  # se cierra solo; antes de tiempo, únicamente con /unir
+        return con_pregunta_pago(linea, gasto, planeado)
+    datos = f"cierre:{gasto['id']}:{planeado['id']}"
+    return linea, InlineKeyboardMarkup([[InlineKeyboardButton("Ya está completo", callback_data=f"{datos}:completo"),
+                                         InlineKeyboardButton("Faltan compras", callback_data=f"{datos}:abierto")]])
+
+
+async def cambiar_union(context, consulta, mov_id: int, texto: str, teclado: InlineKeyboardMarkup | None) -> None:
+    """Cambia lo que el mensaje dice del plan, sea la pregunta o una respuesta de antes, y lo que siga debajo."""
+    await cambiar_pregunta(context, consulta, mov_id, "\n🔗 ", f"\n{texto}", teclado)
+
+
+async def responder_unir(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Los botones de «¿Es de tu plan?»: una de las opciones, o «No está en el plan»."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        _, mov_id, plan_id = consulta.data.split(":")
+        mov_id, plan_id = leer_id(mov_id), leer_id(plan_id)
+    except ValueError:
+        await contestar(consulta)
+        return
+    planeado = None
+    try:
+        gasto = db.gasto(uid, mov_id) if esta_activa(uid) else None
+        if gasto and plan_id:
+            planeado = db.unir(uid, mov_id, plan_id)
+        elif gasto:
+            db.soltar(uid, mov_id)
+    except Exception:
+        log.exception("No pude unir el gasto %s con el plan", mov_id)
+        await contestar(consulta, "No pude unirlo con tu plan. Intenta de nuevo.", alerta=True)
+        return
+    if gasto is None:
+        await contestar(consulta, "No encontré ese gasto entre los tuyos.", alerta=True)
+        return
+    if plan_id and planeado is None:
+        await contestar(consulta, "Eso ya no está en tu plan.", alerta=True)
+        return
+    await contestar(consulta)
+    texto, teclado = como_quedo(gasto, planeado)
+    await cambiar_union(context, consulta, mov_id, texto, teclado)
+
+
+async def responder_otros(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """El botón «Ver otros»: cambia las opciones por las que siguen."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        _, mov_id, desde = consulta.data.split(":")
+        mov_id, desde = leer_id(mov_id), leer_id(desde)
+    except ValueError:
+        await contestar(consulta)
+        return
+    try:
+        gasto = db.gasto(uid, mov_id) if esta_activa(uid) else None
+        opciones = parecidos.buscar(db.plan(uid), gasto) if gasto else []
+    except Exception:
+        log.exception("No pude buscar en el plan de %s", uid)
+        await contestar(consulta, "No pude mirar tu plan. Intenta de nuevo.", alerta=True)
+        return
+    if not opciones:  # borró el gasto, o importó otro plan
+        await contestar(consulta, "Ya no encuentro nada parecido en tu plan.", alerta=True)
+        return
+    await contestar(consulta)
+    teclado = teclado_plan(mov_id, opciones, desde if desde < len(opciones) else 0)
+    await cambiar_union(context, consulta, mov_id, PREGUNTA_PLAN, teclado)
+
+
+async def responder_cierre(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Los botones «Ya está completo» y «Faltan compras»."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        _, mov_id, plan_id, cierre = consulta.data.split(":")
+        mov_id, plan_id = leer_id(mov_id), leer_id(plan_id)
+        if cierre not in db.CIERRES:
+            raise ValueError("no es una de las dos respuestas")
+    except ValueError:
+        await contestar(consulta)
+        return
+    try:
+        gasto = db.gasto(uid, mov_id) if esta_activa(uid) else None
+        planeado = db.cerrar(uid, mov_id, plan_id, cierre) if gasto else None
+    except Exception:
+        log.exception("No pude guardar si lo planeado %s quedó completo", plan_id)
+        await contestar(consulta, "No pude guardarlo. Intenta de nuevo.", alerta=True)
+        return
+    if planeado is None:
+        await contestar(consulta, "Ese gasto ya no está unido con eso.", alerta=True)
+        return
+    await contestar(consulta)
+    respuesta = "completo" if cierre == "completo" else "faltan compras"
+    texto, teclado = con_pregunta_pago(f"{linea_union(planeado)}, {respuesta}", gasto, planeado)
+    await cambiar_union(context, consulta, mov_id, texto, teclado)
+
+
+async def unir_gasto(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/unir 46 12: el gasto 46 es lo que está en el plan con el número 12; /unir 46 0 lo suelta."""
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    uid = fila["telegram_id"]
+    try:
+        mov_id, plan_id = [leer_id(numero) for numero in context.args]
+    except ValueError:  # no son números, o no son dos
+        await update.message.reply_text("⚠️ Uso: /unir <ID del gasto> <número del plan>. El ID sale en /gastos y el "
+                                        "número, en /plan.\nEjemplo: /unir 46 12\nPara soltarlo: /unir 46 0")
+        return
+    gasto = db.gasto(uid, mov_id)
+    if gasto is None:
+        await update.message.reply_text("❌ No encontré un gasto tuyo con ese ID. Usa /gastos para ver los números.")
+        return
+    icono, planeado = "✅", None
+    if context.args[1] == "0":
+        db.soltar(uid, mov_id)
+        icono = "↩️"
+    else:
+        planeado = db.unir(uid, mov_id, plan_id)
+        if planeado is None:
+            await update.message.reply_text("❌ No encontré ese número en tu plan. Usa /plan para verlos.")
+            return
+    texto, teclado = como_quedo(gasto, planeado, al_registrar=False)
+    await update.message.reply_text(f"{icono} {esc(gasto['descripcion'] or 'Gasto')} · {pesos(gasto['monto'])}\n{texto}",
+                                    parse_mode=HTML, reply_markup=teclado)
 
 
 # ============================================================================ consultas
@@ -1509,6 +1744,7 @@ async def al_iniciar(app):
         BotCommand("mes", "Cómo vas este mes"),
         BotCommand("tope", "Tus topes del mes"),
         BotCommand("plan", "Lo que tienes planeado"),
+        BotCommand("unir", "Unir un gasto con algo de tu plan"),
         BotCommand("gastos", "Tus últimos movimientos"),
         BotCommand("borrar", "Borrar un movimiento por su ID"),
         BotCommand("cuotas", "A cuántas cuotas fue un gasto"),
@@ -1573,6 +1809,7 @@ def main():
     app.add_handler(CommandHandler("mes", consultar_mes, filters=solo_nuevos))
     app.add_handler(CommandHandler("tope", fijar_tope, filters=solo_nuevos))
     app.add_handler(CommandHandler("plan", ver_plan, filters=solo_nuevos))
+    app.add_handler(CommandHandler("unir", unir_gasto, filters=solo_nuevos))
     app.add_handler(CommandHandler("categorias", ver_categorias, filters=solo_nuevos))
     app.add_handler(CommandHandler("exportar", exportar_excel, filters=solo_nuevos))
     app.add_handler(CommandHandler("turno", registrar_turno, filters=solo_nuevos))
@@ -1586,6 +1823,10 @@ def main():
     app.add_handler(CallbackQueryHandler(responder_cuotas, pattern=r"^cuotas:"))
     app.add_handler(CallbackQueryHandler(responder_tasa, pattern=r"^tasa:"))
     app.add_handler(CallbackQueryHandler(responder_plan, pattern=r"^plan:"))
+    app.add_handler(CallbackQueryHandler(responder_mes_plan, pattern=r"^verplan:"))
+    app.add_handler(CallbackQueryHandler(responder_unir, pattern=r"^unir:"))
+    app.add_handler(CallbackQueryHandler(responder_otros, pattern=r"^otros:"))
+    app.add_handler(CallbackQueryHandler(responder_cierre, pattern=r"^cierre:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & solo_nuevos, procesar_texto))
     app.add_handler(MessageHandler(filters.VOICE & solo_nuevos, procesar_audio))
     # block=False: no hay que esperar a que termine para atender el siguiente mensaje

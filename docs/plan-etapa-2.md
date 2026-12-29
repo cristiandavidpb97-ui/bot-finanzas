@@ -1,6 +1,6 @@
 # Plan de la etapa 2
 
-**Estado:** aprobado. Fases 1, 2 y 3 hechas; sigue la 4. Al terminar cada una se anota aquí.
+**Estado:** aprobado. Fases 1 a 4 hechas; sigue la 5. Al terminar cada una se anota aquí.
 
 El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcular la factura de la tarjeta. El dashboard, que es otro proyecto, lee el resultado en tres vistas. Los montos, fechas, días de corte y tasas de los ejemplos son inventados.
 
@@ -96,7 +96,7 @@ Mandas el Excel por Telegram, ves el resumen y solo se guarda si confirmas.
 - **Importar otra vez** no duplica ni suelta nada: reconoce cada gasto por fecha y concepto. Lo que corregiste en el bot manda sobre el Excel. Lo que quitaste del Excel sale del plan, salvo que tenga gastos unidos.
 - Si cancelas, no contestas o el bot se reinicia antes de confirmar, no se guarda nada.
 - **El archivo:** solo `.xlsx`, de máximo 1 MB, 20 MB descomprimido y 1.000 gastos. Nunca se guarda en la Pi. Se abre en otro proceso, con un tope de 256 MB de memoria y 20 segundos, porque con 34 KB se puede armar un Excel que gasta 2 GB. Mientras tanto, el bot sigue contestando.
-- `/plan` muestra por ahora solo lo pendiente, con su número. El ahorro llega en la fase 5: sin gastos unidos diría que todo está fuera del plan.
+- `/plan` muestra por ahora solo lo pendiente, con su número, y un botón por cada uno de los otros meses. El ahorro llega en la fase 5: sin gastos unidos diría que todo está fuera del plan.
 - Dos mensajes de hoy llaman «plan» a los topes. Pasan a decir «topes».
 
 **Base:** tabla `plan` y una vista interna, `plan_detalle`. `v_plan` todavía no existe.
@@ -119,12 +119,16 @@ Mandas el Excel por Telegram, ves el resumen y solo se guarda si confirmas.
 ```
 
 - **Orden de las preguntas**, en el mismo mensaje: plan, si está completo, medio de pago y cuotas. El plan va primero para que la del medio te recuerde con qué lo habías planeado. Lo que digas al registrar no se pregunta.
-- Muestra máximo 3 opciones: las de la misma categoría y fecha cercana (en los semanales, sus 7 días), las de nombre parecido y las que dejaste en «Faltan compras».
-- «Ya está completo» o «Faltan compras» solo sale si no es semanal y llevas menos de lo planeado. Si no contestas, sigue abierto.
-- Un semanal se cierra al llegar al presupuesto, al terminar sus 7 días con alguna compra, o si tocas «Ya está completo». Si vuelves a comprar dentro de esos 7 días, te lo sigue ofreciendo: así se ve que te pasaste, en vez de quedar como gasto fuera del plan.
+- Muestra máximo 3 opciones: las de la misma categoría y fecha cercana (en los semanales, sus 7 días), las de nombre parecido y las que dejaste en «Faltan compras». Si hay más, «Ver otros» muestra las que siguen.
+- **Qué se parece:** lo de la misma categoría, hasta 7 días antes o después. Si es de otras fechas o de otra categoría, tienen que compartir una palabra que diga de qué es: «regalo» no alcanza, «mamá» sí. Si es de las dos, el nombre completo. Se compara la descripción que queda en el mensaje (📝), sin tildes y sin palabras como «de», «para» o «mi».
+- **En qué orden sale:** primero lo que comparte más palabras, después el monto más parecido y al final la fecha más cercana. Si empatan en palabras, va antes lo de la misma categoría. De lo que se repite cada mes, primero el pendiente de fecha más cercana. Lo que está en dos filas, una de contado y otra a cuotas, sale en las dos.
+- Si no hay nada parecido, no pregunta. Si no contestas, el gasto queda guardado igual, sin unir. Si pagaste con otro medio, vale el real.
+- «Ya está completo» o «Faltan compras» solo sale si no es semanal y llevas menos de lo planeado. Si no contestas, sigue abierto. Si después sueltas o borras una de sus compras, lo completo vuelve a quedar pendiente.
+- Un semanal se cierra al llegar al presupuesto, al terminar sus 7 días con alguna compra, o si tocas «Ya está completo», que en los semanales sale con `/unir`. Si vuelves a comprar dentro de esos 7 días, te lo sigue ofreciendo: así se ve que te pasaste, en vez de quedar como gasto fuera del plan.
 - `/unir 46 12` corrige una unión y `/unir 46 0` la suelta.
+- `/plan` dice cuánto va en lo que ya empezaste, y suma solo lo que falta.
 
-**Base:** nada nuevo; empieza a usar `plan_id`.
+**Base:** nada nuevo; empieza a usar `plan_id`, y en `cierre` guarda si faltan compras.
 
 **Pruebas:** unir, corregir, soltar y borrar; una semana con varias compras; otra compra de una semana ya cerrada, dentro de sus 7 días; un viaje en dos compras; una compra en un día que ninguna semana cubre; no unir lo ajeno; y que una falla al buscar en el plan no diga «no pude guardar».
 
