@@ -11,6 +11,7 @@ Está hecho en Python y corre las 24 horas en una Raspberry Pi 4.
 - **Presupuesto por categoría.** Topes mensuales, con un aviso al llegar al 80 % y otro si te pasas. El día 1 manda el reporte del mes que terminó y trae los topes al mes nuevo.
 - **Medio de pago.** Si no lo dijiste, lo pregunta con botones: crédito, débito o efectivo.
 - **Cuotas e intereses.** «Zapatos 300 mil a 3 cuotas» queda con crédito, y te dice cuántos intereses vas a pagar con la tasa que tenía tu tarjeta ese mes. El día 1 te pregunta si la tasa cambió.
+- **Plan de gastos.** Le mandas un Excel con lo que piensas gastar, te muestra un resumen y solo lo guarda si confirmas. `/plan` dice qué falta.
 - **No cuenta dos veces.** Pagar la factura de la tarjeta no es un gasto, porque cada compra ya se registró. El bot lo reconoce y no la suma.
 - **Tus datos son tuyos.** `/exportar` manda todos tus movimientos en Excel.
 - **Turnos de trabajo.** El administrador anota horas extra y recargos, que van a una hoja de Google Sheets.
@@ -24,6 +25,8 @@ flowchart LR
     I -->|"consulta"| G["Gemini"]
     G -->|"JSON con estructura fija"| I
     I -->|"registro validado"| B
+    B -->|"Excel del plan"| E["plan_excel.py"]
+    E -->|"gastos planeados"| B
     B --> D["db.py"]
     D --> S[("SQLite")]
     S -->|"vistas"| T["Tablero web<br/>(otro proyecto)"]
@@ -33,8 +36,9 @@ flowchart LR
 
 | Archivo | Para qué sirve |
 |---|---|
-| `bot.py` | Conversación en Telegram: cuentas, registro, botones, topes, cuotas, reportes y tareas del día 1 |
+| `bot.py` | Conversación en Telegram: cuentas, registro, botones, topes, cuotas, plan, reportes y tareas del día 1 |
 | `ia_gemini.py` | Le pide a Gemini que entienda cada mensaje y revisa la respuesta |
+| `plan_excel.py` | Lee el Excel del plan en un proceso aparte, con un tope de memoria y otro de tiempo |
 | `db.py` | Todo lo que se guarda y se consulta en SQLite |
 | `categorias.py` | La lista de categorías, con lo que va en cada una |
 | `probar_ia.py` | Frases de ejemplo contra el Gemini de verdad, con calificación |
@@ -50,11 +54,12 @@ flowchart LR
 | `transacciones` | Cada gasto o ingreso: fecha, categoría, monto, descripción, medio de pago, cuotas y dueño |
 | `presupuestos` | El tope de cada categoría, por persona y mes |
 | `tasas` | La tasa de la tarjeta de cada persona, mes por mes |
+| `plan` | Lo que cada persona planea gastar, con lo que corrigió en el bot |
 | `usuarios` | Cuentas, con su rol y su estado: pendiente, activa o rechazada |
 | `categorias` | Copia de `categorias.py`, para que las consultas muestren nombres |
 | `alertas` y `hechos` | Qué avisos y tareas ya se hicieron, para no repetirlos |
 
-Las vistas `v_movimientos` y `v_presupuesto_mes` son el contrato con el tablero: él lee las vistas y no las tablas, así el esquema puede cambiar por dentro sin romperlo. Por ejemplo, en qué se fue el presupuesto de diciembre:
+Las vistas `v_movimientos` y `v_presupuesto_mes` son el contrato con el tablero: él lee las vistas y no las tablas, así el esquema puede cambiar por dentro sin romperlo. `plan_detalle` es solo para el bot. Por ejemplo, en qué se fue el presupuesto de diciembre:
 
 ```sql
 SELECT categoria_nombre, presupuesto, gastado, pct
@@ -67,6 +72,7 @@ ORDER BY pct DESC;
 
 - **La IA propone y el código decide.** Gemini responde con una estructura fija (Pydantic) y después el código revisa montos, fechas, categorías y horas. Una fecha futura se corrige; un turno de 70 horas se rechaza.
 - **Nunca decir «no pude guardar» si sí se guardó.** Si Telegram falla después de escribir en la base, el bot lo aclara. De lo contrario, la persona repite el gasto y el presupuesto queda inflado.
+- **Un archivo ajeno se abre aparte.** Con 34 KB se puede armar un Excel que gasta 2 GB de memoria al abrirse. Por eso se lee en otro proceso, con límites: si se pasa, se cierra ese proceso y el bot sigue contestando.
 - **Tareas que se pueden repetir sin daño.** Cada reporte y cada aviso queda anotado, para no repetirlo. Si el día 1 el bot estaba apagado o sin internet, lo intenta cada 15 minutos hasta el día 3.
 - **Actualizar con marcha atrás.** `actualizar.sh` copia la base, baja los cambios, corre las pruebas, reinicia el bot y espera a que avise que arrancó. Si algo falla, devuelve el código y las librerías; si se fue la luz a mitad de camino, lo hace la próxima vez que lo corras.
 - **El repositorio no conoce a nadie.** Claves, nombres y pistas personales van en `.env`, y `.gitignore` es una lista de lo permitido: lo que no está nombrado no se sube.
@@ -100,10 +106,11 @@ Para dejarlo corriendo en una Raspberry Pi, con respaldo diario y actualizacione
 
 - En Telegram nadie ve los movimientos de otra persona. Quien administra el equipo sí tiene acceso al archivo de la base.
 - El texto y las notas de voz pasan por Gemini. En el plan gratuito, [Google puede usar ese contenido para mejorar sus productos](https://ai.google.dev/gemini-api/terms) y pide no enviar información sensible; en el plan pago no lo usa para eso.
+- El Excel del plan no pasa por Gemini ni se guarda: solo quedan los gastos que confirmas.
 - El registro del servidor no guarda montos, descripciones ni transcripciones.
 
 ## Límites conocidos
 
 - Un mensaje, un registro: «almuerzo 18 mil y taxi 9 mil» hay que mandarlo en dos.
-- Atiende un mensaje a la vez. Alcanza para una familia, no para cientos de personas.
+- Atiende un mensaje a la vez, menos los Excel, que se leen aparte. Alcanza para una familia, no para cientos de personas.
 - Telegram guarda los mensajes pendientes hasta 24 horas: si el bot pasa más tiempo apagado, los más viejos se pierden.

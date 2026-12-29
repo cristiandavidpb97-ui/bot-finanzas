@@ -14,13 +14,17 @@ import itertools
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -41,7 +45,7 @@ import httpx  # noqa: E402
 import openpyxl  # noqa: E402
 from google.genai import errors, types  # noqa: E402
 from openpyxl.worksheet.worksheet import Worksheet  # noqa: E402
-from telegram import CallbackQuery, Chat, InaccessibleMessage, User  # noqa: E402
+from telegram import CallbackQuery, Chat, InaccessibleMessage, Update, User  # noqa: E402
 from telegram.error import BadRequest, Conflict, Forbidden, InvalidToken, NetworkError, TimedOut  # noqa: E402
 from telegram.ext import CallbackQueryHandler, CommandHandler  # noqa: E402
 from telegram.request import HTTPXRequest  # noqa: E402
@@ -50,6 +54,7 @@ import bot  # noqa: E402
 import categorias as cats  # noqa: E402
 import db  # noqa: E402
 import ia_gemini  # noqa: E402
+import plan_excel  # noqa: E402
 import probar_ia  # noqa: E402
 
 ADMIN, ANA, LAURA = 111111111, 222222222, 333333333
@@ -81,7 +86,7 @@ def dia(anio, mes, d, hora=12, minuto=0):
 
 
 def base_nueva():
-    """Base limpia con el administrador y Ana, un plan pequeño y unos gastos de noviembre y diciembre."""
+    """Base limpia con el administrador y Ana, unos topes y unos gastos de noviembre y diciembre."""
     os.environ["DB_PATH"] = os.path.join(TMP, f"base_{next(_numero)}.db")
     db.preparar(ADMIN, "Admin")
     db.registrar_pendiente(ANA, "Ana Prueba")
@@ -118,7 +123,7 @@ class Enviado:
 def mensaje(texto):
     # Telegram manda la hora en UTC. Si la prueba no dice qué día es con dia(), es 18 de diciembre de 2026.
     cuando = getattr(bot.ahora, "return_value", datetime.datetime(2026, 12, 18, 10, tzinfo=bot.ZONA)).astimezone(UTC)
-    m = SimpleNamespace(text=texto, date=cuando, enviados=[], reply_document=AsyncMock())
+    m = SimpleNamespace(text=texto, date=cuando, enviados=[], reply_document=AsyncMock(), message_id=next(_numero))
 
     async def reply_text(t, **kw):
         if len(t) > 4096:
@@ -274,7 +279,8 @@ async def prueba_utilidades():
             and all(rechaza(ValueError, bot.leer_id, t) for t in ("", "x", "-5", "4.5", "4 5")),
             "un ID enorme no es el ID de nada, y lo que no es un número no es un ID")
     revisar(cats.buscar("gasolina") == "gasolina" and cats.buscar("Casa") == "aportes_casa"
-            and cats.buscar("drogueria") == "salud" and cats.buscar("xyz") is None and cats.buscar("") is None,
+            and cats.buscar("drogueria") == "salud" and cats.buscar("xyz") is None and cats.buscar("") is None
+            and cats.buscar("Comida esencial") == "comida" and cats.buscar("Comida esencial", "ingreso") is None,
             "buscar categorías por parte del nombre y sin tildes")
 
 
@@ -1276,14 +1282,20 @@ async def prueba_cambio_de_version():
     base_nueva()
     with db.conectar() as una, db.conectar(vieja) as otra:
         columnas = [[tuple(c) for c in con.execute("PRAGMA table_info(transacciones)")] for con in (una, otra)]
-    revisar(columnas[0] == columnas[1], "una base nueva y una actualizada quedan con las mismas columnas")
+        nombres = [{f["name"] for f in con.execute("SELECT name FROM sqlite_master")} for con in (una, otra)]
+    revisar(columnas[0] == columnas[1] and nombres[0] == nombres[1] and {"plan", "plan_detalle", "idx_mov_plan"} <= nombres[0],
+            "una base nueva y una actualizada quedan con las mismas tablas, vistas y columnas")
+    revisar("v_plan" not in nombres[0], "v_plan no existe todavía: el dashboard la lee apenas aparezca")
 
     db.fijar_tasa(ADMIN, "2026-12", 28)
     compra = db.agregar_movimiento(ADMIN, "2026-12-18", "gasto", "salidas", 300000, "Concierto", "tarjeta", 3)
+    db.guardar_plan(ADMIN, [planeado("Concierto", 300000)], [])
+    with db.conectar() as con:
+        con.execute("UPDATE transacciones SET plan_id = (SELECT id FROM plan) WHERE id = ?", (compra,))
 
     def vistas(con):
         return [[tuple(f) for f in con.execute(f"SELECT * FROM {v} ORDER BY 1, 2, 3")]
-                for v in ("v_movimientos", "v_presupuesto_mes")]
+                for v in ("v_movimientos", "v_presupuesto_mes", "plan_detalle")]
     with db.conectar() as con:  # aquí trabaja la 1.3
         antes = vistas(con)
         db.ejecutar_sql(con, VISTAS_1_3)
@@ -1293,8 +1305,11 @@ async def prueba_cambio_de_version():
         revisar(vistas(con) == antes and len(durante[0]) == len(antes[0]) + 1,
                 "la 1.3 rehace sus vistas, registra y borra en la base nueva")
     db.preparar(ADMIN, "Admin")
-    revisar(db.movimiento(ADMIN, compra)["cuotas"] == 3 and db.tasa(ADMIN, "2026-12")["tasa_ea"] == 28,
-            "al volver el bot nuevo, las cuotas y las tasas siguen ahí")
+    revisar(db.movimiento(ADMIN, compra)["cuotas"] == 3 and db.tasa(ADMIN, "2026-12")["tasa_ea"] == 28
+            and db.plan(ADMIN)[0]["hecho"] == 1, "al volver el bot nuevo, las cuotas, las tasas y el plan siguen ahí")
+    with db.conectar() as con:  # así borra la 1.3
+        con.execute("DELETE FROM transacciones WHERE id = ? AND usuario_id = ?", (compra, ADMIN))
+    revisar(db.plan(ADMIN)[0]["hecho"] == 0, "y si la 1.3 borró un gasto que estaba unido, lo planeado vuelve a quedar pendiente")
 
 
 async def prueba_probar_ia():
@@ -1344,12 +1359,12 @@ async def prueba_topes():
         revisar(len(alertas) == 1 and "Pasaste el tope" in alertas[0],
                 "si borras un gasto mal escrito, el aviso vuelve a servir cuando te pasas de verdad")
         r, _ = await manda(categoria="regalos", monto=5000.0)
-        revisar("no tiene tope" in r.text, "un gasto sin tope se marca como fuera del plan")
+        revisar("queda por fuera de tus topes" in r.text, "un gasto sin tope lo dice")
 
         u = escribe("/tope")
         await bot.fijar_tope(u, contexto())
         revisar("Topes de diciembre de 2026" in u.message.enviados[0].text and "Total: $650.000" in u.message.enviados[0].text
-                and "Regalos" not in u.message.enviados[0].text, "/tope muestra el plan del mes")
+                and "Regalos" not in u.message.enviados[0].text, "/tope muestra los topes del mes")
         await bot.fijar_tope(escribe("/tope", ANA), contexto("uber", "60.000"))
         revisar(db.tope(ANA, "2026-12", "uber") == 60000, "/tope uber 60.000 lo fija")
         await bot.fijar_tope(escribe("/tope", ANA), contexto("uber", "0"))
@@ -1358,6 +1373,12 @@ async def prueba_topes():
             u = escribe("/tope", ANA)
             await bot.fijar_tope(u, contexto(*args))
             revisar(respuesta in u.message.enviados[0].text, f"/tope {' '.join(args)}: lo explica")
+
+
+def planeado(concepto, presupuesto=50000.0, fecha="2026-12-28", **cambios):
+    """Un gasto del plan, como sale de leer el Excel."""
+    return {"fecha": fecha, "concepto": concepto, "presupuesto": presupuesto, "medio_pago": None, "categoria": "salud",
+            "nota": None, "semanal": False, **cambios}
 
 
 def todo_lo_de(uid):
@@ -1381,6 +1402,13 @@ async def prueba_cada_quien_lo_suyo():
     de_ana = db.agregar_movimiento(ANA, "2026-12-02", "gasto", "comida", 40000, "Cena", "efectivo")
     mio = db.agregar_movimiento(ADMIN, "2026-12-02", "gasto", "comida", 30000, "Cena", "tarjeta", 6)
     db.fijar_tasa(ADMIN, "2026-12", 28)
+    for uid in (ANA, ADMIN):
+        db.guardar_plan(uid, [planeado("Droguería"), planeado("Cine"), planeado("Taxi")], [])
+    db.fijar_tope(ADMIN, "2026-11", "salidas", 10000)
+    with db.conectar() as con:  # Ana ya compró en la droguería. Al cine quedó unido un gasto que no es de ella
+        for gasto, concepto in ((de_ana, "Droguería"), (mio, "Cine")):
+            con.execute("""UPDATE transacciones SET plan_id = (SELECT id FROM plan WHERE usuario_id = ? AND concepto = ?)
+                           WHERE id = ?""", (ANA, concepto, gasto))
     revisar([(db.total(u, mes), db.gastado(u, mes, "comida"), dict(db.por_categoria(u, mes))["comida"], db.tope(u, mes, "comida"))
              for u in (ADMIN, ANA)] == [(155000, 125000, 125000, 50000), (110000, 110000, 110000, 100000)],
             "los totales y los topes son los de cada quien")
@@ -1391,6 +1419,12 @@ async def prueba_cada_quien_lo_suyo():
     db.quitar_cuotas(ANA, mio)
     revisar(db.borrar_movimiento(ANA, mio) is None and db.movimiento(ANA, mio) is None and db.gasto(ANA, mio) is None
             and todo_lo_de(ADMIN) == antes, "con el ID de otro no se ve ni se cambia nada")
+    revisar([{p["concepto"]: (p["compras"], p["van"]) for p in db.plan(u)} for u in (ANA, ADMIN)]
+            == [{"Droguería": (1, 40000), "Cine": (0, 0), "Taxi": (0, 0)}, dict.fromkeys(("Droguería", "Cine", "Taxi"), (0, 0))],
+            "cada quien ve su plan, y solo con sus compras")
+    db.guardar_plan(ANA, [planeado("Taxi", 9000.0)], [])
+    revisar(en_el_plan(ANA) == {("2026-12-28", "Droguería"): 50000, ("2026-12-28", "Taxi"): 9000}
+            and todo_lo_de(ADMIN) == antes, "y al importar cambia el suyo, no el de otro")
     db.borrar_movimiento(ANA, de_ana)  # le quedan 70 mil de 100 mil
     revisar(not db.alerta_enviada(ANA, mes, "comida", 100) and db.alerta_enviada(ADMIN, mes, "comida", 100)
             and todo_lo_de(ADMIN) == antes, "al borrar un gasto se sueltan sus alertas, y solo las suyas")
@@ -1398,9 +1432,646 @@ async def prueba_cada_quien_lo_suyo():
     db.repetir_tasa(ANA, "2027-01")
     revisar(todo_lo_de(ADMIN) == antes and db.tasa(ANA, "2027-01") is None, "ni al cambiar el tope o la tasa")
     db.fijar_tope(ANA, "2026-11", "uber", 90000)
+    revisar(db.topes_previstos(ANA, "2027-01") == {"uber": 90000} and not db.topes(ANA, "2027-01"),
+            "los topes que va a tener un mes que no ha empezado son los últimos propios, y mirarlos no lo prepara")
     db.preparar_mes(ANA, "2027-01")
     revisar([t["categoria"] for t in db.topes(ANA, "2027-01")] == ["uber"] and todo_lo_de(ADMIN) == antes,
             "y un mes nuevo trae los últimos topes propios, no los de otro")
+
+
+# ------------------------------------------------------------------ el plan de gastos, con un Excel inventado
+
+COLUMNAS = ("Fecha", "Concepto", "Presupuesto", "Gasté", "Hecho", "Ahorro / déficit", "Estado", "Acumulado",
+            "Medio de pago", "Se paga el", "Categoría", "Nota")
+
+
+def el(d, mes=12):
+    """Una fecha del plan inventado, que va de diciembre de 2026 en adelante."""
+    return datetime.date(2026 if mes == 12 else 2027, mes, d)
+
+
+def planeo(fecha, concepto, presupuesto=50000, categoria="Salud", medio="Crédito", nota=None):
+    """Una fila del Excel."""
+    return dict(zip(plan_excel.TITULOS, (fecha, concepto, presupuesto, medio, categoria, nota), strict=True))
+
+
+def excel(*filas, columnas=COLUMNAS, hoja="Control", fila_titulos=9, como=str):
+    """Un Excel inventado: trae otra hoja, los títulos en la fila 9 y fórmulas en las columnas que el bot no lee.
+    Una fila {} queda vacía, menos esas fórmulas; con None no hay ni eso. 'como' cambia la forma de escribir los títulos."""
+    libro = openpyxl.Workbook()
+    libro.active.append(plan_excel.TITULOS)  # en la otra hoja hay lo mismo, y no se debe leer
+    libro.active.append(list(planeo(el(1), "De otra hoja").values()))
+    control = libro.create_sheet(hoja)
+    for n, fila in enumerate([{c: como(c) for c in columnas}, *filas], fila_titulos):
+        for i, columna in enumerate(columnas if fila is not None else (), 1):
+            celda = control.cell(n, i, fila.get(columna, None if columna in plan_excel.TITULOS else f"=C{n}*2"))
+            if columna in plan_excel.TITULOS and isinstance(celda.value, str):
+                celda.data_type = "s"  # así un concepto que empieza por "=" queda como texto
+    archivo = io.BytesIO()
+    libro.save(archivo)
+    return archivo.getvalue()
+
+
+def lee(*filas, **como):
+    """Lo que se entiende de un Excel con esas filas."""
+    return plan_excel.interpretar(excel(*filas, **como))
+
+
+def por_dentro(contenido, parte, cambio):
+    """El mismo Excel, con una de sus partes cambiada: por dentro, un .xlsx es un .zip."""
+    nuevo = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(contenido)) as viejo, zipfile.ZipFile(nuevo, "w", zipfile.ZIP_DEFLATED) as salida:
+        for nombre in viejo.namelist():
+            salida.writestr(nombre, cambio(viejo.read(nombre)) if nombre == parte else viejo.read(nombre))
+    return nuevo.getvalue()
+
+
+def por_que(contenido, leer=plan_excel.interpretar):
+    """Lo que se le dice a la persona cuando su Excel no se puede leer."""
+    try:
+        leer(contenido)
+    except plan_excel.ExcelError as e:
+        return str(e)
+    return "lo leyó"
+
+
+async def manda_archivo(contenido, uid=ADMIN, nombre="Mi plan.xlsx", c=None, leer=plan_excel.interpretar):
+    """Alguien manda un archivo. Devuelve lo último que respondió el bot. Lo lee sin abrir otro proceso: da lo mismo y
+    es más rápido."""
+    u, c = escribe(None, uid), c or contexto()
+    u.message.document = SimpleNamespace(file_id="abc", file_name=nombre, file_size=len(contenido))
+    c.bot.get_file.return_value = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(contenido)))
+    with patch.object(plan_excel, "leer", leer):
+        await bot.recibir_plan(u, c)
+    return u.message.enviados[-1] if u.message.enviados else None
+
+
+async def responde_plan(toque):
+    """El bot atiende un toque en el resumen. Devuelve lo que le avisó a la persona en la pantalla."""
+    await bot.responder_plan(toque, contexto())
+    return toque.callback_query.answer.await_args.args[0]
+
+
+async def toca_plan(enviado, boton="✅ Guardar", uid=ADMIN):
+    return await responde_plan(toca_boton(enviado, uid, boton=boton))
+
+
+async def importa(*filas, uid=ADMIN):
+    """Manda un Excel con esas filas y lo guarda. Devuelve el resumen, como quedó."""
+    r = await manda_archivo(excel(*filas), uid)
+    await toca_plan(r, uid=uid)
+    return r
+
+
+def en_el_plan(uid=ADMIN):
+    """Lo que hay guardado en el plan de una persona: {(fecha, concepto): presupuesto}."""
+    return {(p["fecha"], p["concepto"]): p["presupuesto"] for p in db.plan(uid)}
+
+
+async def prueba_leer_excel():
+    """Qué se entiende de un Excel."""
+    filas = [planeo(el(20), "Mercado (semana)", 120000, "Comida esencial", "Débito"),
+             planeo(el(27), "Mercado (semana)", 120000, "Comida esencial", "Débito"), {},
+             planeo(el(5, 1), " Regalo \n de Ana", 80000.5, "Regalos", None, "Cumple 30")]
+    leido = lee(*filas)
+    mercado = {"fecha": "2026-12-20", "concepto": "Mercado (semana)", "presupuesto": 120000, "medio_pago": "debito",
+               "categoria": "comida", "nota": None, "semanal": True}
+    regalo = {"fecha": "2027-01-05", "concepto": "Regalo de Ana", "presupuesto": 80000.5, "medio_pago": None,
+              "categoria": "regalos", "nota": "Cumple 30", "semanal": False}
+    revisar(leido == {"gastos": [mercado, mercado | {"fecha": "2026-12-27"}, regalo], "sin_entender": [], "avisos": []},
+            "lee solo la hoja «Control» y sus seis columnas; el mismo concepto en dos fechas son dos gastos")
+
+    def distinto(titulo):  # "Medio de pago" -> " MEDIO\nDE\nPAGO "
+        return f" {cats.normalizar(titulo)} ".upper().replace(" ", "\n")
+    revisar(lee(*filas, columnas=COLUMNAS[::-1], hoja=" control", como=distinto) == leido,
+            "busca las columnas por su título, aunque estén en otro orden o escritas distinto")
+
+    def con_formula(xml):  # el presupuesto sale de una fórmula, y el archivo dice que la hoja es solo la celda A1
+        return re.sub(b'<dimension ref="[^"]+"', b'<dimension ref="A1"',
+                      xml.replace(b"<v>50000</v>", b"<f>25000*2</f><v>50000</v>"))
+    leido = plan_excel.interpretar(por_dentro(excel(planeo(el(28), "Cine")), "xl/worksheets/sheet2.xml", con_formula))
+    revisar([g["presupuesto"] for g in leido["gastos"]] == [50000],
+            "de una fórmula lee el resultado, y lee toda la hoja aunque el archivo diga mal hasta dónde llega")
+
+    raras = [
+        (planeo(None, "Cine"), "no tiene fecha"),
+        (planeo("28 de dic", "Cine"), "«28 de dic» no es una fecha de Excel"),
+        (planeo(46384, "Cine"), "«46384» no es una fecha de Excel"),
+        (planeo(datetime.date(1900, 1, 28), "Cine"), "su fecha es del año 1900"),
+        (planeo(el(28), " "), "no tiene concepto"),
+        (planeo(el(28), None), "no tiene concepto"),
+        (planeo(el(28), "Cine", None), "no tiene presupuesto"),
+        (planeo(el(28), "Cena", "50 mil"), "«50 mil» no sirve como presupuesto"),
+        (planeo(el(28), "Bus", 0), "«0» no sirve como presupuesto"),
+        (planeo(el(28), "Taxi", -5000), "«-5000» no sirve como presupuesto"),
+        (planeo(el(28), "Uber", True), "«True» no sirve como presupuesto"),
+        (planeo(el(28), "Casa", 10 ** 11), "«100000000000» no sirve como presupuesto"),
+        (planeo(el(28), "Loro", categoria="Loros"), "no conozco la categoría «Loros»"),
+        (planeo(el(28), "Gato", categoria=None), "no tiene categoría"),
+        (planeo(None, "Total", 900000, None), "no tiene fecha; no tiene categoría"),
+        (planeo(el(28), "DROGUERIA "), "repite la fecha y el concepto de la fila 10")]
+    leido = lee(planeo(el(28), "Droguería"), None, *(fila for fila, _ in raras), planeo(el(28), "Citología"))
+    revisar([(f["fila"], f["problema"]) for f in leido["sin_entender"]]
+            == list(enumerate((problema for _, problema in raras), start=12)),
+            "de cada fila que no entiende dice cuál es y por qué: una categoría desconocida no cae en «otros»")
+    revisar([g["concepto"] for g in leido["gastos"]] == ["Droguería", "Citología"], "y las demás filas sí sirven")
+
+    medios = {"Crédito": "tarjeta", "TARJETA": "tarjeta", "Tarjeta de crédito": "tarjeta", "tc": "tarjeta",
+              "Débito ": "debito", "Tarjeta débito": "debito", "Nequi": "debito", "Efectivo": "efectivo", None: None,
+              "Bono": None}
+    leido = lee(*(planeo(el(28), f"Cosa {i}", medio=medio) for i, medio in enumerate(medios)))
+    revisar([g["medio_pago"] for g in leido["gastos"]] == list(medios.values())
+            and leido["avisos"] == [{"fila": 19, "problema": "no conozco el medio de pago «Bono»"}],
+            "reconoce los medios de pago; si no conoce uno lo dice, pero el gasto sirve")
+    conceptos = {"Mercado (SEMANA) ": True, "x" * 95 + " y más (semana)": True, "Semana Santa": False,
+                 "Mercado (semana 2)": False, "Paseo (fin de semana)": False, "Mercado (semana) con Ana": False}
+    leido = lee(*(planeo(el(28), concepto) for concepto in conceptos))
+    revisar([g["semanal"] for g in leido["gastos"]] == list(conceptos.values()), "semanal es lo que termina en «(semana)»")
+    raro = lee(planeo(el(28), "=1+1 <b>" + "x" * 5000, nota="=" + "y" * 5000))["gastos"][0]
+    revisar(raro["concepto"].startswith("=1+1 <b>xx") and (len(raro["concepto"]), len(raro["nota"])) == (100, 200),
+            "un texto larguísimo se recorta, y uno que empieza por «=» es solo texto")
+
+    mil = [planeo(el(28), f"Cosa {i}") for i in range(1000)]
+    de_20_mb = por_dentro(excel(), "xl/theme/theme1.xml", lambda _: b" " * (20 * 1024 * 1024))
+    for contenido, esperado, que in [
+            (excel(hoja="Enero"), "no tiene la hoja «Control»", "sin la hoja «Control»"),
+            (excel(columnas=COLUMNAS[:-1]), "Ahí no encontré: Nota.", "sin una columna"),
+            (excel(fila_titulos=10), "los títulos van en la fila 9", "con los títulos en otra fila"),
+            (excel(*mil, planeo(el(28), "Una más")), "más de 1.000 gastos", "con 1.001 gastos"),
+            (excel(*[planeo(None, "Cine")] * 1001), "más de 1.000 gastos", "con 1.001 filas que no se entienden"),
+            (de_20_mb, "pesa mucho", "de más de 20 MB por dentro")]:
+        revisar(esperado in por_que(contenido), f"un Excel {que}: dice qué pasa")
+    revisar(len(lee(*mil)["gastos"]) == 1000, "1.000 sí caben")
+
+
+async def prueba_excel_malo():
+    """El archivo se abre en otro proceso, con límites: uno dañado o hecho con mala intención no tumba el bot."""
+    normal = excel(planeo(el(28), "Droguería"))
+    antes = sorted(os.listdir(TMP))
+    with patch.object(subprocess, "run", wraps=subprocess.run) as proceso:
+        revisar(plan_excel.leer(normal) == plan_excel.interpretar(normal) and sorted(os.listdir(TMP)) == antes,
+                "lo lee en otro proceso, y no guarda el archivo")
+    como = proceso.call_args.kwargs
+    revisar(set(como["env"]) == {"SYSTEMROOT"} and como["stderr"] == subprocess.DEVNULL,
+            "ese proceso no recibe las claves del bot, y lo que escriba como error no le llega")
+
+    def no_abre(contenido):
+        return por_que(contenido, plan_excel.leer) == plan_excel.NO_ABRE
+    danado = por_dentro(normal, "xl/worksheets/sheet2.xml", lambda x: x.replace(b">50000<", b">el secreto de Ana<"))
+    with TestLog("plan_excel") as log:
+        for contenido, que in [(b"", "vacío"), (b"hola" * 1000, "que no es un Excel"), (normal[:2000], "cortado"),
+                               (danado, "dañado")]:
+            revisar(no_abre(contenido), f"un archivo {que}: lo dice")
+        revisar("ValueError" in log.texto and "secreto" not in log.texto, "el registro dice qué falló, sin los textos del Excel")
+        with patch.object(plan_excel, "MAX_SEGUNDOS", 0.001):
+            revisar(no_abre(normal), "tiene un tope de tiempo")
+        with patch.object(plan_excel, "ESTE_ARCHIVO", os.devnull):
+            revisar(no_abre(normal), "si el otro proceso se muere sin contestar, también lo dice")
+        with patch.object(subprocess, "run") as proceso:
+            pesado = por_que(normal + b"\0" * 1024 * 1024, plan_excel.leer)
+        revisar(pesado == plan_excel.PESA_MUCHO and not proceso.called, "si pesa más de 1 MB, ni lo abre")
+        if sys.platform != "linux":  # en los demás no hay cómo ponerle un tope a la memoria
+            return
+        letras = b'<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts>' + b"<font/>" * 2_700_000
+        bomba = por_dentro(normal, "xl/styles.xml", lambda _: letras + b"</fonts></styleSheet>")
+        revisar(len(bomba) < 100_000 and no_abre(bomba), "uno de menos de 100 KB que gasta 2 GB al abrirse se corta, y el bot sigue")
+        with patch.object(plan_excel, "MAX_MEMORIA", 1):
+            revisar(no_abre(normal), "el tope de memoria es el que se le pide")
+    codigo = ("import mmap, plan_excel; librerias = mmap.mmap(-1, 300 * 2 ** 20)\n"  # ya usa 300 MB
+              "plan_excel._limitar_memoria(64 * 2 ** 20); print(len(bytearray(16 * 2 ** 20)))")
+    salida = subprocess.run([sys.executable, "-c", codigo], cwd=RAIZ, stdout=subprocess.PIPE).stdout
+    revisar(int(salida or 0) == 16 * 2 ** 20, "y cuenta desde lo que Python ya usa: una librería pesada no se lo gasta")
+
+
+async def prueba_importar_plan():
+    base_nueva()
+    db.fijar_tope(ADMIN, "2027-01", "comida", 400000)
+    antes = todo_lo_de(ADMIN)
+    with dia(2026, 12, 18):
+        r = await manda_archivo(excel(
+            planeo(el(20), "Mercado (semana)", 20000, "Comida esencial", "Débito"),
+            planeo(el(27), "Mercado (semana)", 30000, "Comida esencial", "Débito"),  # suman 50 mil: el tope exacto
+            planeo(el(28), "Droguería", 60000, "Salud", "Crédito", "La de la esquina"),
+            planeo(None, "Cine", 40000, "Salidas"),
+            planeo(el(9, 1), "Mercado (semana)", 480000, "Comida esencial"),
+            planeo(el(15, 1), "Regalo", 80000, "Regalos", "Bono")))
+        revisar(r.text == "📥 Leí 5 gastos · $670.000 · del 20 dic al 15 ene\n"
+                          "🔁 3 semanales · 🆕 5 nuevos\n"
+                          "⚠️ No entendí la fila 13: no tiene fecha\n"
+                          "💳 Fila 15: no conozco el medio de pago «Bono». Queda sin medio de pago\n"
+                          "🎯 Comida y mercado, enero: el plan suma $480.000 y el tope es $400.000",
+                "el resumen dice cuánto suma, lo que no entendió y dónde se pasa del tope")
+        revisar(list(botones(r)[0]) == ["✅ Guardar", "❌ Cancelar"] and r.kw["parse_mode"] == "HTML"
+                and todo_lo_de(ADMIN) == antes, "mientras no confirme, no se guarda nada")
+        revisar(await toca_plan(r) == "Listo, guardé tu plan" and r.text.startswith("📥 Leí 5 gastos")
+                and r.text.endswith("✅ Guardado. Míralo con /plan") and not r.kw["reply_markup"],
+                "al tocar «Guardar» lo guarda, y debajo del resumen lo dice")
+        revisar(en_el_plan() == {
+            ("2026-12-20", "Mercado (semana)"): 20000, ("2026-12-27", "Mercado (semana)"): 30000,
+            ("2026-12-28", "Droguería"): 60000, ("2027-01-09", "Mercado (semana)"): 480000,
+            ("2027-01-15", "Regalo"): 80000}, "queda todo lo que entendió")
+        drogueria = next(p for p in db.plan(ADMIN) if p["concepto"] == "Droguería")
+        revisar([drogueria[c] for c in ("medio_pago", "categoria", "nota", "semanal", "van", "hecho")]
+                == ["tarjeta", "salud", "La de la esquina", 0, 0, 0], "con su medio de pago, su categoría y su nota")
+        despues = todo_lo_de(ADMIN)
+        revisar(despues | {"plan": []} == antes, "importar no cambia los topes ni los gastos")
+        r = await manda_archivo(excel(planeo(datetime.date(2062, 1, 5), "Cine")))
+        revisar("del 5 ene 2062 al 5 ene 2062" in r.text, "una fecha lejana lleva el año: puede estar mal escrita")
+
+
+async def prueba_plan_y_topes():
+    """El resumen avisa si el plan se pasa de un tope, y nunca los cambia."""
+    base_nueva()
+    db.fijar_tope(ADMIN, "2027-01", "comida", 400000)
+    db.fijar_tope(ADMIN, "2027-01", "uber", 5000)
+    antes = todo_lo_de(ADMIN), db.hecho(f"mes:2027-02:{ADMIN}")
+    with dia(2026, 12, 18):
+        r = await manda_archivo(excel(
+            planeo(el(5, 2), "Mercado", 400000, "Comida"), planeo(el(6, 2), "Cena", 1, "Comida"),
+            planeo(el(7, 2), "Cine", 10 ** 6, "Salidas")))
+        revisar("🎯 Comida y mercado, febrero: el plan suma $400.001 y el tope es $400.000" in r.text
+                and r.text.count("🎯") == 1 and (todo_lo_de(ADMIN), db.hecho(f"mes:2027-02:{ADMIN}")) == antes,
+                "un mes que no ha empezado se compara con los topes que va a heredar, sin crearlos")
+        r = await manda_archivo(excel(planeo(el(5, 2), "Mercado", 400000.4, "Comida")))
+        revisar("🎯" not in r.text, "unos centavos de más no son una alarma")
+        cena, bus = planeo(el(31), "Cena", 450000, "Comida"), planeo(el(5, 1), "Bus", 9000, "Uber")
+        await importa(cena, bus)
+        with db.conectar() as con:  # en el bot, la cena se movió para enero
+            con.execute("UPDATE plan SET fecha_bot = '2027-01-02' WHERE concepto = 'Cena'")
+        r = await manda_archivo(excel(cena))
+        revisar("🎯 Comida y mercado, enero: el plan suma $450.000 y el tope es $400.000" in r.text and r.text.count("🎯") == 1,
+                "lo que ya estaba también suma, en el mes para el que lo moviste; y lo que sale del plan, no")
+        with db.conectar() as con:
+            con.execute("UPDATE plan SET cierre = 'descartado' WHERE concepto = 'Cena'")
+        revisar("🎯" not in (await manda_archivo(excel(cena))).text, "lo que no vas a hacer no suma")
+
+
+async def prueba_importar_otra_vez():
+    base_nueva()
+    primera, segunda = (planeo(el(d), "Mercado (semana)", 20000, "Comida esencial") for d in (13, 20))
+    filas = [primera, segunda, planeo(el(28), "Droguería", 60000), planeo(el(29), "Cine", 40000, "Salidas"),
+             planeo(el(30), "Uber", 15000, "Uber"), planeo(el(31), "Cena", 90000, "Salidas", nota="Con Ana")]
+    with dia(2026, 12, 18):
+        r = await importa(*filas)
+        revisar("Qué cambia" not in r.text, "la primera vez no muestra uno por uno los nuevos")
+        numero = {(p["fecha"], p["concepto"]): p["id"] for p in db.plan(ADMIN)}
+        antes = todo_lo_de(ADMIN)
+        r = await manda_archivo(excel(*filas))
+        revisar("no hay nada que guardar" in r.text and "nuevo" not in r.text and not r.kw["reply_markup"]
+                and todo_lo_de(ADMIN) == antes, "el mismo Excel otra vez no cambia ni repite nada")
+
+        with db.conectar() as con:  # una compra unida al cine y otra a la cena; y la droguería, corregida en el bot
+            for cual in (("2026-12-29", "Cine"), ("2026-12-31", "Cena")):
+                con.execute("""INSERT INTO transacciones (fecha, tipo, subtipo, monto, usuario_id, plan_id)
+                               VALUES ('2026-12-18', 'gasto', 'salidas', 1000, ?, ?)""", (ADMIN, numero[cual]))
+            con.execute("""UPDATE plan SET fecha_bot = '2027-01-03', medio_bot = 'efectivo', cierre = 'descartado'
+                           WHERE concepto = 'Droguería'""")
+        compras = db.ultimos(ADMIN, 99)
+        r = await manda_archivo(excel(
+            primera, segunda | {"Concepto": "mercado (Semana)"}, planeo(el(28), "Drogueria", 70000, "Otros", "Débito"),
+            planeo(el(31), "Cena", 95000, "Salidas"), planeo(el(31), "Taxi", 15000, "Uber")))
+        revisar(r.text == "📥 Leí 5 gastos · $220.000 · del 13 dic al 31 dic\n"
+                          "🔁 2 semanales · 🆕 1 nuevo · ✏️ 3 cambian · 🗑️ 1 sale del plan\n\n"
+                          "<b>Qué cambia</b>\n"
+                          "🆕 31 dic · Taxi · $15.000\n"
+                          "✏️ 20 dic · mercado (Semana) · $20.000 (cambia el concepto)\n"
+                          "✏️ 28 dic · Drogueria · $70.000 (antes $60.000, cambia el concepto, cambia la categoría, "
+                          "cambia el medio de pago)\n"
+                          "✏️ 31 dic · Cena · $95.000 (antes $90.000, cambia la nota)\n"
+                          "🗑️ 30 dic · Uber · $15.000\n"
+                          "🔗 29 dic · Cine · $40.000: no está en el Excel, pero se queda porque ya tiene compras",
+                "si cambió, muestra qué entra, qué cambia, qué sale y qué se queda")
+        await toca_plan(r)
+        plan = {p["concepto"]: p for p in db.plan(ADMIN)}
+        revisar({c: p["id"] for c, p in plan.items() if c != "Taxi"} == dict(zip(
+            ("Mercado (semana)", "mercado (Semana)", "Drogueria", "Cine", "Cena"),
+            (numero[c] for c in numero if c[1] != "Uber"), strict=True)),
+                "reconoce cada gasto por su fecha y su concepto, con o sin tildes: conserva su número")
+        revisar(db.ultimos(ADMIN, 99) == compras and plan["Cine"]["compras"] == plan["Cena"]["compras"] == 1,
+                "lo que ya tenía compras sigue unido, aunque lo quites del Excel")
+        revisar([plan["Drogueria"][c] for c in ("fecha", "medio_pago", "cierre", "presupuesto", "categoria")]
+                == ["2027-01-03", "efectivo", "descartado", 70000, "otros"],
+                "lo que corregiste en el bot manda sobre el Excel, y lo demás sí se actualiza")
+
+        r = await importa(planeo(el(31), "Cena", 95000, "Salidas"))
+        revisar("🗑️ 4 salen del plan" in r.text and set(en_el_plan()) == {("2026-12-29", "Cine"), ("2026-12-31", "Cena")},
+                "si lo único que hiciste fue quitar cosas, también se puede guardar")
+        with db.conectar() as con:
+            con.execute("DELETE FROM transacciones")
+        r = await manda_archivo(excel(*(planeo(el(d, 1), "Viaje", 300000, "Viajes") for d in range(1, 7))))
+        revisar("🆕 6 nuevos · 🗑️ 2 salen del plan" in r.text and r.text.count("🗑️") == 3 and r.text.count("🆕") == 6
+                and "… y 1 más" in r.text, "si el Excel es otro, muestra lo que entra y todo lo que sale")
+
+
+async def prueba_filas_sin_entender():
+    """Al importar otra vez, una fila que no se entiende deja quieto lo que ya estaba."""
+    base_nueva()
+    mercado, taxi, cine = planeo(el(20), "Mercado", categoria="Comida"), planeo(el(31), "Taxi"), planeo(el(29), "Cine")
+    with dia(2026, 12, 18):
+        await importa(mercado, taxi, cine)
+        with db.conectar() as con:
+            con.execute("""INSERT INTO transacciones (fecha, tipo, subtipo, monto, usuario_id, plan_id)
+                           SELECT '2026-12-18', 'gasto', 'salidas', 1000, usuario_id, id FROM plan WHERE concepto = 'Cine'""")
+        malas = [mercado | {"Categoría": "Mercadito"}, taxi | {"Presupuesto": "?"}]
+        r = await manda_archivo(excel(*malas, cine))
+        revisar(all(f"No entendí la fila {n}" in r.text for n in (10, 11)) and "no hay nada que guardar" in r.text,
+                "no aparece como si la hubieras quitado")
+        r = await importa(*malas, planeo(el(30), "Bus"))
+        revisar(r.text.count("🔗") == 1 and "Cine · $50.000: no está en el Excel" in r.text and "🗑️" not in r.text
+                and [c for _, c in en_el_plan()] == ["Mercado", "Cine", "Bus", "Taxi"], "y al guardar tampoco sale")
+        antes = todo_lo_de(ADMIN)
+        for cuantas, sobran in ((5, 0), (8, 3)):
+            r = await manda_archivo(excel(*[planeo(None, "Cosa")] * cuantas))
+            revisar("No encontré gastos" in r.text and r.text.count("No entendí la fila") == 5
+                    and r.text.count("… y") == r.text.count(f"… y {sobran} más") == bool(sobran)
+                    and not r.kw["reply_markup"] and todo_lo_de(ADMIN) == antes,
+                    f"con {cuantas} filas malas y ninguna buena no se puede guardar: dejaría el plan vacío")
+
+
+async def prueba_cada_cambio_del_plan():
+    """Un solo dato distinto en el Excel también se nota, y se guarda."""
+    base_nueva()
+    largo = "x" * 95  # el concepto se recorta a 100 letras: así puede cambiar si es semanal, y el concepto no
+    antes = planeo(el(28), f"{largo} (semilla)", 50000, "Salud", "Crédito", "La de la esquina")
+    casos = [("presupuesto", "Presupuesto", 51000, 51000, "antes $50.000"),
+             ("categoria", "Categoría", "Otros", "otros", "cambia la categoría"),
+             ("medio_pago", "Medio de pago", None, None, "cambia el medio de pago"),
+             ("nota", "Nota", None, None, "cambia la nota"),
+             ("concepto", "Concepto", f"{largo.upper()} (semilla)", f"{largo.upper()} (sem", "cambia el concepto"),
+             ("semanal", "Concepto", f"{largo} (semana)", 1, "cambia si es semanal")]
+    with dia(2026, 12, 18):
+        for campo, titulo, valor, guardado, lo_dice in casos:
+            await importa(antes)
+            r = await importa(antes | {titulo: valor})
+            quedo = db.plan(ADMIN)
+            revisar(f"({lo_dice})" in r.text and len(quedo) == 1 and quedo[0][campo] == guardado, f"cambia solo {campo}")
+        await importa(planeo(el(28), "Cine"), planeo(el(29), "Cine"))
+        r = await importa(planeo(el(28), "Cine"), planeo(el(29), "Cine", 70000))
+        revisar("29 dic · Cine · $70.000 (antes $50.000)" in r.text
+                and en_el_plan() == {("2026-12-28", "Cine"): 50000, ("2026-12-29", "Cine"): 70000},
+                "si el concepto se repite en otra fecha, cambia solo ese")
+
+
+async def prueba_confirmar_plan():
+    """Solo se guarda lo que confirma esa persona, y una sola vez."""
+    base_nueva()
+    drogueria, cine = excel(planeo(el(28), "Droguería")), excel(planeo(el(29), "Cine"))
+    ya_no = "Ese resumen ya no sirve. Mándame el Excel otra vez."
+    with dia(2026, 12, 18):
+        r = await manda_archivo(drogueria)
+        guardar = toca_boton(r)
+        revisar(await toca_plan(r, "❌ Cancelar") is None and r.text == "❌ Cancelado: no guardé nada."
+                and not r.kw["reply_markup"] and await responde_plan(guardar) == ya_no and not db.plan(ADMIN),
+                "cancelar no guarda nada, y después ya no se puede guardar")
+        r = await manda_archivo(drogueria)
+        with patch.object(bot, "POR_CONFIRMAR", {}):  # así queda después de reiniciar
+            revisar(await toca_plan(r) == ya_no and not db.plan(ADMIN), "si el bot se reinicia antes, tampoco")
+        nuevo = await manda_archivo(cine)
+        revisar(await toca_plan(r) == ya_no and not db.plan(ADMIN), "un resumen viejo no guarda el Excel que llegó después")
+        revisar(await toca_plan(nuevo, uid=ANA) == ya_no and not db.plan(ADMIN) and not db.plan(ANA),
+                "otra persona no puede guardarlo, ni para ella ni para su dueño")
+        for datos in ("plan", "plan:si", "plan:::", "plan:si:x"):
+            revisar(await responde_plan(toca(datos)) == ya_no and not db.plan(ADMIN), f"un botón raro ({datos}) no guarda")
+
+        with patch.object(db, "guardar_plan", side_effect=sqlite3.OperationalError("disk full")), TestLog("bot"):
+            aviso = await toca_plan(nuevo)
+        revisar("No pude guardar" in aviso and nuevo.kw["reply_markup"], "si la base falla, lo dice y deja los botones")
+        toques = [toca_boton(nuevo), toca_boton(nuevo)]  # los dos llegan antes de que el mensaje cambie
+        with patch.object(db, "guardar_plan", wraps=db.guardar_plan) as guardar:
+            avisado = [await responde_plan(toque) for toque in toques]
+        revisar(avisado == ["Listo, guardé tu plan", "Tu plan ya quedó guardado."] and guardar.call_count == 1
+                and list(en_el_plan()) == [("2026-12-29", "Cine")],
+                "después se puede tocar otra vez, y un doble toque guarda una sola")
+
+        db.registrar_pendiente(LAURA, "Laura")
+        db.cambiar_estado(LAURA, "activo")
+        r = await manda_archivo(drogueria, LAURA)
+        db.cambiar_estado(LAURA, "rechazado")
+        revisar(await toca_plan(r, uid=LAURA) is None and not db.plan(LAURA), "a quien ya no tiene acceso no se le guarda")
+        b, c = toca_boton(await manda_archivo(drogueria, ANA), ANA), contexto()
+        b.callback_query.message = SimpleNamespace()  # así llega un mensaje muy viejo: sin su texto
+        b.callback_query.edit_message_text = AsyncMock(side_effect=TimedOut("lento"))
+        await bot.responder_plan(b, c)
+        revisar(db.plan(ANA) and "✅ Guardado" in avisos(c)[0], "si no se puede cambiar el resumen, lo dice en otro mensaje")
+
+
+async def prueba_archivos():
+    """Quién puede mandar un archivo, cuál se baja y qué pasa si algo falla."""
+    base_nueva()
+    normal = excel(planeo(el(28), "Droguería"))
+    pesado = normal + b"\0" * (1024 * 1024 + 1 - len(normal))
+    for contenido, nombre, esperado in [
+            (normal, "extracto.pdf", "«Control»"), (normal, "plan.xls", ".xlsx"), (normal, "plan.xlsm", ".xlsx"),
+            (normal, None, ".xlsx"), (pesado, "plan.xlsx", "hasta 1 MB")]:
+        c = contexto()
+        r = await manda_archivo(contenido, nombre=nombre, c=c)
+        revisar(esperado in r.text and not c.bot.get_file.called,
+                f"{nombre or 'un archivo sin nombre'}, de {len(contenido)} bytes: dice qué recibe, sin bajarlo")
+    r = await manda_archivo(normal, nombre="PLAN DE GASTOS.XLSX")
+    revisar("Leí 1 gasto ·" in r.text, "pero .XLSX en mayúsculas sí")
+    db.registrar_pendiente(LAURA, "Laura")
+    c = contexto()
+    r = await manda_archivo(normal, LAURA, c=c)
+    db.cambiar_estado(LAURA, "rechazado")
+    revisar("sigue pendiente" in r.text and await manda_archivo(normal, LAURA, c=c) is None and not c.bot.get_file.called,
+            "a quien no tiene acceso no se le lee ningún archivo")
+
+    c = contexto()
+    c.bot.get_file = AsyncMock(side_effect=TimedOut("lento"))
+    with TestLog("bot"):
+        r = await manda_archivo(normal, c=c)
+    revisar("No pude leer ese Excel" in r.text and not bot.UN_EXCEL.locked(),
+            "si no se puede bajar, lo dice y queda listo para el siguiente")
+    r = await manda_archivo(b"hola", leer=plan_excel.leer)
+    revisar(r.text == f"❌ {plan_excel.NO_ABRE}", "si no es un Excel, dice qué hacer")
+
+    def raro(d, i, **cambios):
+        return planeo(el(d), f"<b>&{i}" + "&" * 95, **cambios)
+    with dia(2026, 12, 18):
+        r = await manda_archivo(excel(*(raro(28, i, categoria="<i>" if i % 2 else "Salud", medio="<u>") for i in range(300))))
+        revisar("<i>" not in r.text and "<u>" not in r.text and "«&lt;i&gt;»" in r.text and "«&lt;u&gt;»" in r.text
+                and r.text.count("… y 145 más") == 2, "lo que parece HTML sale como texto, y las listas largas se recortan")
+        await importa(*(raro(28, i) for i in range(12)))
+        r = await manda_archivo(excel(*(raro(28 + i // 12, i, categoria="Regalos") for i in range(6, 40))))
+        revisar("&lt;b&gt;&amp;6" in r.text and "<b>&6" not in r.text and len(r.text) <= bot.MAX_MENSAJE + 1
+                and r.text.endswith("…"), "un resumen que no cabe en un mensaje se corta por renglones")
+
+    u, c = escribe(None), contexto()
+    u.message.document = SimpleNamespace(file_id="abc", file_name="plan.xlsx", file_size=None)  # puede venir sin el tamaño
+    c.bot.get_file.return_value = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(normal)))
+    original = u.message.reply_text
+
+    async def reply_text(texto, **kw):
+        enviado = await original(texto, **kw)
+        enviado.edit_text = AsyncMock(side_effect=[BadRequest("Can't parse entities"), None])
+        return enviado
+    u.message.reply_text = reply_text
+    with patch.object(plan_excel, "leer", plan_excel.interpretar), TestLog("bot"):
+        await bot.recibir_plan(u, c)
+    corto = u.message.enviados[0].edit_text.await_args
+    revisar("Leí 1 gasto, pero" in corto.args[0] and corto.kwargs["reply_markup"],
+            "si el resumen no sale, lo dice y deja los botones")
+
+
+async def prueba_ver_plan():
+    base_nueva()
+    with dia(2026, 12, 18):
+        texto = await comando(bot.ver_plan)
+        revisar("Todavía no tienes un plan" in texto and all(t in texto for t in (*plan_excel.TITULOS, "Control", "fila 9")),
+                "sin un plan, /plan explica cómo empezar")
+        await importa(planeo(el(28), "Droguería <3", 60000), planeo(el(20), "Mercado (semana)", 20000, "Comida"),
+                      planeo(el(5, 1), "Regalo", 80000, "Regalos"),
+                      planeo(datetime.date(2028, 2, 29), "Viaje", 10 ** 6, "Viajes"))
+        numero = {p["concepto"]: p["id"] for p in db.plan(ADMIN)}
+        revisar(await comando(bot.ver_plan) == (
+            "📋 <b>Tu plan de diciembre de 2026</b>\n"
+            "2 pendientes · $80.000\n\n"
+            f"{numero['Mercado (semana)']} · 20 dic · Mercado (semana) · $20.000\n"
+            f"{numero['Droguería <3']} · 28 dic · Droguería &lt;3 · $60.000\n\n"
+            "Otros meses: /plan 1 2027 · /plan 2 2028"), "/plan muestra lo pendiente del mes, por fecha y con su número")
+        revisar("1 pendiente · $80.000" in await comando(bot.ver_plan, "1"), "en diciembre, /plan 1 es el enero que viene")
+        revisar("febrero de 2027" in await comando(bot.ver_plan, "2")
+                and "29 feb 2028 · Viaje" in await comando(bot.ver_plan, "2 2028"), "y para uno más lejano se escribe el año")
+        for malo in ("enero", "13", "0"):
+            revisar("Usa un número de mes" in await comando(bot.ver_plan, malo), f"/plan {malo}: lo explica")
+        revisar("Todavía no tienes un plan" in await comando(bot.ver_plan, uid=ANA), "nadie ve el plan de otro")
+        with db.conectar() as con:
+            con.execute("UPDATE plan SET cierre = 'descartado' WHERE concepto = 'Mercado (semana)'")
+            con.execute("""INSERT INTO transacciones (fecha, tipo, subtipo, monto, usuario_id, plan_id)
+                           VALUES ('2026-12-18', 'gasto', 'salud', 60000, ?, ?)""", (ADMIN, numero["Droguería <3"]))
+        texto = await comando(bot.ver_plan)
+        revisar("No tienes nada pendiente" in texto and "/plan 1 2027" in texto, "lo que ya está hecho no sale")
+
+        for hoy, meses in ((el(18), {"1": "2027-01", "6": "2027-06", "7": "2026-07", "11": "2026-11", "12": "2026-12"}),
+                           (el(18, 1), {"12": "2026-12", "8": "2026-08", "7": "2027-07", "1": "2027-01"})):
+            revisar({m: bot.leer_mes([m], hoy, cercano=True) for m in meses} == meses,
+                    f"desde {hoy}, un mes sin año es el más cercano, para atrás o para adelante")
+        await importa(*(planeo(datetime.date(2027 + i // 12, i % 12 + 1, 1), "Arriendo") for i in range(14)), uid=ANA)
+        revisar(re.findall(r"/plan (\d+ \d+)", await comando(bot.ver_plan, uid=ANA))
+                == [f"{m} 2027" for m in range(3, 13)] + ["1 2028", "2 2028"], "muestra máximo 12 meses más, los últimos")
+        await importa(*(planeo(el(28), f"Cosa {i} " + "&" * 90) for i in range(130)), uid=ANA)
+        u = escribe("/plan", ANA)
+        await bot.ver_plan(u, contexto())
+        partes = [e.text for e in u.message.enviados]
+        revisar(len(partes) > 1 and sum(p.count("Cosa") for p in partes) == 100 and "… y 30 más" in partes[-1]
+                and "130 pendientes" in partes[0], "un mes con muchas cosas sale en varios mensajes, hasta 100")
+    with dia(2026, 12, 31, 23, 58):
+        tarde = escribe("/plan")
+    with dia(2027, 1, 1, 0, 5):
+        await bot.ver_plan(tarde, contexto())
+    revisar("diciembre de 2026" in tarde.message.enviados[0].text, "un /plan del 31 es de diciembre, aunque se lea en enero")
+
+
+async def prueba_hecho_del_plan():
+    """Cuándo queda hecho algo planeado. La fase 4 va a unir los gastos; aquí se unen a mano, en la base."""
+    base_nueva()
+
+    def queda(*compras, de=ADMIN, tipo="gasto", **cambios):
+        """Planea algo de 50 mil, le une esas compras y dice (si queda hecho, cuánto va)."""
+        fila = {"usuario_id": ADMIN, "fecha": "2099-01-01", "concepto": f"Cosa {next(_numero)}", "presupuesto": 50000,
+                "categoria": "comida", **cambios}
+        with db.conectar() as con:
+            plan_id = con.execute(f"INSERT INTO plan ({', '.join(fila)}) VALUES ({', '.join('?' * len(fila))})",
+                                  tuple(fila.values())).lastrowid
+            con.executemany("""INSERT INTO transacciones (fecha, tipo, subtipo, monto, usuario_id, plan_id)
+                               VALUES ('2026-12-18', ?, 'comida', ?, ?, ?)""", [(tipo, monto, de, plan_id) for monto in compras])
+            return tuple(con.execute("SELECT hecho, van FROM plan_detalle WHERE id = ?", (plan_id,)).fetchone())
+    revisar([queda(), queda(20000), queda(20000, 30000)] == [(0, 0), (0, 20000), (1, 50000)],
+            "queda hecho cuando las compras llegan a lo planeado")
+    revisar([queda(20000, cierre="completo"), queda(cierre="completo")] == [(1, 20000), (0, 0)],
+            "o si dices que está completo; pero si borras la compra, vuelve a quedar pendiente")
+    revisar(queda(cierre="descartado") == (1, 0), "o si no lo vas a hacer")
+    ya, falta = {"semanal": 1, "fecha": "2020-01-01"}, {"semanal": 1, "fecha": "2099-01-01"}
+    revisar([queda(20000, **ya), queda(**ya), queda(20000, **falta), queda(20000, fecha="2020-01-01")]
+            == [(1, 20000), (0, 0), (0, 20000), (0, 20000)], "un semanal también, al pasar sus 7 días con alguna compra")
+    revisar(queda(20000, **ya, fecha_bot="2099-01-01") == (0, 20000), "y si lo moviste, cuentan desde la fecha nueva")
+    revisar([queda(50000, de=ANA), queda(50000, tipo="ingreso")] == [(0, 0)] * 2,
+            "las compras de otra persona y los ingresos no cuentan")
+
+    queda(20000, semanal=1, fecha="2026-12-21")
+    cierra = []
+    with db.conectar() as con:  # la misma vista, con otra hora en vez de 'now'
+        vista = con.execute("SELECT sql FROM sqlite_master WHERE name = 'plan_detalle'").fetchone()[0]
+        for ahora in ("2026-12-28 04:59:59", "2026-12-28 05:00:00"):  # en Colombia son cinco horas menos
+            con.execute("DROP VIEW IF EXISTS ese_dia")
+            con.execute(vista.replace("plan_detalle", "ese_dia").replace("'now'", f"'{ahora}'"))
+            cierra.append(con.execute("SELECT hecho FROM ese_dia WHERE fecha = '2026-12-21'").fetchone()[0])
+    revisar(cierra == [0, 1], "la semana del 21 termina el 27 a medianoche, hora de Colombia")
+
+
+class TelegramFalso:
+    """Un Telegram de mentira para la librería de verdad: contesta cada llamada y anota lo que mandó el bot."""
+
+    def __init__(self, archivo):
+        self.archivo, self.enviado = archivo, []
+
+    async def do_request(self, url, method, request_data=None, *args, **kwargs):
+        if "/file/bot" in url:
+            return 200, self.archivo
+        metodo, datos = url.rsplit("/", 1)[-1], request_data.parameters if request_data else {}
+        resultado = True
+        if metodo == "getMe":
+            resultado = {"id": 1, "is_bot": True, "first_name": "Bot", "username": "bot"}
+        elif metodo == "getFile":
+            resultado = {"file_id": "abc", "file_unique_id": "abc", "file_path": "documents/plan.xlsx"}
+        elif metodo in ("sendMessage", "editMessageText"):
+            self.enviado.append((datos["chat_id"], datos["text"]))
+            resultado = self.mensaje(datos["chat_id"], datos.get("message_id", next(_numero)), text=datos["text"])
+        return 200, json.dumps({"ok": True, "result": resultado}).encode()
+
+    @staticmethod
+    def mensaje(uid, numero, **contenido):
+        return {"message_id": numero, "date": 1797606000, "chat": {"id": uid, "type": "private"},
+                "from": {"id": uid, "is_bot": False, "first_name": "Alguien"}, **contenido}
+
+
+async def prueba_plan_de_punta_a_punta():
+    """Con la librería de Telegram de verdad: llega el Excel y, mientras se lee, el bot les contesta a los demás."""
+    aplicaciones, contenido = [], excel(planeo(el(28), "Droguería"))
+    os.environ["DB_PATH"] = os.path.join(TMP, f"base_{next(_numero)}.db")
+    with patch("telegram.ext.Application.run_polling", lambda app, **_: aplicaciones.append(app)), patch("logging.basicConfig"):
+        bot.main()
+    db.registrar_pendiente(ANA, "Ana")
+    db.cambiar_estado(ANA, "activo")
+    app, telegram = aplicaciones[0], TelegramFalso(contenido)
+    leyendo, siga, leer = threading.Event(), threading.Event(), plan_excel.leer
+
+    def leer_despacio(datos):
+        leyendo.set()
+        siga.wait(20)
+        return leer(datos)
+
+    async def llega(**que):
+        await app.process_update(Update.de_json({"update_id": next(_numero), **que}, app.bot))
+
+    async def hasta(que_pase):
+        async with asyncio.timeout(30):  # si nunca pasa, la prueba falla en vez de quedarse esperando
+            while not que_pase():
+                await asyncio.sleep(0.01)
+    documento = {"file_id": "abc", "file_unique_id": "abc", "file_name": "plan.xlsx", "file_size": len(contenido)}
+    orden = {"text": "/plan", "entities": [{"type": "bot_command", "offset": 0, "length": 5}]}
+    with patch.object(HTTPXRequest, "do_request", lambda self, *a, **kw: telegram.do_request(*a, **kw)), dia(2026, 12, 18):
+        await app.initialize()
+        await app.start()
+        with patch.object(plan_excel, "leer", leer_despacio):
+            await llega(message=telegram.mensaje(ADMIN, 77, document=documento))
+            await hasta(leyendo.is_set)
+            await llega(message=telegram.mensaje(ANA, 78, **orden))
+            await llega(message=telegram.mensaje(ANA, 79, document=documento))
+            await hasta(lambda: len(telegram.enviado) == 3)
+            siga.set()
+            await hasta(lambda: len(telegram.enviado) == 4)
+        a_quien, textos = zip(*telegram.enviado, strict=True)
+        revisar(a_quien == (ADMIN, ANA, ANA, ADMIN) and "Leyendo" in textos[0] and "Todavía no tienes un plan" in textos[1]
+                and textos[3].startswith("📥 Leí 1 gasto · $50.000"), "mientras lee un Excel, el bot les contesta a los demás")
+        revisar("Estoy leyendo otro Excel" in textos[2], "y si le mandan otro, pide esperar un momento")
+        resumen = telegram.mensaje(ADMIN, 80, text=textos[3])
+        await llega(callback_query={"id": "1", "from": resumen["from"], "chat_instance": "1", "data": "plan:si:77",
+                                    "message": resumen})
+        revisar(list(en_el_plan()) == [("2026-12-28", "Droguería")] and "✅ Guardado" in telegram.enviado[-1][1],
+                "y al tocar «Guardar» queda el plan")
+        await app.stop()
+        await app.shutdown()
 
 
 async def prueba_consultas():
@@ -1419,7 +2090,7 @@ async def prueba_consultas():
     revisar("Borré" in u.message.enviados[0].text and db.movimiento(ADMIN, suyo["id"]) is None, "/borrar lo propio")
     await manda(categoria="regalos", monto=30000.0)
     with dia(2026, 12, 18):
-        for args, esperado in [([], ["Diciembre de 2026", "Plan del mes: $650.000", "(sin tope)"]),
+        for args, esperado in [([], ["Diciembre de 2026", "Topes del mes: $650.000", "(sin tope)"]),
                                (["11"], ["Noviembre de 2026", "$20.000"]), (["1", "27"], ["Enero de 2027"]),
                                (["2", "202"], ["Usa un número de mes"])]:
             u = escribe("/mes")
@@ -1851,6 +2522,7 @@ async def prueba_arranque():
     pendiente.message.date = datetime.datetime(2026, 12, 31, 22, tzinfo=bot.ZONA)
     with dia(2027, 1, 1, 10):
         await bot.al_iniciar(app)
+        menu = {c.command for c in app.bot.set_my_commands.await_args.args[0]}
         antes = app.bot.send_message.await_count
         with patch.object(ia_gemini, "interpretar_texto", entiende(monto=45000.0, fecha="2026-12-31")):
             await bot.procesar_texto(pendiente, contexto())
@@ -1920,9 +2592,13 @@ async def prueba_arranque():
     comandos = [h for h in manejadores if isinstance(h, CommandHandler)]
     revisar("callback_query" in capturado["kwargs"]["allowed_updates"], "le pide a Telegram también los toques de los botones")
     revisar(sorted(h.pattern.pattern for h in manejadores if isinstance(h, CallbackQueryHandler))
-            == ["^acceso:", "^cuotas:", "^gasto:", "^medio:", "^tasa:"], "los cinco tipos de botón están conectados")
-    revisar(len(comandos) == 17 and all("ChatType.PRIVATE" in str(h.filters) for h in comandos),
-            "los 17 comandos solo funcionan en chats privados")
+            == ["^acceso:", "^cuotas:", "^gasto:", "^medio:", "^plan:", "^tasa:"], "los seis tipos de botón están conectados")
+    revisar(len(comandos) == 18 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
+                                        if not isinstance(h, CallbackQueryHandler)),
+            "los 18 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")
+    ayuda = set(re.findall(r"(?m)^/(\w+)", bot.texto_ayuda({"nombre": "Ana", "rol": "usuario"})))
+    revisar(menu - {"start"} == ayuda and menu <= {c for h in comandos for c in h.commands},
+            "el menú y la ayuda tienen los mismos comandos, y todos existen")
     trabajos = {j.name: j.job for j in capturado["app"].job_queue.jobs()}
     revisar(set(trabajos) == {"reporte_mensual", "nuevo_mes", "ponerse_al_dia_luego"}
             and all(t.misfire_grace_time == 3600 for t in trabajos.values()),
@@ -1943,6 +2619,12 @@ async def correr():
               ("La tasa de cada quien", prueba_tasa_de_cada_quien), ("La tasa, el día 1", prueba_tasa_dia_1),
               ("Cambio de versión", prueba_cambio_de_version), ("probar_ia.py", prueba_probar_ia),
               ("Topes y alertas", prueba_topes), ("Cada quien lo suyo", prueba_cada_quien_lo_suyo),
+              ("Leer un Excel", prueba_leer_excel), ("Un Excel malo", prueba_excel_malo),
+              ("Importar el plan", prueba_importar_plan), ("El plan y los topes", prueba_plan_y_topes),
+              ("Importarlo otra vez", prueba_importar_otra_vez), ("Filas que no se entienden", prueba_filas_sin_entender),
+              ("Un solo cambio en el plan", prueba_cada_cambio_del_plan), ("Confirmar el plan", prueba_confirmar_plan),
+              ("Archivos", prueba_archivos), ("/plan", prueba_ver_plan), ("Cuándo queda hecho", prueba_hecho_del_plan),
+              ("El plan, de punta a punta", prueba_plan_de_punta_a_punta),
               ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar),
               ("Tareas del día 1", prueba_dia_1), ("El día 1, si algo falla", prueba_dia_1_con_fallas),
               ("Gemini (sin llamar a Google)", prueba_gemini),

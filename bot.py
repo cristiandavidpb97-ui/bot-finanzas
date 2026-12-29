@@ -8,6 +8,7 @@
 #   * Varias cuentas: cada persona usa el mismo bot desde su Telegram y solo ve lo suyo.
 #     Quien escribe /start queda pendiente hasta que el administrador lo aprueba.
 #   * Topes por mes y categoría, con un aviso al llegar al 80 % y otro si te pasas.
+#   * Mandas el Excel con lo que piensas gastar y, si confirmas el resumen, queda como tu plan (plan_excel.py).
 #   * El día 1 manda el reporte del mes que terminó y trae los topes del mes anterior. Si el bot
 #     estaba apagado o sin internet, lo intenta otra vez más tarde.
 #   * Los turnos de trabajo van a una hoja de Google Sheets (solo el administrador).
@@ -16,6 +17,7 @@
 # =============================================================================
 from __future__ import annotations
 
+import asyncio
 import datetime
 import html
 import logging
@@ -44,6 +46,7 @@ from telegram.request import HTTPXRequest  # noqa: E402
 import categorias as cats  # noqa: E402
 import db  # noqa: E402
 import ia_gemini  # noqa: E402
+import plan_excel  # noqa: E402
 from ia_gemini import leer_monto  # noqa: E402
 
 TOKEN = os.getenv("TELEGRAM_TOKEN")
@@ -58,6 +61,7 @@ DONDE_TASA = "Sale en el extracto como tasa efectiva anual (E.A.)."
 PAGO_TARJETA = "Pago de tarjeta"  # la descripción, si no hay otra
 MAX_DESCRIPCION = 200       # letras; más largo no cabe en los mensajes de Telegram
 MAX_TRANSCRIPCION = 500     # letras de una nota de voz que se muestran de vuelta
+MAX_MENSAJE = 4000          # letras; Telegram recibe hasta 4.096
 MESES = ["", "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
          "septiembre", "octubre", "noviembre", "diciembre"]
 SALUDOS = {"hola", "hola tú", "hola gemini", "hola bot", "buenas", "buenos dias", "buenos días",
@@ -105,6 +109,28 @@ def fecha_bonita(fecha: str) -> str:
     return datetime.date.fromisoformat(fecha).strftime("%d/%m/%Y")
 
 
+def dia_corto(fecha: str) -> str:
+    """'2026-12-28' -> '28 dic'. El año solo sale si esa fecha queda a más de medio año: ahí ya no es obvio cuál es."""
+    dia = datetime.date.fromisoformat(fecha)
+    anio = f" {dia.year}" if abs((dia - hoy()).days) > 180 else ""
+    return f"{dia.day} {MESES[dia.month][:3]}{anio}"
+
+
+def cuantos(n: int, uno: str, varios: str) -> str:
+    """'1 gasto', '40 gastos'"""
+    return f"{n} {uno if n == 1 else varios}"
+
+
+def en_mensajes(lineas: list[str]) -> list[str]:
+    """Reparte los renglones en mensajes que le quepan a Telegram, sin partir ninguno."""
+    mensajes = [""]
+    for linea in lineas:
+        if len(mensajes[-1]) + len(linea) > MAX_MENSAJE:
+            mensajes.append("")
+        mensajes[-1] += linea + "\n"
+    return [mensaje.strip() for mensaje in mensajes]
+
+
 async def enviar(context, uid: int, texto: str, **kwargs) -> bool:
     """Manda un mensaje. Si Telegram falla, lo anota y devuelve False en vez de romper lo demás."""
     try:
@@ -149,8 +175,9 @@ def leer_id(texto: str) -> int:
     return int(texto) if len(texto) <= 18 else 0
 
 
-def leer_mes(args: list[str], actual: datetime.date) -> str:
-    """'' -> mes actual; '11' -> noviembre más reciente; '2 2027' o '2 27' -> febrero de 2027.
+def leer_mes(args: list[str], actual: datetime.date, cercano: bool = False) -> str:
+    """'' -> mes actual; '11' -> noviembre más reciente; '2 2027' o '2 27' -> febrero de 2027. Con 'cercano', '1' es
+    el enero más cercano, aunque no haya llegado: un plan habla de lo que viene.
     'actual' es la fecha del mensaje: uno del 31 que el bot lee el 1 habla del mes que terminó."""
     if not args:
         return f"{actual.year}-{actual.month:02d}"
@@ -163,6 +190,9 @@ def leer_mes(args: list[str], actual: datetime.date) -> str:
             anio += 2000
         if not 2000 <= anio <= 2100:
             raise ValueError("año fuera de rango")
+    elif cercano:
+        distancia = mes - actual.month
+        anio = actual.year + (1 if distancia <= -6 else -1 if distancia > 6 else 0)
     else:
         anio = actual.year if mes <= actual.month else actual.year - 1
     return f"{anio}-{mes:02d}"
@@ -229,6 +259,7 @@ def texto_ayuda(fila: dict) -> str:
         "<b>Comandos</b>\n"
         "/mes – cómo vas este mes (o /mes 11 para noviembre)\n"
         "/tope – tus topes del mes; /tope comida 300000 lo cambia\n"
+        "/plan – lo que tienes planeado (para cargarlo, mándame tu Excel)\n"
         "/gastos – tus últimos movimientos\n"
         "/borrar 12 – borra el movimiento 12\n"
         "/cuotas 12 3 – el gasto 12 fue con crédito, a 3 cuotas; /cuotas 12 0 se las quita\n"
@@ -386,7 +417,7 @@ async def revisar_tope(context: ContextTypes.DEFAULT_TYPE, uid: int, categoria: 
     gastado = db.gastado(uid, mes, categoria)
     if limite is None:
         if db.tiene_topes(uid, mes):
-            return [f"ℹ️ {esc(nombre)} no tiene tope en {nombre_mes(mes)}: queda como gasto fuera del plan."]
+            return [f"ℹ️ {esc(nombre)} no tiene tope en {nombre_mes(mes)}: queda por fuera de tus topes."]
         return []
     pct = gastado / limite * 100 if limite else 100.0
     if gastado > limite and not db.alerta_enviada(uid, mes, categoria, 100):
@@ -866,6 +897,204 @@ async def responder_tasa(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await cambiar_mensaje(context, consulta, texto)
 
 
+# ============================================================================ plan de gastos
+
+COMO_PLANEAR = (f"Mándame un Excel (.xlsx) con lo que piensas gastar, una cosa por fila. Va en la hoja «{plan_excel.HOJA}», "
+                f"con estos títulos en la fila {plan_excel.FILA_TITULOS}: {', '.join(plan_excel.TITULOS[:-1])} y "
+                f"{plan_excel.TITULOS[-1]}.\n"
+                "Las categorías son las de /categorias. Si algo es para toda la semana, termina el concepto en «(semana)».\n"
+                "Te muestro un resumen y solo lo guardo si me dices que sí.")
+MAX_LISTA = 5    # renglones de cada lista del resumen; los demás solo se cuentan
+UN_EXCEL = asyncio.Lock()  # se leen de a uno, porque abrirlos puede gastar mucha memoria
+# Lo que trajo el Excel de cada persona, mientras decide si lo guarda. Está solo en la memoria: si el bot se reinicia
+# antes de que toque «Guardar», no queda nada y hay que mandarlo otra vez.
+POR_CONFIRMAR: dict[int, dict] = {}
+
+
+async def recibir_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Llegó un archivo: si es el Excel del plan, muestra qué trae y pregunta si lo guarda."""
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    uid, archivo = fila["telegram_id"], update.message.document
+    if not (archivo.file_name or "").lower().endswith(".xlsx"):
+        await update.message.reply_text(f"Los únicos archivos que leo son los planes de gastos.\n{COMO_PLANEAR}")
+        return
+    if (archivo.file_size or 0) > plan_excel.MAX_BYTES:  # se sabe antes de bajarlo
+        await update.message.reply_text(f"❌ {plan_excel.PESA_MUCHO}")
+        return
+    if UN_EXCEL.locked():
+        await update.message.reply_text("Estoy leyendo otro Excel. Mándamelo otra vez en un momento.")
+        return
+    async with UN_EXCEL:
+        espera = await update.message.reply_text("📥 Leyendo tu Excel...")
+        try:
+            bajado = await context.bot.get_file(archivo.file_id)
+            contenido = await bajado.download_as_bytearray()
+            # En otro hilo, para que el bot les siga contestando a todos
+            lectura, texto, hay_cambios = await asyncio.to_thread(leer_plan, uid, bytes(contenido))
+        except plan_excel.ExcelError as e:
+            await editar(espera, f"❌ {e}", "❌ No pude leer ese Excel.")
+            return
+        except Exception:
+            log.exception("Error leyendo el Excel de un plan")
+            await editar(espera, "❌ No pude leer ese Excel. Mándamelo otra vez en un momento.", "❌ No pude leer ese Excel.")
+            return
+    teclado = None
+    if hay_cambios:
+        clave = str(update.message.message_id)  # para que cada botón guarde su Excel, y no uno que llegó después
+        POR_CONFIRMAR[uid] = {"clave": clave, "lectura": lectura}
+        teclado = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Guardar", callback_data=f"plan:si:{clave}"),
+                                         InlineKeyboardButton("❌ Cancelar", callback_data=f"plan:no:{clave}")]])
+    respaldo = f"📥 Leí {cuantos(len(lectura['gastos']), 'gasto', 'gastos')}, pero no pude mostrarte el resumen."
+    await editar(espera, texto, respaldo, parse_mode=HTML, reply_markup=teclado)
+
+
+def leer_plan(uid: int, contenido: bytes) -> tuple[dict, str, bool]:
+    """Lo que trae un Excel, su resumen y si hay algo que guardar. Un Excel sin gastos que sirvan no se guarda: dejaría
+    el plan vacío."""
+    lectura = plan_excel.leer(contenido)
+    cambios = db.comparar_plan(uid, lectura["gastos"], lectura["sin_entender"])
+    hay_cambios = bool(lectura["gastos"] and (cambios["nuevos"] or cambios["cambian"] or cambios["salen"]))
+    return lectura, resumen_plan(uid, lectura, cambios), hay_cambios
+
+
+def linea_plan(gasto: dict) -> str:
+    """'28 dic · Droguería · $60.000'"""
+    return f"{dia_corto(gasto['fecha'])} · {esc(gasto['concepto'])} · {pesos(gasto['presupuesto'])}"
+
+
+def linea_cambio(gasto: dict) -> str:
+    """'28 dic · Droguería · $60.000 (antes $50.000, cambia la categoría)'"""
+    antes = gasto["antes"]
+    nombres = {"concepto": "el concepto", "categoria": "la categoría", "medio_pago": "el medio de pago",
+               "nota": "la nota", "semanal": "si es semanal"}
+    cambios = [f"cambia {nombre}" for campo, nombre in nombres.items() if antes[campo] != gasto[campo]]
+    if antes["presupuesto"] != gasto["presupuesto"]:
+        cambios.insert(0, f"antes {pesos(antes['presupuesto'])}")
+    return f"{linea_plan(gasto)} ({', '.join(cambios)})"
+
+
+def lista_corta(renglones: list[str]) -> list[str]:
+    """Los primeros renglones de una lista larga, y cuántos faltan por mostrar."""
+    resto = len(renglones) - MAX_LISTA
+    return renglones[:MAX_LISTA] + ([f"… y {resto} más"] if resto > 0 else [])
+
+
+def topes_pasados(uid: int, plan: list[dict]) -> list[str]:
+    """Dónde lo planeado pasa del tope de ese mes. Solo avisa: importar un plan nunca cambia los topes."""
+    sumas = {}  # {mes: {categoría: pesos}}
+    for gasto in plan:
+        if gasto.get("cierre") != "descartado":
+            del_mes = sumas.setdefault(db.mes_de(gasto.get("fecha_bot") or gasto["fecha"]), {})
+            del_mes[gasto["categoria"]] = del_mes.get(gasto["categoria"], 0) + gasto["presupuesto"]
+    lineas = []
+    for mes, por_categoria in sorted(sumas.items()):
+        topes = db.topes_previstos(uid, mes)
+        lineas += [f"🎯 {esc(cats.nombre(categoria))}, {MESES[int(mes[5:7])]}: el plan suma {pesos(suma)} "
+                   f"y el tope es {pesos(topes[categoria])}"
+                   for categoria, suma in por_categoria.items()
+                   if categoria in topes and round(suma - topes[categoria]) > 0]  # sin contar los centavos
+    return lineas
+
+
+def resumen_plan(uid: int, lectura: dict, cambios: dict) -> str:
+    """Qué trae el Excel y qué cambiaría en el plan, para que la persona decida si lo guarda."""
+    gastos, nuevos, cambian, salen = lectura["gastos"], cambios["nuevos"], cambios["cambian"], cambios["salen"]
+    ya_estaban = cambian + cambios["iguales"] + cambios["con_compras"]
+    lineas = [f"📥 No encontré gastos para guardar en la hoja «{plan_excel.HOJA}»."]
+    if gastos:
+        fechas = [g["fecha"] for g in gastos]
+        lineas = [f"📥 Leí {cuantos(len(gastos), 'gasto', 'gastos')} · {pesos(sum(g['presupuesto'] for g in gastos))} · "
+                  f"del {dia_corto(min(fechas))} al {dia_corto(max(fechas))}"]
+        conteo = [("🔁", sum(g["semanal"] for g in gastos), "semanal", "semanales"), ("🆕", len(nuevos), "nuevo", "nuevos"),
+                  ("✏️", len(cambian), "cambia", "cambian"), ("🗑️", len(salen), "sale del plan", "salen del plan")]
+        if any(n for _, n, _, _ in conteo):
+            lineas.append(" · ".join(f"{icono} {cuantos(n, uno, varios)}" for icono, n, uno, varios in conteo if n))
+    lineas += lista_corta([f"⚠️ No entendí la fila {f['fila']}: {esc(f['problema'])}" for f in lectura["sin_entender"]])
+    lineas += lista_corta([f"💳 Fila {f['fila']}: {esc(f['problema'])}. Queda sin medio de pago"
+                           for f in lectura["avisos"]])
+    if not gastos:
+        return en_mensajes(lineas)[0]
+    lineas += lista_corta(topes_pasados(uid, nuevos + ya_estaban))
+    if not (nuevos or cambian or salen):
+        lineas += ["", "Tu plan ya está así: no hay nada que guardar."]
+    elif ya_estaban or salen:  # la primera vez todo es nuevo, y no hace falta contarlo uno por uno
+        lineas += ["", "<b>Qué cambia</b>",
+                   *lista_corta([f"🆕 {linea_plan(g)}" for g in nuevos]),
+                   *lista_corta([f"✏️ {linea_cambio(g)}" for g in cambian]),
+                   *lista_corta([f"🗑️ {linea_plan(g)}" for g in salen]),
+                   *lista_corta([f"🔗 {linea_plan(g)}: no está en el Excel, pero se queda porque ya tiene compras"
+                                 for g in cambios["con_compras"]])]
+    texto, *sobra = en_mensajes(lineas)
+    return texto + ("…" if sobra else "")
+
+
+async def responder_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Los botones «Guardar» y «Cancelar» del resumen."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    _, decision, clave = (consulta.data.split(":") + ["", ""])[:3]
+    pendiente = POR_CONFIRMAR.get(uid, {})
+    try:
+        if not esta_activa(uid):
+            await contestar(consulta)
+            return
+        if pendiente.get("clave") != clave:  # el bot se reinició, ya lo canceló o mandó otro Excel después
+            await contestar(consulta, "Ese resumen ya no sirve. Mándame el Excel otra vez.", alerta=True)
+            return
+        if "lectura" not in pendiente:  # doble toque
+            await contestar(consulta, "Tu plan ya quedó guardado.")
+            return
+        if decision == "si":
+            db.guardar_plan(uid, pendiente["lectura"]["gastos"], pendiente["lectura"]["sin_entender"])
+    except Exception:
+        log.exception("No pude guardar el plan de %s", uid)
+        await contestar(consulta, "No pude guardar tu plan. Intenta de nuevo.", alerta=True)
+        return
+    if decision != "si":
+        del POR_CONFIRMAR[uid]
+        await contestar(consulta)
+        await cambiar_mensaje(context, consulta, "❌ Cancelado: no guardé nada.")
+        return
+    POR_CONFIRMAR[uid] = {"clave": clave}
+    await contestar(consulta, "Listo, guardé tu plan")
+    # Debajo del resumen, para que se siga viendo lo que no se entendió
+    texto = getattr(consulta.message, "text_html", None) or "📥 Tu plan"
+    await cambiar_mensaje(context, consulta, f"{texto}\n\n✅ Guardado. Míralo con /plan")
+
+
+async def ver_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/plan: lo que tienes planeado este mes y no has hecho; /plan 1, lo de enero."""
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    try:
+        mes = leer_mes(context.args, fecha_mensaje(update), cercano=True)
+    except ValueError:
+        await update.message.reply_text("⚠️ Usa un número de mes. Ejemplo: /plan 1 o /plan 1 2027")
+        return
+    plan = db.plan(fila["telegram_id"])
+    if not plan:
+        await update.message.reply_text(f"📋 Todavía no tienes un plan.\n{COMO_PLANEAR}")
+        return
+    pendientes = [p for p in plan if not p["hecho"]]
+    del_mes = [p for p in pendientes if db.mes_de(p["fecha"]) == mes]
+    lineas = [f"📋 <b>Tu plan de {nombre_mes(mes)}</b>"]
+    if del_mes:
+        lineas += [f"{cuantos(len(del_mes), 'pendiente', 'pendientes')} · {pesos(sum(p['presupuesto'] for p in del_mes))}", "",
+                   *(f"{p['id']} · {linea_plan(p)}" for p in del_mes[:100])]
+        if len(del_mes) > 100:
+            lineas.append(f"… y {len(del_mes) - 100} más")
+    else:
+        lineas.append("No tienes nada pendiente.")
+    otros = sorted({db.mes_de(p["fecha"]) for p in pendientes} - {mes})[-12:]  # un mensaje no da para años enteros
+    if otros:
+        lineas += ["", "Otros meses: " + " · ".join(f"/plan {int(m[5:7])} {m[:4]}" for m in otros)]
+    for texto in en_mensajes(lineas):
+        await update.message.reply_text(texto, parse_mode=HTML)
+
+
 # ============================================================================ consultas
 
 async def ver_gastos(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -938,8 +1167,8 @@ def reporte_mes(uid: int, mes: str) -> str:
     topes = db.topes(uid, mes)
     por_cat = dict(db.por_categoria(uid, mes, "gasto"))
     if topes:
-        plan = sum(t["presupuesto"] for t in topes)
-        lineas.append(f"🎯 Plan del mes: {pesos(plan)} · usado {gastos / plan * 100:.0f} %")
+        total_topes = sum(t["presupuesto"] for t in topes)
+        lineas.append(f"🎯 Topes del mes: {pesos(total_topes)} · usado {gastos / total_topes * 100:.0f} %")
     if not por_cat and not topes:
         lineas.append("\nNo hay gastos registrados en ese mes.")
         return "\n".join(lineas)
@@ -993,8 +1222,7 @@ async def fijar_tope(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pct = t["gastado"] / t["presupuesto"] * 100 if t["presupuesto"] else 0.0
             lineas.append(f"{icono_pct(pct)} {esc(t['categoria_nombre'])}: {pesos(t['gastado'])} de "
                           f"{pesos(t['presupuesto'])} ({pct:.0f} %)")
-        total_plan = sum(t["presupuesto"] for t in topes)
-        lineas += ["", f"Total: {pesos(total_plan)}",
+        lineas += ["", f"Total: {pesos(sum(t['presupuesto'] for t in topes))}",
                    "Para cambiar uno: /tope comida 300000 · para quitarlo: /tope comida 0"]
         await update.message.reply_text("\n".join(lineas), parse_mode=HTML)
         return
@@ -1280,6 +1508,7 @@ async def al_iniciar(app):
     await app.bot.set_my_commands([
         BotCommand("mes", "Cómo vas este mes"),
         BotCommand("tope", "Tus topes del mes"),
+        BotCommand("plan", "Lo que tienes planeado"),
         BotCommand("gastos", "Tus últimos movimientos"),
         BotCommand("borrar", "Borrar un movimiento por su ID"),
         BotCommand("cuotas", "A cuántas cuotas fue un gasto"),
@@ -1343,6 +1572,7 @@ def main():
     app.add_handler(CommandHandler("resumen", resumen, filters=solo_nuevos))
     app.add_handler(CommandHandler("mes", consultar_mes, filters=solo_nuevos))
     app.add_handler(CommandHandler("tope", fijar_tope, filters=solo_nuevos))
+    app.add_handler(CommandHandler("plan", ver_plan, filters=solo_nuevos))
     app.add_handler(CommandHandler("categorias", ver_categorias, filters=solo_nuevos))
     app.add_handler(CommandHandler("exportar", exportar_excel, filters=solo_nuevos))
     app.add_handler(CommandHandler("turno", registrar_turno, filters=solo_nuevos))
@@ -1355,8 +1585,11 @@ def main():
     app.add_handler(CallbackQueryHandler(responder_gasto_normal, pattern=r"^gasto:"))
     app.add_handler(CallbackQueryHandler(responder_cuotas, pattern=r"^cuotas:"))
     app.add_handler(CallbackQueryHandler(responder_tasa, pattern=r"^tasa:"))
+    app.add_handler(CallbackQueryHandler(responder_plan, pattern=r"^plan:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & solo_nuevos, procesar_texto))
     app.add_handler(MessageHandler(filters.VOICE & solo_nuevos, procesar_audio))
+    # block=False: no hay que esperar a que termine para atender el siguiente mensaje
+    app.add_handler(MessageHandler(filters.Document.ALL & solo_nuevos, recibir_plan, block=False))
     app.add_error_handler(manejar_error)
 
     # Si el bot está ocupado justo a esa hora, la tarea igual corre dentro de la hora siguiente.

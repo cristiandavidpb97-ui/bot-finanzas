@@ -40,6 +40,9 @@ INGRESOS = [
     ("otros_ingresos", "Otros ingresos", "devoluciones, regalos en dinero, intereses y cualquier otro ingreso"),
 ]
 
+# Otras formas de llamarlas que también reconoce buscar(): por ejemplo, como vienen en el Excel del plan
+OTROS_NOMBRES = {"comida esencial": "comida"}
+
 CLAVES_GASTO = [c[0] for c in GASTOS]
 CLAVES_INGRESO = [c[0] for c in INGRESOS]
 NOMBRES = {c[0]: c[1] for c in GASTOS + INGRESOS}
@@ -72,6 +75,8 @@ def buscar(texto: str, tipo: str = "gasto") -> str | None:
     t = normalizar(texto)
     if not t:
         return None
+    if tipo == "gasto" and t in OTROS_NOMBRES:
+        return OTROS_NOMBRES[t]
     for clave, nom, _ in lista:
         if t == normalizar(clave) or t == normalizar(nom):
             return clave
