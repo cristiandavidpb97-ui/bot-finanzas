@@ -1,6 +1,6 @@
 # Plan de la etapa 2
 
-**Estado:** aprobado. Fases 1 y 2 hechas; sigue la 3. Al terminar cada una se anota aquí.
+**Estado:** aprobado. Fases 1, 2 y 3 hechas; sigue la 4. Al terminar cada una se anota aquí.
 
 El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcular la factura de la tarjeta. El dashboard, que es otro proyecto, lee el resultado en tres vistas. Los montos, fechas, días de corte y tasas de los ejemplos son inventados.
 
@@ -50,7 +50,7 @@ Pagarás cerca de $12.471 de intereses (28 % E.A.)
 - «A 3 cuotas» ya quiere decir crédito y no pregunta. «Con la tarjeta» pregunta solo las cuotas. Si la frase es dudosa («la chaqueta que compré ayer a 3 cuotas») y Gemini tampoco lo tiene claro, pregunta cómo pagaste.
 - `/cuotas 45 3` lo corrige y `/cuotas 45 3 sin interes` sirve para las promociones. «Otro» te muestra cómo escribirlo.
 - `/cuotas 45 0` quita las cuotas y vuelve a preguntar cómo lo pagaste, por si te equivocaste de gasto.
-- «Sin interés», «0 %» o «cero intereses» también valen al registrar. Se guardan aunque no digas cuántas cuotas, y los botones los respetan. «A 12 cuotas de 100 mil» por algo de $1.200.000 es lo mismo: no hay nada que sumarle.
+- «Sin interés», «0 %» o «cero intereses» también valen al registrar. Se guardan aunque no digas cuántas cuotas, y los botones los respetan. «A 12 cuotas de 100 mil» por algo de $1.200.000 es lo mismo, porque las cuentas dan el total. Si no dan, o el valor no se lee con seguridad («de 1 millón 200 mil», «de 100 mil más intereses»), lleva intereses.
 - Pagar una cuota de algo que ya tenías («la cuota 5 del televisor que saqué a 12 cuotas», «cuota inicial», «aboné») no es comprar a crédito.
 - Un mensaje que es solo un número no se guarda: puede ser las cuotas, la tasa o un gasto. El bot pregunta y te muestra cómo escribirlo.
 - Si no contestas, cuenta como 1 cuota y `/tarjeta` avisa que falta confirmarla.
@@ -88,11 +88,14 @@ Mandas el Excel por Telegram, ves el resumen y solo se guarda si confirmas.
 [✅ Guardar] [❌ Cancelar]
 ```
 
-- Lee la hoja «Control», con títulos en la fila 9: Fecha, Concepto, Presupuesto, Medio de pago, Categoría y Nota.
+- Lee la hoja «Control», con títulos en la fila 9: Fecha, Concepto, Presupuesto, Medio de pago, Categoría y Nota. Busca cada columna por su título; las demás columnas y hojas no importan.
 - «Comida esencial» es comida. Una categoría desconocida sale en «no entendí»; no cae en «otros».
+- Una fila que no se entiende no entra, y el resumen dice cuál es y por qué. Si ese gasto ya estaba en tu plan, se queda como estaba. Con un medio de pago desconocido el gasto sí entra, pero sin medio, y el resumen también lo dice.
 - **Semanal** es el concepto que termina en «(semana)», y cubre 7 días desde su fecha.
-- **Topes:** no los cambia. Mira solo las categorías que el plan trae ese mes, y avisa solo si el plan pasa el tope.
+- **Topes:** no los cambia. Mira solo las categorías que el plan trae ese mes, y avisa solo si el plan pasa el tope. Un mes que no ha empezado se compara con los topes que va a heredar.
 - **Importar otra vez** no duplica ni suelta nada: reconoce cada gasto por fecha y concepto. Lo que corregiste en el bot manda sobre el Excel. Lo que quitaste del Excel sale del plan, salvo que tenga gastos unidos.
+- Si cancelas, no contestas o el bot se reinicia antes de confirmar, no se guarda nada.
+- **El archivo:** solo `.xlsx`, de máximo 1 MB, 20 MB descomprimido y 1.000 gastos. Nunca se guarda en la Pi. Se abre en otro proceso, con un tope de 256 MB de memoria y 20 segundos, porque con 34 KB se puede armar un Excel que gasta 2 GB. Mientras tanto, el bot sigue contestando.
 - `/plan` muestra por ahora solo lo pendiente, con su número. El ahorro llega en la fase 5: sin gastos unidos diría que todo está fuera del plan.
 - Dos mensajes de hoy llaman «plan» a los topes. Pasan a decir «topes».
 
@@ -100,7 +103,7 @@ Mandas el Excel por Telegram, ves el resumen y solo se guarda si confirmas.
 
 **Pruebas:** con un Excel inventado: importar dos veces, cancelar, categoría desconocida, archivo equivocado, topes sin cambios y que nadie vea el plan de otro.
 
-**Riesgo:** si cambias la fecha y el nombre a la vez, parecerá otro gasto. El resumen te lo muestra antes de guardar.
+**Riesgo:** si en el Excel le cambias la fecha o el nombre a algo, parecerá otro gasto: entra el nuevo y sale el de antes, o se queda si ya tiene compras. El resumen te lo muestra antes de guardar.
 
 ## Fase 4. Unir al registrar
 

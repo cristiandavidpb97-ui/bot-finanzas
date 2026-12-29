@@ -142,7 +142,7 @@ class Pi:
     def publica(self, codigo, **archivos):
         """Sube una versión a GitHub, con ese texto en bot.py. Devuelve su número de commit."""
         for nombre, texto in {"bot.py": codigo, **archivos}.items():
-            (self.autor / nombre).parent.mkdir(exist_ok=True)
+            (self.autor / nombre).parent.mkdir(parents=True, exist_ok=True)
             (self.autor / nombre).write_text(texto)
         self.git("add", "--force", ".", en=self.autor)
         self.git("commit", "--quiet", "-m", f"Versión {codigo}", en=self.autor)
@@ -154,6 +154,12 @@ class Pi:
         r = subprocess.run(["bash", "actualizar.sh"], cwd=self.bot, env=self.entorno, capture_output=True, timeout=60,
                            encoding="utf-8", errors="surrogateescape")
         return r.returncode, r.stdout + r.stderr
+
+    def vuelve_la_luz(self):
+        """La Pi borra los archivos temporales y prende el bot con el código que encuentre en la carpeta."""
+        for temporal in self.casa.glob("tmp.*"):
+            temporal.unlink()
+        shutil.copy(self.bot / "bot.py", self.estado / "corriendo")
 
     def lee(self, nombre):
         ruta = self.estado / nombre
@@ -206,8 +212,7 @@ def prueba_corte_de_luz():
     pi.actualiza()
     revisar(pi.git("rev-parse", "HEAD") == dos and pi.lee("librerias") == "a medias" and not pi.lee("reinicios"),
             "(se fue la luz: quedó el código nuevo con las librerías a medias)")
-    for temporal in pi.casa.glob("tmp.*"):
-        temporal.unlink()  # la Pi los borra al prender
+    pi.vuelve_la_luz()
     (pi.estado / "sin_internet").touch()
     codigo, dijo = pi.actualiza()
     revisar(codigo == 1 and "se cortó antes de terminar" in dijo and dijo.count("No pude devolver las librerías") == 1
@@ -232,11 +237,34 @@ def prueba_corte_de_luz():
 
     pi = Pi("permiso")
     mala = pi.publica("mala")
-    pi.git("fetch", "--quiet")
+    pi.git("pull", "--quiet")  # se fue la luz mientras corrían las pruebas: el código nuevo ya estaba en la carpeta
     (pi.casa / ".actualizar.a_medias").write_text(f"{pi.uno} {mala}\n")
+    pi.vuelve_la_luz()
+    prendio = pi.lee("corriendo")
     codigo, dijo = pi.actualiza()
-    revisar(codigo == 1 and "Las pruebas fallaron" in dijo and pi.esta_en(pi.uno, "uno", "libreria==1"),
-            "y si además la versión nueva está dañada, queda la de antes")
+    revisar(prendio == "mala" and codigo == 1 and "Las pruebas fallaron" in dijo and pi.esta_en(pi.uno, "uno", "libreria==1"),
+            "si la Pi prendió el bot con la versión nueva y está dañada, queda corriendo la de antes")
+
+    pi = Pi("permiso", "corte_de_luz")
+    pi.publica("dos", **{"requirements.txt": "libreria==2"})
+    pi.actualiza()
+    pi.vuelve_la_luz()
+    (pi.casa / "github").rename(pi.casa / "sin_github")
+    codigo, dijo = pi.actualiza()
+    revisar(codigo == 1 and "No pude bajar los cambios" in dijo and pi.esta_en(pi.uno, "uno", "libreria==1"),
+            "si después no puede bajar los cambios, ya quedó en la de antes y sin nada pendiente")
+
+    pi = Pi("corte_de_luz", "clave_mala")
+    pi.publica("mala", **{"requirements.txt": "libreria==2"})
+    pi.actualiza()
+    pi.vuelve_la_luz()
+    codigo, dijo = pi.actualiza()
+    revisar(codigo == 1 and "No pude reiniciar el bot" in dijo and "Buscando cambios" not in dijo and pi.lee("corriendo") == "mala",
+            "si no lo puede reiniciar, lo dice y no sigue")
+    (pi.estado / "clave_mala").unlink()
+    codigo, dijo = pi.actualiza()
+    revisar("Reiniciando el bot con esa versión" in dijo and pi.esta_en(pi.uno, "uno", "libreria==1"),
+            "y lo reinicia la próxima vez")
 
 
 def prueba_tarjeta_llena():
@@ -281,11 +309,15 @@ def prueba_sudo():
 
 def prueba_lo_que_no_toca():
     viejo = os.fsdecode("contraseña.pem".encode("latin-1"))  # la ñ, como la guardan algunos programas viejos
-    for archivo in (".env", "docs/año.db", "copia/credenciales_día.json", viejo):
+    for archivo in (".env", "docs/año.db", "copia/credenciales_día.json", viejo,
+                    ".env/x", "credenciales.json/x", "finanzas.db/x"):  # estas son carpetas con el nombre de un archivo tuyo
         pi = Pi("permiso")
+        if archivo.endswith(".json/x") or archivo == ".env/x":
+            (pi.bot / archivo).parent.write_text("mío")
         pi.publica("dos", **{archivo: "x"})
         codigo, dijo = pi.actualiza()
-        revisar(codigo == 1 and archivo in dijo and pi.esta_en(pi.uno, "uno", "libreria==1"),
+        revisar(codigo == 1 and archivo in dijo and pi.esta_en(pi.uno, "uno", "libreria==1")
+                and (not archivo.endswith("/x") or (pi.bot / archivo).parent.is_file()),
                 f"si GitHub trae {ascii(archivo) if archivo is viejo else archivo}, no instala nada")
     pi = Pi("permiso")
     pi.publica("dos")
@@ -293,14 +325,26 @@ def prueba_lo_que_no_toca():
     codigo, dijo = pi.actualiza()
     revisar(codigo == 1 and "cambios hechos a mano" in dijo and (pi.bot / "bot.py").read_text() == "lo cambié a mano",
             "si cambiaste algo a mano en la Pi, no lo pisa")
-    for archivo in ("nota.py", "mis notas.txt"):  # el segundo lo ignora .gitignore, y git lo pisaría sin avisar
+    # El segundo lo ignora .gitignore, y git lo pisaría sin avisar. El tercero se llama como una carpeta nueva. Los de
+    # «usb» son un enlace a una memoria que hoy no está conectada.
+    for archivo, nuevo in [("nota.py", "nota.py"), ("mis notas.txt", "mis notas.txt"), ("notas", "notas/2027/día.md"),
+                           ("usb", "usb"), ("usb", "usb/hoy.txt")]:
         pi = Pi("permiso")
-        (pi.autor / ".env.ejemplo").rename(pi.autor / archivo)
+        (pi.autor / nuevo).parent.mkdir(parents=True, exist_ok=True)
+        (pi.autor / ".env.ejemplo").rename(pi.autor / nuevo)
         pi.publica("dos")
-        (pi.bot / archivo).write_text("mía")
+        tuyo, enlace = pi.bot / archivo, archivo == "usb"
+        tuyo.symlink_to("/media/no_conectada") if enlace else tuyo.write_text("mía")
         codigo, dijo = pi.actualiza()
-        revisar(codigo == 1 and archivo in dijo and (pi.bot / archivo).read_text() == "mía"
-                and (pi.bot / "bot.py").read_text() == "uno", f"ni pisa un archivo tuyo que se llame igual a uno nuevo ({archivo})")
+        revisar(codigo == 1 and f"     {archivo}\n" in dijo and (tuyo.is_symlink() if enlace else tuyo.read_text() == "mía")
+                and (pi.bot / "bot.py").read_text() == "uno", f"ni pisa un archivo tuyo ({archivo}) si GitHub trae {nuevo}")
+    pi = Pi("permiso")
+    pi.publica("dos", guia="una página")
+    pi.actualiza()
+    pi.git("rm", "--quiet", "guia", en=pi.autor)
+    tres = pi.publica("tres", **{"guia/inicio.md": "ahora es una carpeta"})
+    codigo, _ = pi.actualiza()
+    revisar(codigo == 0 and pi.esta_en(tres, "tres", "libreria==1"), "un archivo del bot sí se puede volver carpeta")
 
 
 def correr():

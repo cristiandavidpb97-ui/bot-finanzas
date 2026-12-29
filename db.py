@@ -88,7 +88,25 @@ CREATE TABLE IF NOT EXISTS tasas (
     PRIMARY KEY (usuario_id, mes)
 );
 
+CREATE TABLE IF NOT EXISTS plan (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    usuario_id  INTEGER NOT NULL,
+    fecha       TEXT NOT NULL,                       -- de aquí hasta 'semanal', lo que dice el Excel
+    concepto    TEXT NOT NULL,
+    presupuesto REAL NOT NULL,
+    medio_pago  TEXT,
+    categoria   TEXT NOT NULL,
+    nota        TEXT,
+    semanal     INTEGER NOT NULL DEFAULT 0,
+    fecha_bot   TEXT,                                -- lo que se corrige en el bot: manda sobre el Excel
+    medio_bot   TEXT,
+    cierre      TEXT,                                -- 'completo' o 'descartado' (no lo voy a hacer)
+    creado      TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (usuario_id, fecha, concepto)
+);
+
 CREATE INDEX IF NOT EXISTS idx_mov_usuario_fecha ON transacciones (usuario_id, fecha);
+CREATE INDEX IF NOT EXISTS idx_mov_plan ON transacciones (plan_id);
 """
 
 # Columnas que llegaron después que su tabla. Van aparte porque CREATE TABLE IF NOT EXISTS no le hace nada a
@@ -139,6 +157,34 @@ LEFT JOIN categorias c ON c.clave = m.categoria
 GROUP BY m.usuario_id, m.mes, m.categoria;
 """
 
+# Vista interna: la usa el bot, no el dashboard. Junta lo que dice el Excel con lo que se corrigió en el bot, y suma los
+# gastos unidos a cada cosa planeada. «Hecho» no se guarda, se calcula: si se borra el gasto, vuelve a quedar pendiente.
+VISTA_PLAN = """
+DROP VIEW IF EXISTS plan_detalle;
+CREATE VIEW plan_detalle AS
+SELECT p.id,
+       p.usuario_id,
+       COALESCE(p.fecha_bot, p.fecha)       AS fecha,
+       p.concepto,
+       p.presupuesto,
+       COALESCE(p.medio_bot, p.medio_pago)  AS medio_pago,
+       p.categoria,
+       p.nota,
+       p.semanal,
+       p.cierre,
+       COUNT(t.id)                          AS compras,
+       COALESCE(SUM(t.monto), 0)            AS van,
+       (p.cierre IS 'descartado'
+        OR (COUNT(t.id) > 0
+            AND (p.cierre IS 'completo'
+                 OR SUM(t.monto) >= p.presupuesto
+                 OR (p.semanal = 1 AND date('now', '-5 hours') > date(COALESCE(p.fecha_bot, p.fecha), '+6 days')))
+           ))                               AS hecho
+FROM plan p
+LEFT JOIN transacciones t ON t.plan_id = p.id AND t.usuario_id = p.usuario_id AND t.tipo = 'gasto'
+GROUP BY p.usuario_id, p.id;
+"""
+
 
 # ----------------------------------------------------------------------------- conexión
 
@@ -183,7 +229,7 @@ def crear_esquema(con: sqlite3.Connection) -> None:
     ejecutar_sql(con, TABLAS)
     agregar_columnas(con)
     sincronizar_categorias(con)
-    ejecutar_sql(con, VISTAS)
+    ejecutar_sql(con, VISTAS + VISTA_PLAN)
     if version(con) < VERSION:  # nunca bajar el número: podría ser una base de una versión más nueva
         con.execute(f"PRAGMA user_version = {VERSION}")
 
@@ -477,12 +523,21 @@ def preparar_mes(usuario_id: int, mes: str) -> int:
         return copiados
 
 
+def topes_previstos(usuario_id: int, mes: str) -> dict[str, float]:
+    """{categoría: tope} de un mes que quizá no ha empezado: si todavía no tiene topes, son los que le va a pasar el
+    mes anterior. Solo mira: no prepara el mes ni cambia nada."""
+    with conectar() as con:
+        filas = con.execute("SELECT categoria, monto FROM presupuestos WHERE usuario_id = ? AND mes = ?",
+                            (usuario_id, _mes_con_topes(con, usuario_id, mes)))
+        return {f["categoria"]: f["monto"] for f in filas}
+
+
 def _mes_con_topes(con: sqlite3.Connection, usuario_id: int, mes: str) -> str | None:
-    """El mes anterior más cercano que tiene topes. Salta los meses que nunca se prepararon (si no
+    """El mes más cercano que tiene topes: ese mismo o uno anterior. Salta los meses que nunca se prepararon (si no
     usaste el bot en febrero, marzo trae los de enero), pero se detiene en un mes que se preparó y
     quedó sin topes: eso fue a propósito."""
-    origen = mes_anterior(mes)
-    for _ in range(24):
+    origen = mes
+    for _ in range(25):
         if con.execute("SELECT 1 FROM presupuestos WHERE usuario_id = ? AND mes = ? LIMIT 1",
                        (usuario_id, origen)).fetchone():
             return origen
@@ -490,6 +545,69 @@ def _mes_con_topes(con: sqlite3.Connection, usuario_id: int, mes: str) -> str | 
             return None
         origen = mes_anterior(origen)
     return None
+
+
+# ----------------------------------------------------------------------------- plan de gastos
+
+CAMPOS_PLAN = ("concepto", "presupuesto", "medio_pago", "categoria", "nota", "semanal")  # lo que puede cambiar en el Excel
+
+
+def plan(usuario_id: int) -> list[dict]:
+    """Todo lo que tiene planeado, por fecha, con lo que lleva gastado en cada cosa."""
+    with conectar() as con:
+        filas = con.execute("SELECT * FROM plan_detalle WHERE usuario_id = ? ORDER BY fecha, id", (usuario_id,))
+        return [dict(f) for f in filas]
+
+
+def _identidad(gasto: dict) -> tuple[str, str]:
+    """Con esto se reconoce un gasto planeado cuando el Excel vuelve a llegar: la fecha y el concepto que trae, sin que
+    importen las tildes ni las mayúsculas."""
+    return gasto["fecha"], cats.normalizar(gasto["concepto"])
+
+
+def _comparar_plan(con: sqlite3.Connection, usuario_id: int, gastos: list[dict], sin_entender: list[dict]) -> dict:
+    guardados = {_identidad(f): dict(f) for f in con.execute(
+        """SELECT p.*, (SELECT COUNT(*) FROM transacciones t WHERE t.plan_id = p.id AND t.usuario_id = p.usuario_id)
+                       AS compras
+           FROM plan p WHERE p.usuario_id = ? ORDER BY p.fecha, p.id""", (usuario_id,))}
+    cambios = {"nuevos": [], "cambian": [], "iguales": [], "salen": [], "con_compras": []}
+    for gasto in gastos:
+        antes = guardados.pop(_identidad(gasto), None)
+        if antes is None:
+            cambios["nuevos"].append(gasto)
+        elif any(antes[campo] != gasto[campo] for campo in CAMPOS_PLAN):
+            cambios["cambian"].append({**antes, **gasto, "antes": antes})
+        else:
+            cambios["iguales"].append(antes)
+    # Los que quedan no vienen entre los gastos del Excel
+    siguen = {_identidad(fila) for fila in sin_entender}  # están, pero esta vez no se entendieron: no se tocan
+    for identidad, antes in guardados.items():
+        destino = "iguales" if identidad in siguen else "con_compras" if antes["compras"] else "salen"
+        cambios[destino].append(antes)
+    return cambios
+
+
+def comparar_plan(usuario_id: int, gastos: list[dict], sin_entender: list[dict]) -> dict:
+    """Qué cambiaría en el plan si se guarda lo que trae el Excel. Aquí no se cambia nada."""
+    with conectar() as con:
+        return _comparar_plan(con, usuario_id, gastos, sin_entender)
+
+
+def guardar_plan(usuario_id: int, gastos: list[dict], sin_entender: list[dict]) -> None:
+    """Deja el plan como viene en el Excel. Lo que ya no está en el Excel sale del plan, salvo que tenga compras
+    unidas. Lo corregido en el bot va en sus propias columnas, y aquí no se tocan. Todo o nada."""
+    with conectar() as con:
+        con.execute("BEGIN IMMEDIATE")
+        cambios = _comparar_plan(con, usuario_id, gastos, sin_entender)
+        con.executemany(
+            """INSERT INTO plan (usuario_id, fecha, concepto, presupuesto, medio_pago, categoria, nota, semanal)
+               VALUES (:usuario_id, :fecha, :concepto, :presupuesto, :medio_pago, :categoria, :nota, :semanal)""",
+            [{**gasto, "usuario_id": usuario_id} for gasto in cambios["nuevos"]])
+        con.executemany(
+            """UPDATE plan SET concepto = :concepto, presupuesto = :presupuesto, medio_pago = :medio_pago,
+                               categoria = :categoria, nota = :nota, semanal = :semanal
+               WHERE id = :id AND usuario_id = :usuario_id""", cambios["cambian"])
+        con.executemany("DELETE FROM plan WHERE id = :id AND usuario_id = :usuario_id", cambios["salen"])
 
 
 # ----------------------------------------------------------------------------- tasa de la tarjeta
