@@ -49,6 +49,7 @@ MODELO_POR_DEFECTO = "gemini-3.5-flash-lite"
 MONTO_MAXIMO = 10_000_000_000   # pesos; más que eso es un error de lectura
 HORAS_MAXIMAS = 24              # por turno
 CUOTAS_MAXIMAS = 60             # por compra
+MAX_LETRAS = 500                # de un mensaje, para leer frases sin Gemini
 
 TURNOS = ["HED", "HEN", "RECARGO", "SABADO NOCHE", "DOMINGO"]
 DIAS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
@@ -350,8 +351,35 @@ def _categoria(tipo: str, valor: str) -> str:
 
 
 def _ordenar(texto: str) -> str:
-    """Minúsculas, sin tildes y con un solo espacio entre palabras, para comparar frases."""
-    return " ".join(cats.normalizar(texto).split())
+    """Minúsculas, sin tildes y con un solo espacio entre palabras, para comparar frases. Primero se recorta: hay signos
+    que al normalizar se vuelven 18 letras, y un mensaje lleno de ellos dejaba quieto al bot para todos."""
+    return " ".join(cats.normalizar(texto[:MAX_LETRAS]).split())
+
+
+def leer_monto(texto: str, permitir_cero: bool = False) -> float:
+    """'18000', '300.000', '15k', '20mil', '2.5k' o '1,5 mil' -> pesos. Si no es un monto claro, ValueError."""
+    t = texto.lower().replace("$", "").replace(" ", "")
+    multiplicador = 1
+    for sufijo, valor in (("mil", 1000), ("k", 1000)):
+        if t.endswith(sufijo):
+            t, multiplicador = t[: -len(sufijo)], valor
+            break
+    if not re.fullmatch(r"\d+(?:[.,]\d+)*", t):
+        raise ValueError("monto inválido")
+    partes = re.split(r"[.,]", t)
+    if len(partes) == 1:
+        numero = float(t)
+    elif all(len(p) == 3 for p in partes[1:]):
+        numero = float("".join(partes))              # 300.000 o 1.268.800: puntos de miles
+    elif len(partes) == 2 and multiplicador > 1:
+        numero = float(f"{partes[0]}.{partes[1]}")   # 2.5k o 1,5 mil
+    else:
+        raise ValueError("monto ambiguo")            # 2.5 o 1,5 sin "mil": en pesos no hay centavos
+    numero *= multiplicador
+    minimo_ok = numero >= 0 if permitir_cero else numero > 0
+    if not math.isfinite(numero) or not minimo_ok or numero > MONTO_MAXIMO:
+        raise ValueError("monto fuera de rango")
+    return numero
 
 
 def dice_sin_interes(texto: str) -> bool:
@@ -375,6 +403,18 @@ def paga_cuotas(texto: str, con_tarjeta: bool = False) -> bool:
     return paga or ya_lo_tenia or otro_medio
 
 
+def _dan_el_total(cuotas: int, resto: str, monto: float) -> bool:
+    """"A 12 cuotas DE 100 MIL", y la compra es de 1.200.000: ya dijo cuánto paga cada mes, y no hay nada que sumarle.
+
+    Se comparan los valores, con 1 % de diferencia por si los redondeó. Si 'resto', lo que dice después de "cuotas", no
+    se lee con seguridad ("de 1 millón 200 mil", "de 100 mil más intereses"), quedan los intereses."""
+    cada_una = re.fullmatch(r" de (?:a )?(.*\w)\W*", resto)
+    try:
+        return cada_una is not None and abs(leer_monto(cada_una[1]) * cuotas - monto) <= monto / 100
+    except ValueError:
+        return False
+
+
 def leer_cuotas(texto: str, con_tarjeta: bool = False, monto: float = 0) -> tuple[int | None, bool]:
     """A cuántas cuotas fue la compra y si fue sin intereses: "a 3 cuotas sin interés" -> (3, True).
 
@@ -388,11 +428,7 @@ def leer_cuotas(texto: str, con_tarjeta: bool = False, monto: float = 0) -> tupl
     cuotas = CUOTAS_EN_LETRAS.get(compra[1]) or int(compra[1])
     if not 1 <= cuotas <= CUOTAS_MAXIMAS:
         return None, sin_interes
-    # "A 12 cuotas de 100 mil", y la compra es de 1.200.000: ya dijo cuánto paga cada mes, y no hay nada que sumarle.
-    cada_una = re.match(r" de (?:a )?\$? ?(\d[\d.,]*)(?!\d| ?%| por ciento)", t[compra.end():])
-    if cada_una and f"{monto / cuotas:.0f}".startswith(re.sub(r"\D", "", cada_una[1])):
-        sin_interes = True
-    return cuotas, sin_interes
+    return cuotas, sin_interes or _dan_el_total(cuotas, t[compra.end():], monto)
 
 
 def parece_pago_tarjeta(texto: str, en_gasto: bool = False) -> bool:

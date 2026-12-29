@@ -15,6 +15,7 @@ El plan de la etapa 2, ya aprobado, está en `docs/plan-etapa-2.md`: léelo ante
 - `./venv/bin/python pruebas/pruebas_bot.py` debe terminar en «TODO BIEN».
 - Cada error corregido lleva su prueba. Las pruebas no usan red y no dependen del `.env` ni del día en que se corren.
 - Si cambian las instrucciones o el modelo de Gemini, corre también `probar_ia.py`, que sí consulta a Gemini.
+- Si cambia `actualizar.sh`, corre también `pruebas/pruebas_actualizar.py`.
 
 ## Lo que llega a `main` se instala en la Pi
 

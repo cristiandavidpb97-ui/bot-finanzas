@@ -19,7 +19,6 @@ from __future__ import annotations
 import datetime
 import html
 import logging
-import math
 import os
 import re
 import tempfile
@@ -45,6 +44,7 @@ from telegram.request import HTTPXRequest  # noqa: E402
 import categorias as cats  # noqa: E402
 import db  # noqa: E402
 import ia_gemini  # noqa: E402
+from ia_gemini import leer_monto  # noqa: E402
 
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 ADMIN_ID = int(os.getenv("MI_TELEGRAM_ID", "0") or 0)
@@ -139,32 +139,6 @@ async def contestar(consulta, texto: str | None = None, alerta: bool = False) ->
         await consulta.answer(texto, show_alert=alerta)
     except TelegramError as e:
         log.warning("No pude contestar el toque de un botón: %s", e)
-
-
-def leer_monto(texto: str, permitir_cero: bool = False) -> float:
-    """'18000', '300.000', '15k', '20mil', '2.5k' o '1,5 mil' -> pesos. Si no es un monto claro, ValueError."""
-    t = texto.lower().replace("$", "").replace(" ", "")
-    multiplicador = 1
-    for sufijo, valor in (("mil", 1000), ("k", 1000)):
-        if t.endswith(sufijo):
-            t, multiplicador = t[: -len(sufijo)], valor
-            break
-    if not re.fullmatch(r"\d+(?:[.,]\d+)*", t):
-        raise ValueError("monto inválido")
-    partes = re.split(r"[.,]", t)
-    if len(partes) == 1:
-        numero = float(t)
-    elif all(len(p) == 3 for p in partes[1:]):
-        numero = float("".join(partes))              # 300.000 o 1.268.800: puntos de miles
-    elif len(partes) == 2 and multiplicador > 1:
-        numero = float(f"{partes[0]}.{partes[1]}")   # 2.5k o 1,5 mil
-    else:
-        raise ValueError("monto ambiguo")            # 2.5 o 1,5 sin "mil": en pesos no hay centavos
-    numero *= multiplicador
-    minimo_ok = numero >= 0 if permitir_cero else numero > 0
-    if not math.isfinite(numero) or not minimo_ok or numero > ia_gemini.MONTO_MAXIMO:
-        raise ValueError("monto fuera de rango")
-    return numero
 
 
 def leer_id(texto: str) -> int:
@@ -1349,6 +1323,9 @@ def main():
     logging.basicConfig(level=logging.WARNING, handlers=[salida])
     logging.getLogger("ia_gemini").setLevel(logging.INFO)
     logging.getLogger("bot").setLevel(logging.INFO)
+    # Si Telegram manda una respuesta cortada, la librería la anota completa, con los mensajes de la gente. La falla
+    # igual se sabe: también lanza un error, que no trae ese texto.
+    logging.getLogger("telegram.request").setLevel(logging.CRITICAL)
     if not TOKEN or not ADMIN_ID:
         raise SystemExit("Falta TELEGRAM_TOKEN o MI_TELEGRAM_ID en el archivo .env")
     db.preparar(ADMIN_ID, os.getenv("MI_NOMBRE", "").strip() or "Admin")

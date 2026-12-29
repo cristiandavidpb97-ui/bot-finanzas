@@ -85,7 +85,7 @@ Va sin `sudo`. Lo que pasó queda en `~/actualizar.log`, y las copias de la base
 - **Si se va la luz,** córrelo otra vez cuando vuelva: devuelve la versión que tenías y empieza de nuevo.
 - **Si quedan menos de 300 MB libres,** no empieza: con la tarjeta llena, los archivos quedarían cortados.
 
-La clave de `sudo` solo la pide al final, para reiniciar el bot. Permite que tu usuario reinicie este servicio sin ella: así el script puede terminar, o volver atrás, aunque se haya caído la conexión:
+La clave de `sudo` solo la pide para reiniciar el bot: al final y, si se había ido la luz, también al empezar. Permite que tu usuario reinicie este servicio sin ella: así el script puede terminar, o volver atrás, aunque se haya caído la conexión:
 
 ```bash
 echo "$USER ALL=(root) NOPASSWD: /usr/bin/systemctl restart botfinanzas" | sudo tee /etc/sudoers.d/botfinanzas > /dev/null

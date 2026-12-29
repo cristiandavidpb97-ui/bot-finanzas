@@ -28,8 +28,9 @@ RESPALDOS="$HOME/respaldos_actualizar"
 REGISTRO="$HOME/actualizar.log"
 A_MEDIAS="$HOME/.actualizar.a_medias"   # existe mientras se actualiza: la versión de antes y la nueva
 ESPACIO_MINIMO=300   # MB libres para empezar: si la tarjeta se llena, los archivos quedan cortados
-# Archivos que nunca deben venir de GitHub: pisarían o expondrían tus datos de la Pi.
-PROHIBIDO='(^|/)(\.env([.~-].*)?|[^/]*\.(db|sqlite3?)([.-].*)?|(credenciales|credentials|client_secret|service_account|token)[^/]*\.json|presupuestos_[^/]*\.json|[^/]*\.(conf|pem|key)|deploy_key[^/]*|id_(rsa|ed25519|ecdsa)[^/]*)$'
+# Archivos que nunca deben venir de GitHub: pisarían o expondrían tus datos de la Pi. Tampoco una carpeta con ese
+# nombre, y por eso termina en (/|$): para poner una carpeta «.env», git borra tu archivo .env sin avisar.
+PROHIBIDO='(^|/)(\.env([.~-].*)?|[^/]*\.(db|sqlite3?)([.-].*)?|(credenciales|credentials|client_secret|service_account|token)[^/]*\.json|presupuestos_[^/]*\.json|[^/]*\.(conf|pem|key)|deploy_key[^/]*|id_(rsa|ed25519|ecdsa)[^/]*)(/|$)'
 
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
 PY="./venv/bin/python"
@@ -74,6 +75,21 @@ CONGELADO=""    # la lista de librerías que había
 # Los archivos que la versión $NUEVA trae por primera vez.
 nuevos() { git diff -z --no-renames --name-only --diff-filter=A "$ANTES" "$NUEVA"; }
 
+# Los archivos tuyos que están donde va uno nuevo. Si GitHub trae «notas/hoy.txt», también estorba un archivo tuyo que
+# se llame «notas»: para poner la carpeta, git lo borraría sin avisar. Con -L cuentan los enlaces, aunque lleven a una
+# memoria que hoy no está conectada.
+estorban() {
+  nuevos | while IFS= read -r -d '' ruta; do
+    if [ -e "$ruta" ] || [ -L "$ruta" ]; then echo "$ruta"; fi
+    while [[ "$ruta" == */* ]]; do
+      ruta="${ruta%/*}"
+      if { [ -f "$ruta" ] || [ -L "$ruta" ]; } && ! git ls-files --error-unmatch -- "$ruta" >/dev/null 2>&1; then
+        echo "$ruta"
+      fi
+    done
+  done | sort -u
+}
+
 # Devuelve el código y las librerías a la versión $ANTES. Solo dice que volvió si de verdad pudo;
 # si no, deja la marca para que este script lo termine la próxima vez.
 volver() {
@@ -110,6 +126,15 @@ if [ -s "$A_MEDIAS" ]; then
   CONGELADO=requirements.txt         # cuando se usa, ya es otra vez el de la versión anterior
   volver || exit 1
   PIP_CAMBIO=0
+  # Cuando volvió la luz, la Pi prendió el bot con lo que había en la carpeta, que podía ser la versión nueva. Hasta que
+  # no se reinicie sigue con ella, aunque el código ya sea el de antes.
+  echo "$ANTES $NUEVA" > "$A_MEDIAS"   # si no se puede reiniciar, la próxima vez se intenta de nuevo
+  echo "♻️  Reiniciando el bot con esa versión (si te pide una clave, es la de tu usuario en la Pi)..."
+  if ! sudo systemctl restart "$SERVICIO"; then
+    echo "❌ No pude reiniciar el bot, y puede que siga con la versión nueva. Corre este script otra vez."
+    exit 1
+  fi
+  rm -f "$A_MEDIAS"
 fi
 
 if ! git -c core.fileMode=false diff --quiet || ! git -c core.fileMode=false diff --cached --quiet; then
@@ -145,7 +170,7 @@ if [ -n "$MALOS" ]; then
   exit 1
 fi
 
-MIOS="$(nuevos | xargs -0 -r ls -d -- 2>/dev/null)"
+MIOS="$(estorban)"
 if [ -n "$MIOS" ]; then
   echo "❌ En la Pi ya hay archivos con el mismo nombre que unos nuevos de GitHub, y no quiero pisarlos:"
   printf '     %s\n' "$MIOS"

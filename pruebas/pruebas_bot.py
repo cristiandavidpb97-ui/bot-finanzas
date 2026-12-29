@@ -19,6 +19,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import time
 import traceback
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -978,8 +979,18 @@ async def prueba_sin_interes():
     texto = await comando(bot.registrar_gasto, "1200000 compras Televisor a 12 cuotas de 100 mil")
     revisar(all("12 cuotas de $100.000, sin intereses" in t for t in (r.text, texto)),
             "si dice de cuánto es cada cuota, no le suma intereses, tampoco en /gasto")
-    revisar([ia_gemini.leer_cuotas(f"tv a 12 cuotas de {t}", True, 1200000) for t in ("100.000", "114 mil", "10 % de interés")]
-            == [(12, True), (12, False), (12, False)], "solo si las cuentas dan: 12 por 100 mil es 1.200.000")
+    # Solo si las cuentas dan: 12 por 100 mil es 1.200.000. Si no se lee con seguridad, quedan los intereses.
+    for frase, total, dan in [("tv a 12 cuotas de 100.000", 1200000, True), ("tv a 12 cuotas de a $100 mil.", 1200000, True),
+                              ("nevera a 3 cuotas de 333 mil", 1000000, True), ("tv a 12 cuotas de 102 mil", 1200000, False),
+                              ("tv a 12 cuotas de 114 mil", 1200000, False), ("tv a 12 cuotas de 10 % de interés", 1200000, False),
+                              ("moto 12 millones a 12 cuotas de 1 millón 200 mil", 12000000, False),
+                              ("moto 12 millones a 12 cuotas de 1'200.000", 12000000, False),
+                              ("moto 12 millones a 12 cuotas de 1 palo 200", 12000000, False),
+                              ("tv a 12 cuotas de 100 mil más intereses", 1200000, False)]:
+        revisar(ia_gemini.leer_cuotas(frase, True, total)[1] == dan, f"«{frase}» {'es sin intereses' if dan else 'lleva intereses'}")
+    r = await dice("cama a 10 cuotas de 100 mil", categoria="compras", monto=100000, medio_pago="tarjeta")
+    revisar(ultimo("cuotas", "sin_interes") == (10, 0) and "sin intereses" not in r.text,
+            "si Gemini toma el valor de una cuota como el total, no quedan 10 cuotas de $10.000 sin intereses")
     texto = await comando(bot.registrar_gasto, "600000 compras Celular a 6 meses sin intereses")
     revisar(ultimo("medio_pago", "sin_interes") == (None, 1) and bot.PREGUNTA_MEDIO in texto, "en /gasto tampoco se pierde")
 
@@ -1007,6 +1018,7 @@ async def prueba_corregir_cuotas():
     db.agregar_movimiento(ANA, "2026-12-18", "gasto", "compras", 50000, "Camisa", "tarjeta")
     revisar(all(["No encontré" in await comando(bot.fijar_cuotas, f"{mov} {n}", ANA) for n in (12, 0)])
             and db.movimiento(ADMIN, mov)["cuotas"] == 6, "/cuotas no toca lo ajeno")
+    revisar(db.quitar_cuotas(ANA, mov) is None and db.movimiento(ADMIN, mov)["cuotas"] == 6, "y quitar_cuotas tampoco")
     enorme = "9" * 30
     revisar("No encontré un gasto" in await comando(bot.fijar_cuotas, f"{enorme} 3")
             and "No encontré" in await comando(bot.borrar_gasto, enorme), "con un ID enorme, /cuotas y /borrar no lo encuentran")
@@ -1346,6 +1358,49 @@ async def prueba_topes():
             u = escribe("/tope", ANA)
             await bot.fijar_tope(u, contexto(*args))
             revisar(respuesta in u.message.enviados[0].text, f"/tope {' '.join(args)}: lo explica")
+
+
+def todo_lo_de(uid):
+    """Todas las filas de una persona, en cualquier tabla que tenga dueño."""
+    with db.conectar() as con:
+        con_dueno = [t for t in sorted(db.tablas(con))
+                     if "usuario_id" in {c["name"] for c in con.execute(f"PRAGMA table_info({t})")}]
+        return {t: [tuple(f) for f in con.execute(f"SELECT * FROM {t} WHERE usuario_id = ?", (uid,))] for t in con_dueno}
+
+
+async def prueba_cada_quien_lo_suyo():
+    """Dos personas con lo mismo: el mismo mes, la misma categoría y las mismas alertas. Aquí se llama a db sin pasar por
+    los comandos: cada consulta debe filtrar por la persona, aunque quien la llame ya lo haya revisado."""
+    base_nueva()
+    mes, tope_de = "2026-12", {ADMIN: 50000, ANA: 100000}
+    for uid, gasto in ((ADMIN, 45000), (ANA, 70000)):
+        db.fijar_tope(uid, mes, "comida", tope_de[uid])
+        db.agregar_movimiento(uid, "2026-12-01", "gasto", "comida", gasto, "Mercado", "tarjeta", 3, True)
+        for nivel in (80, 100):
+            db.marcar_alerta(uid, mes, "comida", nivel)
+    de_ana = db.agregar_movimiento(ANA, "2026-12-02", "gasto", "comida", 40000, "Cena", "efectivo")
+    mio = db.agregar_movimiento(ADMIN, "2026-12-02", "gasto", "comida", 30000, "Cena", "tarjeta", 6)
+    db.fijar_tasa(ADMIN, "2026-12", 28)
+    revisar([(db.total(u, mes), db.gastado(u, mes, "comida"), dict(db.por_categoria(u, mes))["comida"], db.tope(u, mes, "comida"))
+             for u in (ADMIN, ANA)] == [(155000, 125000, 125000, 50000), (110000, 110000, 110000, 100000)],
+            "los totales y los topes son los de cada quien")
+
+    antes = todo_lo_de(ADMIN)
+    db.fijar_medio(ANA, mio, "efectivo")
+    db.fijar_cuotas(ANA, mio, 12)
+    db.quitar_cuotas(ANA, mio)
+    revisar(db.borrar_movimiento(ANA, mio) is None and db.movimiento(ANA, mio) is None and db.gasto(ANA, mio) is None
+            and todo_lo_de(ADMIN) == antes, "con el ID de otro no se ve ni se cambia nada")
+    db.borrar_movimiento(ANA, de_ana)  # le quedan 70 mil de 100 mil
+    revisar(not db.alerta_enviada(ANA, mes, "comida", 100) and db.alerta_enviada(ADMIN, mes, "comida", 100)
+            and todo_lo_de(ADMIN) == antes, "al borrar un gasto se sueltan sus alertas, y solo las suyas")
+    db.fijar_tope(ANA, mes, "comida", 0)
+    db.repetir_tasa(ANA, "2027-01")
+    revisar(todo_lo_de(ADMIN) == antes and db.tasa(ANA, "2027-01") is None, "ni al cambiar el tope o la tasa")
+    db.fijar_tope(ANA, "2026-11", "uber", 90000)
+    db.preparar_mes(ANA, "2027-01")
+    revisar([t["categoria"] for t in db.topes(ANA, "2027-01")] == ["uber"] and todo_lo_de(ADMIN) == antes,
+            "y un mes nuevo trae los últimos topes propios, no los de otro")
 
 
 async def prueba_consultas():
@@ -1771,6 +1826,11 @@ async def prueba_fallas():
         await bot.registrar_gasto(u, contexto("5000", "comida"))
     revisar("No pude guardar" in r.text and "No pude guardar" in u.message.enviados[0].text, "si no guardó, lo dice")
 
+    pesado = "a 3 cuotas tarjeta " + "@" * 2000 + "\ufdfa" * 2077  # al normalizar ese signo, salen 18 letras
+    inicio = time.perf_counter()
+    await dice(pesado)
+    revisar(len(pesado) == 4096 and time.perf_counter() - inicio < 1, "un mensaje hecho para eso no deja quieto al bot")
+
     u, c = escribe("algo"), contexto()
     c.error = RuntimeError("inesperado")
     with TestLog("bot"):
@@ -1837,20 +1897,24 @@ async def prueba_arranque():
             return 200, json.dumps({"ok": True, "result": quien_soy if metodo == "getMe" else True}).encode()
         if pedidos.count(metodo) == 1:
             return 401, b'{"ok": false, "error_code": 401, "description": "Unauthorized"}'
+        if pedidos.count(metodo) == 2:  # una respuesta que se cortó a la mitad
+            return 200, b'{"ok": true, "result": [{"update_id": 1, "message": {"text": "el secreto de Ana'
         escuchando.set()
         await asyncio.sleep(0.01)
         return 200, b'{"ok": true, "result": []}'
     app = capturado["app"]
-    with patch.object(HTTPXRequest, "do_request", telegram_falso), TestLog("telegram.ext.Updater") as log:
+    with patch.object(HTTPXRequest, "do_request", telegram_falso), TestLog("telegram") as log:
         await app.initialize()
         await app.updater.start_polling()
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(escuchando.wait(), 5)
+            await asyncio.wait_for(escuchando.wait(), 10)
         with contextlib.suppress(InvalidToken):
             await app.updater.stop()
         await app.shutdown()
     revisar(escuchando.is_set() and "rechazó el token" in log.texto,
             "si Telegram rechaza el token una sola vez, sigue escuchando en vez de quedarse sordo")
+    revisar("Invalid server response" in log.texto and "secreto" not in log.texto,
+            "si Telegram manda una respuesta cortada, el registro dice que falló, sin los mensajes de la gente")
 
     manejadores = capturado["app"].handlers[0]
     comandos = [h for h in manejadores if isinstance(h, CommandHandler)]
@@ -1878,7 +1942,8 @@ async def correr():
               ("Corregir las cuotas", prueba_corregir_cuotas), ("Tasa de la tarjeta", prueba_tasa),
               ("La tasa de cada quien", prueba_tasa_de_cada_quien), ("La tasa, el día 1", prueba_tasa_dia_1),
               ("Cambio de versión", prueba_cambio_de_version), ("probar_ia.py", prueba_probar_ia),
-              ("Topes y alertas", prueba_topes), ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar),
+              ("Topes y alertas", prueba_topes), ("Cada quien lo suyo", prueba_cada_quien_lo_suyo),
+              ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar),
               ("Tareas del día 1", prueba_dia_1), ("El día 1, si algo falla", prueba_dia_1_con_fallas),
               ("Gemini (sin llamar a Google)", prueba_gemini),
               ("Turnos", prueba_turnos), ("Cuando algo falla", prueba_fallas), ("Arranque", prueba_arranque)]
