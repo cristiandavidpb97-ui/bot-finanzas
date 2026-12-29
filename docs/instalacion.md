@@ -12,7 +12,7 @@ En todos los comandos, `USUARIO` es el dueño del repositorio en GitHub.
 | `MI_TELEGRAM_ID` | Tu número de usuario de Telegram; lo dice [@userinfobot](https://t.me/userinfobot) |
 | `GEMINI_API_KEY` | [Google AI Studio](https://aistudio.google.com/apikey) |
 
-Los turnos de trabajo son opcionales. Si los quieres, crea una cuenta de servicio en Google Cloud, guarda su llave como `credenciales.json` en la carpeta del bot y comparte tu hoja de cálculo con el correo de esa cuenta. La hoja debe tener una pestaña `Registro_Bot`, y su nombre va en `HOJA_NOMINA`.
+Los turnos de trabajo son opcionales. Si los quieres, crea una cuenta de servicio en Google Cloud, guarda su llave como `credenciales.json` en la carpeta del bot (con `chmod 600 credenciales.json`, para que solo la lea tu usuario) y comparte tu hoja de cálculo con el correo de esa cuenta. La hoja debe tener una pestaña `Registro_Bot`, y su nombre va en `HOJA_NOMINA`.
 
 ## 2. Instala
 
@@ -26,7 +26,7 @@ cp .env.ejemplo .env && chmod 600 .env
 nano .env
 ```
 
-Comprueba que todo funciona antes de seguir. Las primeras pruebas no usan internet; las segundas hacen quince consultas a Gemini:
+Comprueba que todo funciona antes de seguir. Las primeras pruebas no usan internet; las segundas le mandan unas veinte frases a Gemini y tardan unos dos minutos:
 
 ```bash
 ./venv/bin/python pruebas/pruebas_bot.py
@@ -79,9 +79,13 @@ El respaldo no incluye `.env` ni `credenciales.json`: guárdalos en un gestor de
 ~/bot_finanzas/actualizar.sh
 ```
 
-Va sin `sudo`. Si se cae la conexión SSH a mitad de camino, el script sigue solo; lo que pasó queda en `~/actualizar.log`. Las copias de la base que hace antes de cada actualización quedan en `~/respaldos_actualizar`.
+Va sin `sudo`. Lo que pasó queda en `~/actualizar.log`, y las copias de la base que hace antes de cada actualización, en `~/respaldos_actualizar`.
 
-Si `sudo` te pide clave, permite que tu usuario reinicie este servicio sin ella. Así el script puede volver atrás aunque se haya caído la conexión:
+- **Si se cae la conexión SSH,** el script sigue solo.
+- **Si se va la luz,** córrelo otra vez cuando vuelva: devuelve la versión que tenías y empieza de nuevo.
+- **Si quedan menos de 300 MB libres,** no empieza: con la tarjeta llena, los archivos quedarían cortados.
+
+La clave de `sudo` solo la pide al final, para reiniciar el bot. Permite que tu usuario reinicie este servicio sin ella: así el script puede terminar, o volver atrás, aunque se haya caído la conexión:
 
 ```bash
 echo "$USER ALL=(root) NOPASSWD: /usr/bin/systemctl restart botfinanzas" | sudo tee /etc/sudoers.d/botfinanzas > /dev/null
@@ -109,9 +113,11 @@ Debe responder `ok` y la cantidad de movimientos. Si `rclone lsf` no muestra nad
 | Síntoma | Qué revisar |
 |---|---|
 | El bot no responde | `journalctl -u botfinanzas -n 50 --no-pager` |
+| Se fue la luz mientras se actualizaba | Corre otra vez `~/bot_finanzas/actualizar.sh` |
+| «Telegram rechazó el token» | `TELEGRAM_TOKEN` en el `.env`; si lo cambiaste en @BotFather, pon el nuevo |
 | «Otro programa está usando el mismo token» | Hay dos bots prendidos: `pgrep -af bot.py` debe mostrar uno |
 | «La clave de Gemini no es válida» o «El modelo no está disponible» | `GEMINI_API_KEY` y `GEMINI_MODEL` en el `.env`; después, `probar_ia.py` |
 | «No encontré la hoja…» | `HOJA_NOMINA`, la pestaña `Registro_Bot` y que la hoja esté compartida con la cuenta de servicio |
 | El respaldo avisa que no pudo subir | `rclone lsd gdrive:`; si perdió el permiso, `rclone config reconnect gdrive:` |
 
-Antes de compartir una captura del registro, tapa cualquier línea con `api.telegram.org/bot`: ahí va el token.
+El registro del bot tapa el token de Telegram. Aun así, antes de compartir una captura revisa que no salga ninguna línea con `api.telegram.org/bot`: las que escribieron versiones viejas sí lo traen.
