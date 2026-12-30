@@ -1,6 +1,6 @@
 # Plan de la etapa 2
 
-**Estado:** aprobado. Fases 1 a 5 hechas, y también la entrada al dashboard; sigue la 6. Al terminar cada una se anota aquí.
+**Estado:** aprobado. Fases 1 a 6 hechas, y también la entrada al dashboard; sigue la 7. Al terminar cada una se anota aquí.
 
 El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcular la factura de la tarjeta. El dashboard, que es otro proyecto, lee el resultado en cuatro vistas. Los montos, fechas, días de corte y tasas de los ejemplos son inventados.
 
@@ -307,6 +307,12 @@ La cuenta la hace la vista `v_tarjeta`. `/tarjeta` lee de ahí y el dashboard ta
 - Con «Crédito» pregunta también las cuotas. La respuesta queda en ese mensaje, con [Cambiar], y sale el siguiente. «Después» no guarda nada y lo salta.
 - Incluye lo planeado sin medio, y de eso pregunta solo el medio. Si importas el Excel otra vez, manda lo que contestaste.
 - Al final sale la factura otra vez.
+
+El resumen del día 1 termina con los intereses de la próxima factura, si los tiene:
+
+```
+💳 En la factura del 10 de enero llegan $6.235 de intereses.
+```
 
 **Base:** tabla `saldos_tarjeta`, columna `tarjeta_desde` en `usuarios` y vista `v_tarjeta`. Se llenan `corte_tarjeta` y `pago_tarjeta`, y `se_paga_el` en `v_plan`.
 

@@ -2851,12 +2851,25 @@ async def mandar_a_todos(context, nombre: str, mes: str, armar) -> None:
             log.exception("No pude armar un mensaje del día 1 para %s; lo intento más tarde", uid)
 
 
+def texto_reporte(uid: int, mes: str) -> str:
+    """El resumen de un mes y, si en la próxima factura de la tarjeta llegan intereses, cuántos."""
+    texto = f"🔔 <b>Tu reporte mensual</b>\n\n{reporte_mes(uid, mes)}"
+    try:
+        proxima = next(iter(por_pagar(uid)), None)
+    except Exception:  # sin ese renglón el resumen sirve igual
+        log.exception("No pude calcular los intereses de %s para el reporte", uid)
+        return texto
+    if proxima and proxima["intereses"]:
+        texto += f"\n\n💳 En la factura del {dia_largo(proxima['fecha_pago'])} llegan {pesos(proxima['intereses'])} de intereses."
+    return texto
+
+
 def mensaje_reporte(u: dict, mes: str) -> tuple | None:
     # La base anota las horas en UTC, cinco adelante: quien llegó el 31 a las 8 p. m., ahí sale como del 1.
     creado = datetime.datetime.fromisoformat(u["creado"]).replace(tzinfo=datetime.timezone.utc).astimezone(ZONA)
     if not u["reportes"] or db.mes_de(creado) > mes:  # no los quiere, o llegó después de ese mes
         return None
-    return f"🔔 <b>Tu reporte mensual</b>\n\n{reporte_mes(u['telegram_id'], mes)}", None
+    return texto_reporte(u["telegram_id"], mes), None
 
 
 def mensaje_topes(u: dict, mes: str) -> tuple:
@@ -2921,8 +2934,7 @@ async def probar_reporte(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not es_admin(fila):
         return
     mes = db.mes_anterior(db.mes_de(hoy()))
-    await update.message.reply_text(f"🔔 <b>Tu reporte mensual</b>\n\n{reporte_mes(fila['telegram_id'], mes)}",
-                                    parse_mode=HTML)
+    await update.message.reply_text(texto_reporte(fila["telegram_id"], mes), parse_mode=HTML)
 
 
 async def manejar_error(update: object, context: ContextTypes.DEFAULT_TYPE):

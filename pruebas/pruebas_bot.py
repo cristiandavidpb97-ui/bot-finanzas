@@ -5678,6 +5678,45 @@ async def prueba_completar_y_algo_cambia():
                     "si ya compraste eso del plan, no hay nada que preguntar" + (": sigue con lo que falta" if queda else ""))
 
 
+async def prueba_intereses_del_dia_1():
+    """El resumen del día 1 dice cuántos intereses llegan en la próxima factura."""
+    ejemplo_de_tarjeta()
+
+    async def reporte(uid=ADMIN):
+        """Lo que recibe esa persona, una sola vez aunque se intente dos."""
+        c = contexto()
+        await bot.reporte_mensual(c)
+        await bot.reporte_mensual(c)
+        return [a.args[1] for a in c.bot.send_message.await_args_list if a.args[0] == uid]
+    reloj_de_la_base("2027-01-01")
+    with dia(2027, 1, 1, 8):
+        [texto] = await reporte()
+        resumen, _, linea = texto.rpartition("\n\n")
+        revisar(resumen == f"🔔 <b>Tu reporte mensual</b>\n\n{bot.reporte_mes(ADMIN, '2026-12')}"
+                and linea == "💳 En la factura del 10 de enero llegan $6.235 de intereses.", "va al final del resumen")
+        revisar(await comando(bot.probar_reporte) == texto, "/testreporte muestra lo mismo")
+    for hoy, linea in (("2027-02-01", "del 10 de febrero llegan $4.157"), ("2027-03-01", "del 10 de marzo llegan $2.078"), ("2027-04-01", "")):
+        reloj_de_la_base(hoy)
+        with dia(2027, int(hoy[5:7]), 1, 8):
+            [texto] = await reporte()
+            revisar((linea in texto) if linea else "💳" not in texto, f"el {hoy}: {linea or 'ya no llegan intereses, y no dice nada'}")
+    base_nueva()
+    a_credito(300000, el(12), 3)
+    db.fijar_tasa(ADMIN, "2026-12", 28)
+    with dia(2027, 1, 1, 8):
+        [texto] = await reporte()
+        revisar("Diciembre de 2026" in texto and "💳" not in texto, "a quien no ha dicho los días de su tarjeta, solo le llega el resumen")
+        db.fijar_tarjeta(ADMIN, 20, 10, "2027-01-01")
+        db.fijar_tarjeta_desde(ADMIN, "2026-12-01")
+        db.fijar_saldo(ADMIN, "2027-01", 0)
+        with patch.object(db, "factura", side_effect=sqlite3.OperationalError("database is locked")), TestLog("bot") as log:
+            texto = await comando(bot.probar_reporte)
+        revisar(texto == f"🔔 <b>Tu reporte mensual</b>\n\n{bot.reporte_mes(ADMIN, '2026-12')}" and "intereses" in log.texto,
+                "y si no se puede calcular la factura, el resumen llega igual")
+        db.fijar_cuotas(ADMIN, ultimo("id")[0], 1)
+        revisar("💳" not in await comando(bot.probar_reporte), "a 1 cuota no hay intereses, y no dice nada")
+
+
 def factura_aparte(gastos, plan, saldos, tasas, corte, pago, desde, hoy):
     """Lo que debe decir v_tarjeta de una persona, hecho con otro código: sin SQL, y caminando los días de uno en uno."""
     un_dia = datetime.timedelta(days=1)
@@ -6544,6 +6583,7 @@ async def correr():
               ("Los botones de la factura", prueba_botones_de_la_factura), ("La misma factura, hecha aparte", prueba_factura_aparte),
               ("Completarlos", prueba_completarlos), ("Qué se completa", prueba_completar_solo_eso),
               ("Completar, y algo cambia", prueba_completar_y_algo_cambia),
+              ("Los intereses, el día 1", prueba_intereses_del_dia_1),
               ("/dashboard", prueba_dashboard), ("Dos códigos a la vez", prueba_dos_codigos_a_la_vez),
               ("Sin acceso no hay código", prueba_codigo_sin_acceso), ("El código no deja rastro", prueba_codigo_sin_rastro),
               ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar),
