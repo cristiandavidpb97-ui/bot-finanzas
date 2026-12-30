@@ -120,16 +120,32 @@ def fecha_bonita(fecha: str) -> str:
     return datetime.date.fromisoformat(fecha).strftime("%d/%m/%Y")
 
 
+def queda_lejos(dia: datetime.date) -> bool:
+    """Si esa fecha queda a más de medio año. Ahí ya no es obvio de cuál año es, y hay que decirlo."""
+    return abs((dia - hoy()).days) > 180
+
+
 def dia_corto(fecha: str) -> str:
-    """'2026-12-28' -> '28 dic'. El año solo sale si esa fecha queda a más de medio año: ahí ya no es obvio cuál es."""
+    """'2026-12-28' -> '28 dic'"""
     dia = datetime.date.fromisoformat(fecha)
-    anio = f" {dia.year}" if abs((dia - hoy()).days) > 180 else ""
-    return f"{dia.day} {MESES[dia.month][:3]}{anio}"
+    return f"{dia.day} {MESES[dia.month][:3]}{f' {dia.year}' if queda_lejos(dia) else ''}"
+
+
+def dia_largo(fecha: str) -> str:
+    """'2027-01-10' -> '10 de enero'"""
+    dia = datetime.date.fromisoformat(fecha)
+    return f"{dia.day} de {MESES[dia.month]}{f' de {dia.year}' if queda_lejos(dia) else ''}"
 
 
 def cuantos(n: int, uno: str, varios: str) -> str:
     """'1 gasto', '40 gastos'"""
     return f"{n} {uno if n == 1 else varios}"
+
+
+def con_y(textos: list[str]) -> str:
+    """['enero', 'febrero', 'marzo'] -> 'enero, febrero y marzo'"""
+    *primeros, ultimo = textos
+    return f"{', '.join(primeros)} y {ultimo}" if primeros else ultimo
 
 
 def en_mensajes(lineas: list[str]) -> list[str]:
@@ -297,6 +313,7 @@ def texto_ayuda(fila: dict) -> str:
         "/gastos – tus últimos movimientos\n"
         "/borrar 12 – borra el movimiento 12\n"
         "/cuotas 12 3 – el gasto 12 fue con crédito, a 3 cuotas; /cuotas 12 0 se las quita\n"
+        "/tarjeta – cuánto va tu próxima factura (o /tarjeta 3 para la de marzo)\n"
         "/tasa – la tasa de tu tarjeta; /tasa 29,1 la cambia\n"
         "/categorias – las categorías y sus claves\n"
         "/exportar – todos tus movimientos en Excel\n"
@@ -1458,8 +1475,7 @@ def enumerar(gastos: list[dict]) -> str:
     ids = [str(numero) for numero in sorted(gasto["id"] for gasto in gastos)]
     if len(ids) > 30:
         ids[29:] = [f"{len(ids) - 29} más"]
-    *primeras, ultima = ids
-    return f"{', '.join(primeras)} y {ultima}" if primeras else ultima
+    return con_y(ids)
 
 
 def nombre_gasto(gasto: dict) -> str:
@@ -2105,6 +2121,251 @@ async def mover(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await enviar(context, uid, texto, reply_markup=InlineKeyboardMarkup([[boton_deshacer(plan_id, cambio[plan_id])]]))
 
 
+# ============================================================================ la factura de la tarjeta
+
+COMO_TARJETA = ("💳 Te digo cuánto va tu factura si me cuentas qué día corta tu tarjeta y qué día la pagas:\n"
+                "<code>/tarjeta corte 20 pago 10</code>\nLos dos salen en el extracto.")
+
+
+def por_pagar(uid: int) -> list[dict]:
+    """Las facturas que no se han pagado, hasta la de lo que se compra hoy: una o dos. Ninguna si no ha dicho los días de su
+    tarjeta. La que ya cerró no sale si la persona dijo que no trae nada más y tampoco tiene compras: quizá ya la pagó."""
+    dia = str(hoy())
+    abierta = db.factura(uid, dia=dia)
+    if abierta is None:
+        return []
+    anterior = db.factura(uid, mes=db.mes_anterior(db.mes_de(abierta["fecha_pago"])))
+    if anterior["fecha_pago"] >= dia and (anterior["total_estimado"] or anterior["tu_saldo"] is None):
+        return [anterior, abierta]
+    return [abierta]
+
+
+def lineas_factura(f: dict, pide_saldo: bool) -> list[str]:
+    """Una factura, renglón por renglón. Las sumas vienen de v_tarjeta, la vista que también lee el dashboard: aquí solo se
+    escriben. Con 'pide_saldo' dice si falta el saldo, para que el total no parezca completo."""
+    sin_saldo = pide_saldo and f["tu_saldo"] is None
+    ya_cerro, ya_paso = f["corte_hasta"] < str(hoy()), f["fecha_pago"] < str(hoy())
+    periodo = f"compras del {dia_corto(f['corte_desde'])} al {dia_corto(f['corte_hasta'])}"
+    lineas = [f"💳 <b>{'Se pagó' if ya_paso else 'Se paga'} el {dia_largo(f['fecha_pago'])}</b> · "
+              f"{'ya cerró' if ya_cerro and not ya_paso else periodo}"]
+    if sin_saldo:
+        lineas.append("Tu saldo: sin escribir")
+    for nombre, valor in (("Tu saldo", f["tu_saldo"]), ("Cuotas de compras anteriores", f["cuotas_anteriores"]),
+                          ("Compras", f["compras"]), ("Pendientes del plan", f["pendientes_plan"])):
+        if valor:
+            lineas.append(f"{nombre}: {pesos(valor)}")
+    if f["total_estimado"]:
+        intereses = f" · de eso, {pesos(f['intereses'])} son intereses" if f["intereses"] else ""
+        lineas.append(f"<b>Total: {pesos(f['total_estimado'])}</b>{intereses}")
+    elif not sin_saldo:
+        lineas.append("No tengo nada de esa factura." if ya_cerro else "Todavía no tiene nada.")
+    if sin_saldo:
+        mes = int(f["fecha_pago"][5:7])
+        lineas += [f"✏️ <code>/tarjeta saldo 350000 {mes}</code> – lo que llega en ella y no está aquí",
+                   f"<code>/tarjeta saldo 0 {mes}</code> – si no trae nada más{', o ya la pagaste' if ya_cerro else ''}"]
+    return lineas
+
+
+def lo_que_falta(uid: int, mes: str | None = None) -> list[tuple[str, dict]]:
+    """Lo que no se puede sumar bien: los gastos sin medio de pago o sin cuotas y, después, lo
+    pendiente del plan sin medio de pago. Va desde el día en que la persona empezó a sumar hasta el corte que viene o, con
+    'mes', solo lo de la factura que se paga ese mes."""
+    factura = db.factura(uid, mes=mes) if mes else db.factura(uid, dia=str(hoy()))
+    if factura is None:  # no ha dicho los días de su tarjeta
+        return []
+    desde, hasta = factura["corte_desde"], factura["corte_hasta"]
+    if not mes:
+        desde = db.usuario(uid)["tarjeta_desde"]
+    gastos = db.sin_completar(uid, desde, hasta)
+    planeado = [p for p in db.plan(uid)
+                if not p["hecho"] and not p["medio_pago"] and p["dia_compra"] and desde <= p["dia_compra"] <= hasta]
+    return [("gasto", g) for g in gastos] + [("plan", p) for p in planeado]
+
+
+def avisos_factura(uid: int, faltan: list[tuple[str, dict]], atrasadas: int, facturas: list[dict]) -> list[str]:
+    """Por qué la cuenta de esas facturas puede no ser exacta."""
+    lineas = []
+    gastos = [g for que, g in faltan if que == "gasto" and not g["medio_pago"]]
+    planeado = [p for que, p in faltan if que == "plan"]
+    if gastos or planeado:
+        cuales = [cuantos(len(gastos), "gasto", "gastos")] if gastos else []
+        if planeado:
+            cuales.append(cuantos(len(planeado), "cosa del plan", "cosas del plan"))
+        total = sum(g["monto"] for g in gastos) + sum(p["presupuesto"] - p["van"] for p in planeado)
+        suman = "suma" if len(gastos) + len(planeado) == 1 else "suman"
+        lineas.append(f"Sin medio de pago, así que no {suman}: {con_y(cuales)} ({pesos(total)}).")
+    sin_cuotas = len(faltan) - len(gastos) - len(planeado)
+    if sin_cuotas:
+        lineas.append(cuantos(sin_cuotas, "compra sin confirmar cuotas cuenta como 1.",
+                              "compras sin confirmar cuotas cuentan como 1."))
+    if lineas:
+        lineas[0] = f"⚠️ {lineas[0]}"
+    if atrasadas:
+        lineas.append("⏰ " + cuantos(atrasadas, "cosa del plan con crédito ya pasó y sigue pendiente. Si ya la compraste, "
+                                                "puede estar contada dos veces.",
+                                     "cosas del plan con crédito ya pasaron y siguen pendientes. Las que ya compraste pueden "
+                                     "estar contadas dos veces."))
+    return lineas + avisos_tasa(uid, facturas)
+
+
+def avisos_tasa(uid: int, facturas: list[dict]) -> list[str]:
+    """Con qué tasa se calcularon los intereses de esas facturas, si no es la del mes de la compra."""
+    prestadas = {}  # {de qué mes es la tasa: [en qué meses se compró]}. None si no hay ninguna tasa
+    for mes in db.meses_con_intereses(uid, facturas[0], facturas[-1]):
+        tasa = db.tasa(uid, mes)
+        if tasa is None or tasa["mes"] != mes:
+            prestadas.setdefault(tasa and tasa["mes"], []).append(mes)
+    lineas = []
+    for origen, meses in prestadas.items():
+        cuando = f"en {nombre_mes(meses[0])}"
+        if len(meses) > 1:
+            cuando = f"entre {nombre_mes(meses[0])} y {nombre_mes(meses[-1])}"
+        compras = f"💡 Lo que compraste a cuotas {cuando}"
+        if origen:
+            tasa = porcentaje(db.tasa(uid, origen)["tasa_ea"])
+            lineas.append(f"{compras} usa la tasa de {nombre_mes(origen)} ({tasa} E.A.). Si cambió: "
+                          f"<code>{como_escribir_tasa(meses[-1])}</code>")
+        else:
+            lineas.append(f"{compras} no suma intereses, porque me falta tu tasa: "
+                          f"<code>{como_escribir_tasa(meses[0])}</code>")
+    return lineas[-3:]  # las más recientes: con años de compras a cuotas, el mensaje no puede crecer sin fin
+
+
+def mensaje_tarjeta(uid: int, mes: str | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Las facturas por pagar, hasta la de lo que se compra hoy, o solo la que se paga ese mes. Debajo va lo que falta para que
+    la cuenta dé, y las otras facturas en botones."""
+    sin_pagar = por_pagar(uid)
+    if not sin_pagar:
+        return COMO_TARJETA, None
+    primera, abierta = sin_pagar[0]["fecha_pago"], sin_pagar[-1]["fecha_pago"]
+    facturas = [db.factura(uid, mes=mes)] if mes else sin_pagar
+    fechas = [f["fecha_pago"] for f in facturas]
+    partes = [lineas_factura(f, pide_saldo=f["fecha_pago"] == primera) for f in facturas]
+    faltan, atrasadas = lo_que_falta(uid, mes), 0
+    if abierta in fechas:  # lo del plan que ya pasó y sigue pendiente se suma en ella
+        atrasadas = sum(p["sin_revisar"] and p["medio_pago"] == "tarjeta" for p in db.plan(uid))
+    partes.append(avisos_factura(uid, faltan, atrasadas, facturas))
+    otras = [f["fecha_pago"] for f in db.facturas(uid) if f["fecha_pago"] >= str(hoy()) and f["fecha_pago"] not in fechas]
+    botones = [InlineKeyboardButton(dia_largo(fecha), callback_data=f"tarjeta:{db.mes_de(fecha)}") for fecha in otras[:12]]
+    filas = [botones[i:i + 2] for i in range(0, len(botones), 2)]
+    if atrasadas:
+        filas.append([InlineKeyboardButton("🔗 Ponerse al día", callback_data="aldia")])
+    if otras:
+        partes.append(["Otras facturas:"])
+    return "\n\n".join("\n".join(parte) for parte in partes if parte), InlineKeyboardMarkup(filas) if filas else None
+
+
+# ---- /tarjeta con más palabras. Estas funciones leen lo que sigue y lo guardan. El texto del ValueError es para la persona
+
+def guardar_dias(uid: int, args: list[str]) -> str:
+    """/tarjeta corte 20 pago 10"""
+    try:
+        dias = dict(zip(args[::2], args[1::2], strict=True))  # {'corte': '20', 'pago': '10'}
+        corte, pago = int(dias["corte"]), int(dias["pago"])
+        if len(args) > 4 or not (1 <= corte <= 31 and 1 <= pago <= 31):
+            raise ValueError("no son los días de una tarjeta")
+    except (KeyError, ValueError):
+        raise ValueError("Escríbelo así: <code>/tarjeta corte 20 pago 10</code>") from None
+    db.fijar_tarjeta(uid, corte, pago, str(hoy()))
+    facturas = por_pagar(uid)
+    primera, abierta = facturas[0]["fecha_pago"], facturas[-1]["fecha_pago"]
+    desde, mes = datetime.date.fromisoformat(db.usuario(uid)["tarjeta_desde"]), int(primera[5:7])
+    antes = desde - datetime.timedelta(days=16)  # un día cualquiera de antes, para el ejemplo
+    return (f"✅ Tu tarjeta corta el {corte} y se paga el {pago}.\n"
+            f"Lo que compres hoy llega en la factura del {dia_largo(abierta)}.\n\n"
+            f"Sumo tus compras desde el {dia_largo(str(desde))}. Lo de antes lo escribes tú:\n"
+            f"<code>/tarjeta saldo 350000 {mes}</code> – lo que llega en la de {MESES[mes]} y no está aquí\n"
+            f"<code>/tarjeta desde {antes.day}/{antes.month}</code> – para sumar desde otro día")
+
+
+def guardar_desde(uid: int, args: list[str], dia: datetime.date) -> str:
+    """/tarjeta desde 5/12"""
+    try:
+        _, texto = args
+        desde = leer_fecha(texto, dia)
+        if desde > dia:
+            raise ValueError("ese día no ha llegado")
+    except ValueError:
+        raise ValueError("Escribe un día que ya haya pasado, así: <code>/tarjeta desde 5/12</code>\n"
+                         f"Si es de otro año, escríbelo también: 5/12/{dia.year - 1}") from None
+    db.fijar_tarjeta_desde(uid, str(desde))
+    return f"✅ Sumo tus compras desde el {dia_largo(str(desde))}. En tus saldos va solo lo de antes."
+
+
+def guardar_saldo(uid: int, args: list[str], dia: datetime.date) -> tuple[str, str | None]:
+    """/tarjeta saldo 350000 1. Si esa factura no es de las que salen en /tarjeta, devuelve también su mes, para mostrarla."""
+    try:
+        _, monto, *cual = args
+        if len(cual) not in (1, 2):
+            raise ValueError("falta el mes")
+        saldo, mes = leer_monto(monto, permitir_cero=True), leer_mes(cual, dia, cercano=True)
+    except ValueError:
+        raise ValueError("Escribe el monto y el mes en que se paga: <code>/tarjeta saldo 350000 1</code>") from None
+    se_paga = db.factura(uid, mes=mes)["fecha_pago"]
+    if se_paga < str(hoy()) and len(cual) == 1:  # en diciembre, «12» puede ser la que ya se pagó o la del otro año
+        raise ValueError(f"La factura de {nombre_mes(mes)} ya se pagó. Si hablas de otra, escribe también el año: "
+                         f"<code>/tarjeta saldo {esc(monto)} {int(mes[5:7])} {int(mes[:4]) + 1}</code>")
+    db.fijar_saldo(uid, mes, saldo)
+    trae = f"trae {pesos(saldo)} que no están aquí" if saldo else "no trae nada más"
+    en_el_resumen = str(hoy()) <= se_paga <= por_pagar(uid)[-1]["fecha_pago"]
+    return f"✅ Listo: la factura del {dia_largo(se_paga)} {trae}.", None if en_el_resumen else mes
+
+
+def leer_factura(args: list[str], dia: datetime.date) -> str:
+    """/tarjeta 3"""
+    try:
+        return leer_mes(args, dia, cercano=True)
+    except ValueError:
+        raise ValueError("Usa el número del mes en que se paga. Ejemplo: /tarjeta 3 o /tarjeta 3 2027") from None
+
+
+async def ver_tarjeta(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/tarjeta: cuánto va la próxima factura; /tarjeta 3, la que se paga en marzo. Con «corte», «desde» o «saldo» guarda lo que
+    hace falta para calcularla."""
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    uid, dia, args = fila["telegram_id"], fecha_mensaje(update), [arg.lower() for arg in context.args]
+    listo, mes = "", None
+    try:
+        if args and args[0] in ("corte", "pago"):
+            await update.message.reply_text(guardar_dias(uid, args), parse_mode=HTML)
+            return
+        if args and fila["corte_tarjeta"]:  # sin esos días no hay facturas: mensaje_tarjeta dice cómo empezar
+            if args[0] == "desde":
+                listo = guardar_desde(uid, args, dia)
+            elif args[0] == "saldo":
+                listo, mes = guardar_saldo(uid, args, dia)
+            else:
+                mes = leer_factura(args, dia)
+    except ValueError as e:
+        await update.message.reply_text(f"⚠️ {e}", parse_mode=HTML)
+        return
+    texto, teclado = mensaje_tarjeta(uid, mes)
+    await update.message.reply_text(f"{listo}\n\n{texto}" if listo else texto, parse_mode=HTML, reply_markup=teclado)
+
+
+async def responder_tarjeta(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Los botones con las otras facturas, debajo de /tarjeta: cada uno muestra la suya en un mensaje nuevo."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        mes = consulta.data.partition(":")[2]
+        datetime.date.fromisoformat(f"{mes}-01")
+    except ValueError:
+        await contestar(consulta)
+        return
+    try:
+        mensaje = mensaje_tarjeta(uid, mes) if esta_activa(uid) else None
+    except Exception:
+        log.exception("No pude mostrar la factura de %s", uid)
+        await contestar(consulta, "No pude calcular esa factura. Intenta de nuevo.", alerta=True)
+        return
+    await contestar(consulta)
+    if mensaje:
+        await enviar(context, uid, mensaje[0], reply_markup=mensaje[1])
+
+
 # ============================================================================ consultas
 
 async def ver_gastos(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2546,6 +2807,7 @@ async def al_iniciar(app):
         BotCommand("gastos", "Tus últimos movimientos"),
         BotCommand("borrar", "Borrar un movimiento por su ID"),
         BotCommand("cuotas", "A cuántas cuotas fue un gasto"),
+        BotCommand("tarjeta", "Cuánto va tu próxima factura"),
         BotCommand("tasa", "La tasa de tu tarjeta"),
         BotCommand("categorias", "Las categorías y sus claves"),
         BotCommand("exportar", "Tus movimientos en Excel"),
@@ -2605,6 +2867,7 @@ def main():
     app.add_handler(CommandHandler("gastos", ver_gastos, filters=solo_nuevos))
     app.add_handler(CommandHandler("borrar", borrar_gasto, filters=solo_nuevos))
     app.add_handler(CommandHandler("cuotas", fijar_cuotas, filters=solo_nuevos))
+    app.add_handler(CommandHandler("tarjeta", ver_tarjeta, filters=solo_nuevos))
     app.add_handler(CommandHandler("tasa", fijar_tasa, filters=solo_nuevos))
     app.add_handler(CommandHandler("resumen", resumen, filters=solo_nuevos))
     app.add_handler(CommandHandler("mes", consultar_mes, filters=solo_nuevos))
@@ -2624,6 +2887,7 @@ def main():
     app.add_handler(CallbackQueryHandler(responder_medio, pattern=r"^medio:"))
     app.add_handler(CallbackQueryHandler(responder_gasto_normal, pattern=r"^gasto:"))
     app.add_handler(CallbackQueryHandler(responder_cuotas, pattern=r"^cuotas:"))
+    app.add_handler(CallbackQueryHandler(responder_tarjeta, pattern=r"^tarjeta:"))
     app.add_handler(CallbackQueryHandler(responder_tasa, pattern=r"^tasa:"))
     app.add_handler(CallbackQueryHandler(responder_plan, pattern=r"^plan:"))
     app.add_handler(CallbackQueryHandler(responder_mes_plan, pattern=r"^verplan:"))

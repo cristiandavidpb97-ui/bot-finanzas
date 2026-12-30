@@ -12,6 +12,7 @@ Está hecho en Python y corre las 24 horas en una Raspberry Pi 4.
 - **Medio de pago.** Si no lo dijiste, lo pregunta con botones: crédito, débito o efectivo.
 - **Cuotas e intereses.** «Zapatos 300 mil a 3 cuotas» queda con crédito, y te dice cuántos intereses vas a pagar con la tasa que tenía tu tarjeta ese mes. El día 1 te pregunta si la tasa cambió.
 - **Plan de gastos.** Le mandas un Excel con lo que piensas gastar, te muestra un resumen y solo lo guarda si confirmas. Al registrar un gasto te pregunta si es alguno de los que tenías planeados, y `/plan` dice cuánto ahorras y qué falta. «Ponerse al día» une en grupo los que ya habías registrado, y por los demás pregunta de a uno.
+- **Factura de la tarjeta.** Con los días de corte y de pago, `/tarjeta` dice cuánto va la próxima factura: tus compras, las cuotas de las anteriores, los intereses y lo que falta por comprar del plan.
 - **Entrada al tablero web.** `/dashboard` te da un código para entrar al tablero, que es otro proyecto. Dura 10 minutos y sirve una sola vez.
 - **No cuenta dos veces.** Pagar la factura de la tarjeta no es un gasto, porque cada compra ya se registró. El bot lo reconoce y no la suma.
 - **Tus datos son tuyos.** `/exportar` manda todos tus movimientos en Excel.
@@ -39,7 +40,7 @@ flowchart LR
 
 | Archivo | Para qué sirve |
 |---|---|
-| `bot.py` | Conversación en Telegram: cuentas, registro, botones, topes, cuotas, plan, reportes y tareas del día 1 |
+| `bot.py` | Conversación en Telegram: cuentas, registro, botones, topes, cuotas, plan, factura, reportes y tareas del día 1 |
 | `ia_gemini.py` | Le pide a Gemini que entienda cada mensaje y revisa la respuesta |
 | `plan_excel.py` | Lee el Excel del plan en un proceso aparte, con un tope de memoria y otro de tiempo |
 | `parecidos.py` | Busca qué gastos y qué cosas del plan se parecen, en qué orden ofrecerlos y cuáles son pareja segura |
@@ -58,12 +59,13 @@ flowchart LR
 | `transacciones` | Cada gasto o ingreso: fecha, categoría, monto, descripción, medio de pago, cuotas, dueño y a qué cosa del plan pertenece |
 | `presupuestos` | El tope de cada categoría, por persona y mes |
 | `tasas` | La tasa de la tarjeta de cada persona, mes por mes |
+| `saldos_tarjeta` | Lo que llega en cada factura y no está en el bot, como cuotas viejas y seguro |
 | `plan` | Lo que cada persona planea gastar, con lo que corrigió en el bot |
-| `usuarios` | Cuentas, con su rol, su estado (pendiente, activa o rechazada) y el SHA-256 de su código para el tablero |
+| `usuarios` | Cuentas, con su rol, su estado (pendiente, activa o rechazada), los días de su tarjeta y el SHA-256 de su código para el tablero |
 | `categorias` | Copia de `categorias.py`, para que las consultas muestren nombres |
 | `alertas` y `hechos` | Qué avisos y tareas ya se hicieron, para no repetirlos |
 
-Las vistas `v_movimientos`, `v_presupuesto_mes`, `v_plan`, `v_plan_mes` y `v_cuentas` son el contrato con el tablero: él lee las vistas y no las tablas, así el esquema puede cambiar por dentro sin romperlo. `plan_detalle` es solo para el bot. Por ejemplo, en qué se fue el presupuesto de diciembre:
+Las vistas `v_movimientos`, `v_presupuesto_mes`, `v_plan`, `v_plan_mes`, `v_tarjeta` y `v_cuentas` son el contrato con el tablero: él lee las vistas y no las tablas, así el esquema puede cambiar por dentro sin romperlo. `plan_detalle` es solo para el bot. Por ejemplo, en qué se fue el presupuesto de diciembre:
 
 ```sql
 SELECT categoria_nombre, presupuesto, gastado, pct

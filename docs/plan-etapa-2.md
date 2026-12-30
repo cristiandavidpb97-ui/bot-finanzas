@@ -274,23 +274,41 @@ Compras: $212.000
 Pendientes del plan: $638.000
 Total: $1.134.157 · de eso, $4.157 son intereses
 
-⚠️ 4 gastos sin medio de pago ($62.000) no están sumados,
-y 2 sin confirmar cuotas cuentan como 1.
-[Completarlos]
+⚠️ Sin medio de pago, así que no suman: 2 gastos y 1 cosa del plan ($62.000).
+2 compras sin confirmar cuotas cuentan como 1.
+⏰ 1 cosa del plan con crédito ya pasó y sigue pendiente. Si ya la compraste, puede estar contada dos veces.
+
+Otras facturas:
+[10 de marzo]
+[🔗 Ponerse al día]
 ```
 
+La cuenta la hace la vista `v_tarjeta`. `/tarjeta` lee de ahí y el dashboard también, así nunca dicen números distintos.
+
 - `/tarjeta corte 20 pago 10`: los días de cada persona. Lo comprado hasta el corte se paga en el siguiente día de pago; lo del día después, un mes más tarde. Si un mes no tiene ese día, usa el último.
-- `/tarjeta desde 21/12`: el primer día de compras que suma el bot. Todo lo anterior va en tus saldos. Si no lo escribes, es el día después del último corte.
-- `/tarjeta saldo 180000 2`: lo que llega en la factura de febrero y no está en el bot, como cuotas viejas y seguro. Hay un saldo por factura, y con 0 se quita.
-- «Completarlos» pregunta el medio y las cuotas, uno por uno, y solo desde la fecha de `/tarjeta desde`. Incluye los planeados sin medio.
-- Lo planeado con tarjeta se supone a 1 cuota. Si la factura ya cerró, los pendientes son 0.
-- Si la tasa es de un mes anterior, dice de cuál. El resumen del día 1 dice cuántos intereses llegan en la próxima factura.
+- `/tarjeta desde 5/12`: el primer día de compras que suma el bot. Todo lo anterior va en tus saldos. Si no lo escribes, es el día después del último corte. Queda guardado y no se mueve cada mes.
+- `/tarjeta saldo 180000 2`: lo que llega en la factura de febrero y no está en el bot, como cuotas viejas y seguro. Hay un saldo por factura, y el 0 también es una respuesta: no trae nada más, por ejemplo porque ya la pagaste. Si tampoco tiene compras, no sale.
+- Si falta el saldo de la primera factura que muestra, dice «Tu saldo: sin escribir», para que el total no parezca completo, y cómo escribirlo. El de las siguientes no lo pide.
+- `/tarjeta 3` muestra solo la que se paga en marzo. Los botones de «Otras facturas» hacen lo mismo.
+- **Pendientes del plan** es lo planeado con crédito, y se supone a 1 cuota. Lo que va a medias y lo semanal suman solo lo que les falta. Lo hecho, «No lo haré» y «Iba en otra compra» no suman, y una compra que cubrió dos cosas cuenta una sola vez.
+- **Lo atrasado** se suma en la factura abierta, porque se compraría hoy: si ya cerró, los pendientes son 0. Una semana que terminó ya no se va a comprar, así que no suma en ninguna y solo cuenta en el aviso ⏰.
+- Si la tasa es de un mes anterior, dice de cuál.
 
-**Base:** tabla `saldos_tarjeta`, columna `tarjeta_desde` en `usuarios` y vista `v_tarjeta`. Se llenan `corte_tarjeta` y `pago_tarjeta`.
+**Base:** tabla `saldos_tarjeta`, columna `tarjeta_desde` en `usuarios` y vista `v_tarjeta`. Se llenan `corte_tarjeta` y `pago_tarjeta`, y `se_paga_el` en `v_plan`.
 
-**Pruebas:** el día del corte y el siguiente; cambio de año; cortes 29, 30 y 31 en febrero; corte 5 con pago 25; dos personas con días distintos; una factura cerrada; una compra a 3 cuotas repartida en 3 facturas; nada anterior a la fecha se suma.
+**Pruebas:**
 
-**Riesgo:** el banco puede anotar una compra un día después y pasarla a la otra factura. Un planeado atrasado cuya factura ya cerró no sale en ninguna hasta que lo muevas: `/tarjeta` dice cuántos hay. Los intereses de tus cuotas viejas van dentro del saldo que escribes, así que no salen en «intereses».
+- El día del corte y el siguiente; cambio de año; cortes 29, 30 y 31 en febrero; corte 5 con pago 25; dos personas con días distintos.
+- Una factura cerrada; una compra a 3 cuotas repartida en 3 facturas; nada anterior a la fecha se suma.
+- Lo atrasado pasa a la factura abierta, y una semana que terminó no suma en ninguna.
+- `v_tarjeta` da lo mismo que una cuenta hecha aparte, día por día, con compras, cuotas, tasas y planes al azar de dos personas.
+
+**Riesgos:**
+
+- El banco puede anotar una compra un día después y pasarla a la otra factura. También cobra los intereses por días, así que pueden variar un poco.
+- Lo que ya compraste y no has unido cuenta dos veces: como compra y como pendiente. `/tarjeta` dice cuántos atrasados hay.
+- Supone que pagas cada factura completa. Si quedas debiendo, eso va en tu saldo, igual que los intereses de tus cuotas viejas.
+- Si cambias los días de tu tarjeta, las facturas anteriores también se calculan con los nuevos.
 
 ## Fase 7. Fechas clave
 
@@ -335,8 +353,9 @@ Todas las vistas llevan `usuario_id`. `v_movimientos` no cambia.
 
 El dashboard abre la base solo para leer, y debe correr con el mismo usuario del bot. Aunque solo lea, SQLite crea dos archivos al lado de la base (`-wal` y `-shm`): si quedan a nombre de otro usuario, el bot no puede guardar.
 
-- **`v_plan`**, una fila por cosa del plan: id, fecha, mes, concepto, categoria, categoria_nombre, presupuesto, medio_pago, hecho (1 o 0), gastado y diferencia (presupuesto − gastado), estado (pendiente, ahorrado, justo, deficit), se_paga_el (NULL hasta la fase 6, y si no es con tarjeta), nota, cuenta_en, cerrado_por, semanal (1 o 0), van y sin_revisar (1 o 0). Cuando está hecho, `medio_pago` y `se_paga_el` son los reales.
+- **`v_plan`**, una fila por cosa del plan: id, fecha, mes, concepto, categoria, categoria_nombre, presupuesto, medio_pago, hecho (1 o 0), gastado y diferencia (presupuesto − gastado), estado (pendiente, ahorrado, justo, deficit), se_paga_el (el día en que se paga su factura), nota, cuenta_en, cerrado_por, semanal (1 o 0), van y sin_revisar (1 o 0). Cuando está hecho, `medio_pago` y `se_paga_el` son los reales.
   - Mientras no esté hecho, gastado, diferencia, cuenta_en y cerrado_por van en NULL.
+  - `se_paga_el` va en NULL si no es con tarjeta, si es «No lo haré», si es una semana que terminó sin compras, o si la persona no ha dicho los días de su tarjeta.
   - `cerrado_por` dice cómo se cerró: `compra`, `otra_compra` («Iba en otra compra») o `no_lo_hare`.
   - `cuenta_en` es el mes en que suma su plata: el de su última compra o, si es «No lo haré», el que tenía planeado.
   - `van` es cuánto suman sus compras, esté hecha o no. Sin compras, 0.
@@ -347,7 +366,11 @@ El dashboard abre la base solo para leer, y debe correr con el mismo usuario del
   - `fuera`, `fuera_cuantos`, `fuera_desde` y `fuera_hasta`: los gastos que no estaban en el plan, cuántos son, y desde qué día y hasta cuál se cuentan. Si ese mes no se cuentan, los dos días van en NULL.
   - `ahorro`: presupuesto − gastado − fuera. Negativo es déficit.
   - `en_curso_gastado` y `en_curso_presupuesto`: lo que va a medias.
-- **`v_tarjeta`**, una fila por factura: fecha_pago, corte_desde, corte_hasta, saldo_previo (el que escribes más las cuotas siguientes de compras ya registradas), compras (la primera cuota de lo comprado en ese corte), pendientes_plan (0 si ya cerró), total_estimado, intereses (ya están dentro del total).
+- **`v_tarjeta`**, una fila por factura que tenga algo, también las que ya se pagaron. Va en pesos enteros: el total da lo mismo que sumar lo que se ve.
+  - `fecha_pago`, `corte_desde` y `corte_hasta`: cuándo se paga, y las compras de qué días trae.
+  - `saldo_previo`: tu saldo más las cuotas siguientes de compras ya registradas. Las dos partes también van solas, en `tu_saldo` y `cuotas_anteriores`. Si `tu_saldo` es NULL, falta escribirlo; si es 0, no trae nada más.
+  - `compras`: la primera cuota de lo comprado en ese corte. `pendientes_plan`: lo que falta por comprar del plan (0 si ya cerró).
+  - `total_estimado`: la suma de los tres. Los `intereses` ya están dentro de esa suma.
 - **`v_fechas_clave`:** id, fecha, tipo (ingreso, pago_tarjeta), descripcion, esperado, real (NULL mientras no pase), hecho (1 o 0).
 - **`v_cuentas`**, una fila por cuenta aprobada: usuario_id, nombre, codigo (SHA-256 del código vigente, en hexadecimal), codigo_vence (`YYYY-MM-DD HH:MM:SS`, en UTC). Los dos últimos van en NULL si no hay código o si ya venció.
   - El SHA-256 es el de los 8 números como texto, con sus ceros a la izquierda, y va en minúsculas. El de `00000042` empieza por `9eb28d78`.
