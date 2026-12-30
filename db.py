@@ -931,8 +931,9 @@ def unir_grupo(usuario_id: int, parejas: list[tuple[dict, list[dict]]], completa
 
 
 def corregir(usuario_id: int, cosas: list[dict], **nuevo) -> dict:
-    """Cambia esas columnas en unas cosas del plan: cómo se cerró ('cierre'), en qué otra compra iba ('va_con') o su fecha
-    ('fecha_bot'). La que haya cambiado desde que la persona la vio no se toca. Devuelve lo mismo que unir_grupo()."""
+    """Cambia esas columnas en unas cosas del plan: cómo se cerró ('cierre'), en qué otra compra iba ('va_con'), su fecha
+    ('fecha_bot') o cómo se va a pagar ('medio_bot'). La que haya cambiado desde que la persona la vio no se toca. Devuelve lo
+    mismo que unir_grupo()."""
     cambio = {}
     with conectar() as con:
         con.execute("BEGIN IMMEDIATE")

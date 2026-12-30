@@ -2695,7 +2695,8 @@ async def atiende_boton(b, c=None):
                "medio": bot.responder_medio, "cuotas": bot.responder_cuotas, "gasto": bot.responder_gasto_normal,
                "aldia": bot.responder_al_dia, "grupo": bot.responder_grupo, "ver": bot.responder_ver, "rev": bot.responder_revision,
                "com": bot.responder_completo, "fal": bot.responder_completo, "des": bot.responder_deshacer,
-               "verplan": bot.responder_mes_plan, "tarjeta": bot.responder_tarjeta}
+               "verplan": bot.responder_mes_plan, "tarjeta": bot.responder_tarjeta, "completar": bot.responder_completar,
+               "dato": bot.responder_dato}
     await atiende[b.callback_query.data.split(":")[0]](b, c or contexto())
 
 
@@ -5110,7 +5111,8 @@ Pendientes del plan: $638.000
 ⏰ 1 cosa del plan con crédito ya pasó y sigue pendiente. Si ya la compraste, puede estar contada dos veces.
 
 Otras facturas:""", "/tarjeta dice lo mismo, en dos facturas: la que ya cerró y la de lo que compras hoy")
-        revisar(botones(r) == [{"10 de marzo": "tarjeta:2027-03"}, {"🔗 Ponerse al día": "aldia"}], "las demás salen en botones")
+        revisar(botones(r) == [{"10 de marzo": "tarjeta:2027-03"}, {"Completarlos (5)": "completar:"}, {"🔗 Ponerse al día": "aldia"}],
+                "las demás salen en botones, y también lo que falta")
         marzo_, enero_ = [await responde(r, "10 de marzo"), await orden_a(bot.ver_tarjeta, "1")]
         revisar(marzo_.text == "💳 <b>Se paga el 10 de marzo</b> · compras del 21 ene al 20 feb\nCuotas de compras anteriores: $102.078\n"
                                "<b>Total: $102.078</b> · de eso, $2.078 son intereses\n\nOtras facturas:"
@@ -5485,6 +5487,195 @@ async def prueba_botones_de_la_factura():
             b = await elige(r, "10 de marzo")
         revisar(aviso_de(b) == ("No pude calcular esa factura. Intenta de nuevo.", True) and "No pude mostrar la factura" in log.texto
                 and "350" not in log.texto, "si la base falla, lo dice, y en el registro no quedan montos")
+
+
+async def prueba_completarlos():
+    """Lo que falta para que la factura dé, uno por uno."""
+    ejemplo_de_tarjeta()
+    ids = {g["descripcion"]: g["id"] for g in db.ultimos(ADMIN, 99)}
+    del_mercado = next(g["id"] for g in db.ultimos(ADMIN, 99) if g["descripcion"] == "Mercado" and g["fecha"] == "2026-12-29")
+    CUOTAS = [["1", "2", "3", "6"], ["12", "24", "36", "Otro"]]
+
+    def como_quedo(descripcion):
+        g = db.gasto(ADMIN, ids[descripcion])
+        return g["medio_pago"], g["cuotas"]
+
+    def ve(r):
+        return [list(fila) for fila in botones(r)]
+    with dia(2026, 12, 30):
+        resumen = await orden_a(bot.ver_tarjeta)
+        taxi = await responde(resumen, "Completarlos (5)")
+        revisar(taxi.text == f"1 de 5 · 22 dic · Taxi · $9.000 (ID {ids['Taxi']})\n¿Cómo lo pagaste?"
+                and ve(taxi) == [["💳 Crédito", "🏦 Débito", "💵 Efectivo"], ["Después"]], "empieza por el gasto más viejo, en un mensaje nuevo")
+        helado = await responde(taxi, "Efectivo")
+        revisar(taxi.text == f"22 dic · Taxi · $9.000 (ID {ids['Taxi']})\n💳 Medio de pago: Efectivo" and ve(taxi) == [["Cambiar"]]
+                and como_quedo("Taxi") == ("efectivo", None), "la respuesta se guarda y queda en ese mensaje, con «Cambiar»")
+        revisar(helado.text == f"2 de 5 · 26 dic · Helado · $8.000 (ID {ids['Helado']})\n¿Cómo lo pagaste?", "y sale el siguiente")
+        nada = await responde(helado, "Crédito")
+        revisar(nada is None and helado.text == f"2 de 5 · 26 dic · Helado · $8.000 (ID {ids['Helado']})\n💳 Crédito. ¿A cuántas cuotas?"
+                and ve(helado) == [*CUOTAS, ["Después"]], "con «Crédito» pregunta las cuotas en el mismo mensaje")
+        pastillas = await responde(helado, "3")
+        revisar(helado.text == f"26 dic · Helado · $8.000 (ID {ids['Helado']})\n💳 3 cuotas de unos $2.778\nPagarás cerca de $333 de intereses (28 % E.A.)"
+                and ve(helado) == [["Cambiar"]] and como_quedo("Helado") == ("tarjeta", 3), "y ahí sí queda contestada")
+        revisar(pastillas.text == f"3 de 5 · 28 dic · Pastillas · $15.000 (ID {ids['Pastillas']})\n💳 Crédito. ¿A cuántas cuotas?",
+                "si ya se sabía que fue con crédito, pregunta solo las cuotas")
+        antes, nada = todo_lo_de(ADMIN), await responde(pastillas, "Después")
+        revisar(nada is None and pastillas.text == f"4 de 5 · 29 dic · Mercado · $87.000 (ID {del_mercado})\n💳 Crédito. ¿A cuántas cuotas?"
+                and todo_lo_de(ADMIN) == antes, "«Después» no guarda nada, y pone el siguiente en el mismo mensaje")
+        plan = await responde(pastillas, "Otro")
+        revisar(pastillas.text == f"29 dic · Mercado · $87.000 (ID {del_mercado})\n💳 Crédito. Por ejemplo, para 10: /cuotas {del_mercado} 10\n"
+                                  f"Si es una promoción: /cuotas {del_mercado} 10 sin interes" and ve(pastillas) == [["Cambiar"]],
+                "«Otro» dice cómo escribirlas, y sigue")
+        transporte = en_plan("Transporte (semana)")["id"]
+        revisar(plan.text == f"5 de 5 · sem. 4 ene · Transporte · $45.000 ({transporte} de tu plan)\n¿Cómo lo vas a pagar?"
+                and ve(plan) == [["💳 Crédito", "🏦 Débito", "💵 Efectivo"], ["Después"]], "al final va lo del plan")
+        fin = await responde(plan, "Crédito")
+        revisar(plan.text == f"sem. 4 ene · Transporte · $45.000 ({transporte} de tu plan)\n💳 Medio de pago: Crédito" and ve(plan) == [["Cambiar"]]
+                and en_plan("Transporte (semana)")["medio_pago"] == "tarjeta", "de lo planeado pregunta solo el medio")
+        revisar(fin.text == (await orden_a(bot.ver_tarjeta)).text and "Pendientes del plan: $683.000" in fin.text
+                and "2 compras sin confirmar cuotas" in fin.text and "Sin medio" not in fin.text and "Completarlos (2)" in str(botones(fin)),
+                "cuando no hay más, sale la factura con lo que quedó sin contestar")
+
+        for toques, dice_, queda in ((["Cambiar"], "¿Cómo lo pagaste?", ("tarjeta", 3)), (["Crédito"], "💳 Crédito. ¿A cuántas cuotas?", ("tarjeta", 3)),
+                                     (["1"], "💳 Crédito, a 1 cuota: sin intereses", ("tarjeta", 1)),
+                                     (["Cambiar", "Débito"], "💳 Medio de pago: Débito", ("debito", None))):
+            nuevo = await responde(helado, *toques)
+            revisar(nuevo is None and helado.text == f"26 dic · Helado · $8.000 (ID {ids['Helado']})\n{dice_}" and como_quedo("Helado") == queda
+                    and "Después" not in str(botones(helado)), f"«{' → '.join(toques)}» corrige ese, y no repite la que sigue")
+        await responde(plan, "Cambiar", "Efectivo")
+        revisar(en_plan("Transporte (semana)")["medio_pago"] == "efectivo", "también lo del plan")
+        db.guardar_plan(ADMIN, [cosa("Transporte (semana)", 45000, el(4, 1), "uber", "debito")], [])
+        revisar(en_plan("Transporte (semana)")["medio_pago"] == "efectivo", "y si importas el Excel otra vez, manda lo que dijiste aquí")
+
+
+async def prueba_completar_solo_eso():
+    """Qué se pregunta y qué no."""
+    base_nueva()
+    reloj_de_la_base("2026-12-30")
+    mi_tarjeta()
+    db.guardar_plan(ADMIN, [cosa("Zapatos", 200000, el(15, 1), "compras", "tarjeta"), cosa("Viaje", 90000, el(15, 1), "viajes"),
+                            cosa("Regalo", 50000, el(25, 1), "regalos"), cosa("Olvidado", 70000, el(10), "salud")], [])
+    viejo, enero, sin_nombre = compra(1000, "2026-12-04"), compra(2000, "2026-12-05"), compra(3000, "2026-12-21 23:59:59", descripcion="")
+    zapatos = compra(4000, el(21), en_plan("Zapatos")["id"], descripcion="<b>Tenis</b> " + "y medias " * 20)
+    compra(30000, el(22), en_plan("Viaje")["id"], medio="efectivo")
+    compra(5000, el(22), uid=ANA)
+
+    async def recorre(boton):
+        """Todas las preguntas, tocando «Después» en cada una."""
+        r = toca(boton)
+        c = contexto()
+        await atiende_boton(r, c)
+        r, vistas = Enviado(c.bot.send_message.await_args.args[1], c.bot.send_message.await_args.kwargs), []
+        while "Después" in str(botones(r)) and len(vistas) < 20:  # con tope: un error no puede dejar la prueba dando vueltas
+            vistas.append(r.text)
+            await elige(r, "Después")
+        return vistas, r.text
+    with dia(2026, 12, 30):
+        vistas, fin = await recorre("completar:")
+        revisar(vistas == [
+            f"1 de 5 · 5 dic · Compra · $2.000 (ID {enero})\n¿Cómo lo pagaste?",
+            f"2 de 5 · 21 dic · &lt;b&gt;Tenis&lt;/b&gt; y medi…s y medias y medias · $4.000 (ID {zapatos})\n¿Cómo lo pagaste? Lo planeaste con crédito.",
+            f"3 de 5 · 21 dic · Gasto · $3.000 (ID {sin_nombre})\n¿Cómo lo pagaste?",
+            f"4 de 5 · 10 dic · Olvidado · $70.000 ({en_plan('Olvidado')['id']} de tu plan)\n¿Cómo lo vas a pagar?",
+            f"5 de 5 · 15 ene · Viaje · faltan $60.000 ({en_plan('Viaje')['id']} de tu plan)\n¿Cómo lo vas a pagar?"],
+            "recorre primero los gastos y después lo del plan, hasta el próximo corte, y recuerda con qué lo planeaste")
+        revisar(fin == await comando(bot.ver_tarjeta) and viejo not in [m["id"] for m in db.sin_completar(ADMIN, "2026-01-01", "2027-12-31")],
+                "nunca pregunta por lo de antes. Si dejas todo para después, vuelve la factura")
+        for mes, cuantas, boton in (("2027-01", 1, "Completarlo"), ("2027-02", 4, "Completarlos (4)"), ("2027-03", 1, "Completarlo")):
+            r = await orden_a(bot.ver_tarjeta, str(int(mes[5:])))
+            vistas, fin = await recorre(next(datos for fila in botones(r) for texto, datos in fila.items() if texto == boton))
+            revisar(len(vistas) == cuantas and vistas[-1].startswith(f"{cuantas} de {cuantas} ·") and fin == r.text,
+                    f"desde la factura de {bot.nombre_mes(mes)} pregunta solo por lo de esa, y vuelve a la misma")
+        r = await responde(await orden_a(bot.ver_tarjeta, "2"), "Completarlos (4)")
+        for _ in range(4):
+            r = await responde(r, "Débito")
+        revisar(r.text == (await orden_a(bot.ver_tarjeta, "2")).text and r.kw["reply_markup"] is None, "y contestándolas, igual")
+        r = await responde(await orden_a(bot.ver_tarjeta), "Completarlo")
+        fin = await responde(r, "Crédito", "1")
+        revisar(fin.kw["reply_markup"] is None and "⚠️" not in fin.text, "si ya no falta nada, no sale el botón ni el aviso")
+        c = contexto()
+        await atiende_boton(toca("completar:"), c)
+        revisar(avisos(c) == [fin.text], "y uno viejo muestra la factura")
+        letras = [len(b.callback_data) for fila in bot.pregunta_dato(ADMIN, "2027-02", "99999-99999", "gasto", {
+            **db.gasto(ADMIN, enero), "id": 10 ** 18 - 1, "medio_pago": "tarjeta"})[1].inline_keyboard for b in fila]
+        revisar(max(letras) <= bot.MAX_DATOS, "los botones caben en el límite de Telegram, aunque los números sean enormes")
+
+
+async def prueba_completar_y_algo_cambia():
+    """Dobles toques, gastos que ya no están, toques ajenos y fallas."""
+    ejemplo_de_tarjeta()
+    ids = {g["descripcion"]: g["id"] for g in db.ultimos(ADMIN, 99)}
+    with dia(2026, 12, 30):
+        taxi = await responde(await orden_a(bot.ver_tarjeta), "Completarlos (5)")
+        rapido = toca_boton(taxi, boton="💵 Efectivo")
+        helado, c = await responde(taxi, "Efectivo"), contexto()
+        await atiende_boton(rapido, c)
+        revisar(avisos(c) == [] and "Medio de pago: Efectivo" in taxi.text and helado.text.startswith("2 de 5"), "un doble toque no repite la pregunta que sigue")
+        c = contexto()
+        for datos in ("dato:::gasto:1:nada", "dato::1-5:gasto:x:efectivo", f"dato::1-5:gasto:{ids['Helado']}:0", f"dato::1-5:gasto:{ids['Helado']}:61",
+                      "dato::1-5:plan:1:3", "dato::1-5:plan:1:otro", "dato:1:2", "dato"):
+            antes, b = todo_lo_de(ADMIN), toca(datos)
+            await bot.responder_dato(b, c)
+            revisar(todo_lo_de(ADMIN) == antes and avisos(c) == [] and b.callback_query.answer.await_count == 1
+                    and b.callback_query.edit_message_text.await_count == 0, f"un botón raro ({datos}) no hace nada")
+        db.agregar_movimiento(ADMIN, el(20), "gasto", "compras", 60000, "Nevera", "tarjeta")
+        nevera = ultimo("id")[0]
+        await atiende_boton(toca(f"dato:::gasto:{nevera}:60"))
+        revisar(db.gasto(ADMIN, nevera)["cuotas"] == 60, "60 sí: son las cuotas más largas que recibe el bot")
+        antes = todo_lo_de(ADMIN)
+        b = await elige(helado, "Efectivo", ANA)
+        revisar(aviso_de(b) == ("Ya no está entre lo tuyo.", True) and todo_lo_de(ADMIN) == antes, "con el botón de otra persona no se cambia nada")
+        c = contexto()
+        await atiende_boton(toca("completar:", ANA), c)
+        revisar(avisos(c)[0].startswith("💳 Te digo cuánto va tu factura si me cuentas"), "si no ha dicho los días de su tarjeta, le explica cómo empezar")
+        db.cambiar_estado(ANA, "rechazado")
+        b, c = toca("completar:", ANA), contexto()
+        await atiende_boton(b, c)
+        await atiende_boton(toca("completar:", LAURA), c)  # nunca ha escrito
+        helado = await responde(await orden_a(bot.ver_tarjeta), "Completarlos (4)")
+        texto = helado.text
+        await elige(helado, "Efectivo", ANA, c=c)
+        revisar(avisos(c) == [] and helado.text == texto and todo_lo_de(ADMIN) == antes, "y quien no tiene acceso no recibe nada")
+
+        db.borrar_movimiento(ADMIN, ids["Helado"])
+        b = await elige(helado, "Efectivo")
+        revisar(aviso_de(b) == ("Ya no está entre lo tuyo.", True) and helado.text.startswith("1 de 3 · 28 dic · Pastillas"),
+                "si borraste ese gasto, lo dice y sigue con lo que falta")
+        pastillas = helado
+        mercado = await responde(pastillas, "1")
+        db.borrar_movimiento(ADMIN, ids["Pastillas"])
+        texto = pastillas.text
+        b = await elige(pastillas, "Cambiar")
+        revisar(aviso_de(b) == ("Ya no está entre lo tuyo.", True) and pastillas.text == texto, "y si era de los contestados, el mensaje se queda igual")
+
+        antes = todo_lo_de(ADMIN)
+        with patch.object(db, "fijar_cuotas", side_effect=sqlite3.OperationalError("database is locked")), TestLog("bot") as log:
+            b = await elige(mercado, "1")
+        revisar(aviso_de(b) == ("No pude guardarlo. Intenta de nuevo.", True) and "¿A cuántas cuotas?" in mercado.text and todo_lo_de(ADMIN) == antes
+                and "No pude guardar lo que contestó" in log.texto and "87" not in log.texto,
+                "si la base falla al guardar, lo dice, la pregunta sigue ahí, y en el registro no quedan montos")
+        with patch.object(bot, "lo_que_falta", side_effect=sqlite3.OperationalError("database is locked")):
+            with TestLog("bot") as log:
+                nuevo = await responde(mercado, "1")
+            revisar(nuevo is None and "a 1 cuota" in mercado.text and todo_lo_de(ADMIN) != antes and "No pude buscar el dato que sigue" in log.texto,
+                    "si falla buscando la que sigue, la respuesta quedó guardada")
+            b = toca("completar:")
+            with TestLog("bot") as log:
+                await atiende_boton(b)
+            revisar(aviso_de(b) == ("No pude buscar lo que falta. Intenta de nuevo.", True) and "No pude buscar lo que falta" in log.texto,
+                    "y si falla al empezar, también lo dice")
+
+        transporte = en_plan("Transporte (semana)")["id"]
+        compra(60000, el(29), transporte, medio="efectivo")
+        for cuenta, respuesta, queda in (("5-5", "debito", "1 de 1 · 22 dic · Regreso · $4.000"), ("", "cambiar", None)):
+            if queda:
+                compra(4000, el(22), descripcion="Regreso")
+            antes, b = todo_lo_de(ADMIN), toca(f"dato::{cuenta}:plan:{transporte}:{respuesta}")
+            await atiende_boton(b)
+            cambio = b.callback_query.edit_message_text.await_args
+            revisar(aviso_de(b) == ("Eso ya está hecho.", True) and todo_lo_de(ADMIN) == antes
+                    and (cambio.args[0].startswith(queda) if queda else cambio is None),
+                    "si ya compraste eso del plan, no hay nada que preguntar" + (": sigue con lo que falta" if queda else ""))
 
 
 def factura_aparte(gastos, plan, saldos, tasas, corte, pago, desde, hoy):
@@ -6272,8 +6463,8 @@ async def prueba_arranque():
     comandos = [h for h in manejadores if isinstance(h, CommandHandler)]
     revisar("callback_query" in capturado["kwargs"]["allowed_updates"], "le pide a Telegram también los toques de los botones")
     revisar(sorted(h.pattern.pattern for h in manejadores if isinstance(h, CallbackQueryHandler))
-            == ["^(com|fal):", "^acceso:", "^aldia$", "^cierre:", "^cuotas:", "^des:", "^gasto:", "^grupo:", "^medio:", "^otros:",
-                "^plan:", "^rev:", "^tarjeta:", "^tasa:", "^unir:", "^ver:", "^verplan:"], "todos los tipos de botón están conectados")
+            == ["^(com|fal):", "^acceso:", "^aldia$", "^cierre:", "^completar:", "^cuotas:", "^dato:", "^des:", "^gasto:", "^grupo:",
+                "^medio:", "^otros:", "^plan:", "^rev:", "^tarjeta:", "^tasa:", "^unir:", "^ver:", "^verplan:"], "todos los tipos de botón están conectados")
     revisar(len(comandos) == 22 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
                                         if not isinstance(h, CallbackQueryHandler)),
             "los 22 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")
@@ -6351,6 +6542,8 @@ async def correr():
               ("Se paga el…", prueba_se_paga_el), ("Los avisos de la factura", prueba_avisos_de_la_factura),
               ("El aviso de la tasa", prueba_aviso_de_la_tasa), ("Los botones de otras facturas", prueba_botones_de_otras_facturas),
               ("Los botones de la factura", prueba_botones_de_la_factura), ("La misma factura, hecha aparte", prueba_factura_aparte),
+              ("Completarlos", prueba_completarlos), ("Qué se completa", prueba_completar_solo_eso),
+              ("Completar, y algo cambia", prueba_completar_y_algo_cambia),
               ("/dashboard", prueba_dashboard), ("Dos códigos a la vez", prueba_dos_codigos_a_la_vez),
               ("Sin acceso no hay código", prueba_codigo_sin_acceso), ("El código no deja rastro", prueba_codigo_sin_rastro),
               ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar),

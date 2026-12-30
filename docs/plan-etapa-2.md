@@ -280,6 +280,7 @@ Total: $1.134.157 · de eso, $4.157 son intereses
 
 Otras facturas:
 [10 de marzo]
+[Completarlos (5)]
 [🔗 Ponerse al día]
 ```
 
@@ -294,6 +295,19 @@ La cuenta la hace la vista `v_tarjeta`. `/tarjeta` lee de ahí y el dashboard ta
 - **Lo atrasado** se suma en la factura abierta, porque se compraría hoy: si ya cerró, los pendientes son 0. Una semana que terminó ya no se va a comprar, así que no suma en ninguna y solo cuenta en el aviso ⏰.
 - Si la tasa es de un mes anterior, dice de cuál.
 
+**Completarlos** pregunta lo que falta, uno por uno, desde la fecha de `/tarjeta desde` hasta el corte que viene:
+
+```
+2 de 5 · 26 dic · Helado · $8.000 (ID 45)
+¿Cómo lo pagaste?
+[💳 Crédito] [🏦 Débito] [💵 Efectivo]
+[Después]
+```
+
+- Con «Crédito» pregunta también las cuotas. La respuesta queda en ese mensaje, con [Cambiar], y sale el siguiente. «Después» no guarda nada y lo salta.
+- Incluye lo planeado sin medio, y de eso pregunta solo el medio. Si importas el Excel otra vez, manda lo que contestaste.
+- Al final sale la factura otra vez.
+
 **Base:** tabla `saldos_tarjeta`, columna `tarjeta_desde` en `usuarios` y vista `v_tarjeta`. Se llenan `corte_tarjeta` y `pago_tarjeta`, y `se_paga_el` en `v_plan`.
 
 **Pruebas:**
@@ -302,6 +316,7 @@ La cuenta la hace la vista `v_tarjeta`. `/tarjeta` lee de ahí y el dashboard ta
 - Una factura cerrada; una compra a 3 cuotas repartida en 3 facturas; nada anterior a la fecha se suma.
 - Lo atrasado pasa a la factura abierta, y una semana que terminó no suma en ninguna.
 - `v_tarjeta` da lo mismo que una cuenta hecha aparte, día por día, con compras, cuotas, tasas y planes al azar de dos personas.
+- «Completarlos»: el recorrido entero, saltar, cambiar, doble toque, un gasto que borraste a mitad de camino y una falla de la base.
 
 **Riesgos:**
 

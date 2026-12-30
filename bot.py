@@ -452,12 +452,15 @@ async def ver_usuarios(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ============================================================================ registrar movimientos
 
+def botones_medio(datos: str) -> list[InlineKeyboardButton]:
+    """Los tres medios de pago. Cada botón lleva por dentro 'datos' y su respuesta: 'medio:45:efectivo'."""
+    return [InlineKeyboardButton("💳 Crédito", callback_data=f"{datos}:tarjeta"),
+            InlineKeyboardButton("🏦 Débito", callback_data=f"{datos}:debito"),
+            InlineKeyboardButton("💵 Efectivo", callback_data=f"{datos}:efectivo")]
+
+
 def teclado_medio(mov_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("💳 Crédito", callback_data=f"medio:{mov_id}:tarjeta"),
-        InlineKeyboardButton("🏦 Débito", callback_data=f"medio:{mov_id}:debito"),
-        InlineKeyboardButton("💵 Efectivo", callback_data=f"medio:{mov_id}:efectivo"),
-    ]])
+    return InlineKeyboardMarkup([botones_medio(f"medio:{mov_id}")])
 
 
 async def revisar_tope(context: ContextTypes.DEFAULT_TYPE, uid: int, categoria: str, mes: str) -> list[str]:
@@ -787,10 +790,23 @@ async def registrar_gasto(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ============================================================================ crédito: cuotas y tasa
 
-def teclado_cuotas(mov_id: int) -> InlineKeyboardMarkup:
+def botones_cuotas(datos: str) -> list[list[InlineKeyboardButton]]:
+    """A cuántas cuotas, en dos filas. Cada botón lleva por dentro 'datos' y su respuesta: 'cuotas:45:3'."""
     def boton(texto) -> InlineKeyboardButton:
-        return InlineKeyboardButton(str(texto), callback_data=f"cuotas:{mov_id}:{str(texto).lower()}")
-    return InlineKeyboardMarkup([[boton(n) for n in (1, 2, 3, 6)], [boton(n) for n in (12, 24, 36, "Otro")]])
+        return InlineKeyboardButton(str(texto), callback_data=f"{datos}:{str(texto).lower()}")
+    return [[boton(n) for n in (1, 2, 3, 6)], [boton(n) for n in (12, 24, 36, "Otro")]]
+
+
+def teclado_cuotas(mov_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(botones_cuotas(f"cuotas:{mov_id}"))
+
+
+def ejemplo_cuotas(compra: dict) -> str:
+    """Para «Otro»: cómo escribir las cuotas de esa compra."""
+    comando = f"/cuotas {compra['id']} 10"
+    if compra["sin_interes"]:
+        return f"Por ejemplo, para 10: {comando} sin interes"
+    return f"Por ejemplo, para 10: {comando}\nSi es una promoción: {comando} sin interes"
 
 
 def plural_cuotas(n: int) -> str:
@@ -858,13 +874,8 @@ async def responder_cuotas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await contestar(consulta, "No encontré ese gasto entre los tuyos.", alerta=True)
         return
     if cuotas == "otro":  # la pregunta y los botones se quedan, por si se arrepiente
-        ejemplo = f"Por ejemplo, para 10: /cuotas {mov_id} 10"
-        if compra["sin_interes"]:
-            ejemplo += " sin interes"
-        else:
-            ejemplo += f"\nSi es una promoción: /cuotas {mov_id} 10 sin interes"
         await contestar(consulta)
-        await cambiar_pregunta(context, consulta, mov_id, PREGUNTA_CUOTAS, f"{PREGUNTA_CUOTAS}\n{ejemplo}",
+        await cambiar_pregunta(context, consulta, mov_id, PREGUNTA_CUOTAS, f"{PREGUNTA_CUOTAS}\n{ejemplo_cuotas(compra)}",
                                teclado_cuotas(mov_id))
         return
     await contestar(consulta, f"Listo: {plural_cuotas(compra['cuotas'])}")
@@ -2167,7 +2178,7 @@ def lineas_factura(f: dict, pide_saldo: bool) -> list[str]:
 
 
 def lo_que_falta(uid: int, mes: str | None = None) -> list[tuple[str, dict]]:
-    """Lo que no se puede sumar bien: los gastos sin medio de pago o sin cuotas y, después, lo
+    """Lo que no se puede sumar bien, en el orden en que se pregunta: los gastos sin medio de pago o sin cuotas y, después, lo
     pendiente del plan sin medio de pago. Va desde el día en que la persona empezó a sumar hasta el corte que viene o, con
     'mes', solo lo de la factura que se paga ese mes."""
     factura = db.factura(uid, mes=mes) if mes else db.factura(uid, dia=str(hoy()))
@@ -2248,6 +2259,9 @@ def mensaje_tarjeta(uid: int, mes: str | None = None) -> tuple[str, InlineKeyboa
     otras = [f["fecha_pago"] for f in db.facturas(uid) if f["fecha_pago"] >= str(hoy()) and f["fecha_pago"] not in fechas]
     botones = [InlineKeyboardButton(dia_largo(fecha), callback_data=f"tarjeta:{db.mes_de(fecha)}") for fecha in otras[:12]]
     filas = [botones[i:i + 2] for i in range(0, len(botones), 2)]
+    if faltan:
+        texto = "Completarlo" if len(faltan) == 1 else f"Completarlos ({len(faltan)})"
+        filas.append([InlineKeyboardButton(texto, callback_data=f"completar:{mes or ''}")])
     if atrasadas:
         filas.append([InlineKeyboardButton("🔗 Ponerse al día", callback_data="aldia")])
     if otras:
@@ -2364,6 +2378,140 @@ async def responder_tarjeta(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await contestar(consulta)
     if mensaje:
         await enviar(context, uid, mensaje[0], reply_markup=mensaje[1])
+
+
+# ---- «Completarlos»: pregunta, uno por uno, lo que falta para que la cuenta dé. Cada botón lleva por dentro
+# dato:<mes>:<cuenta>:<gasto o plan>:<su número>:<respuesta>. El mes sale solo si está completando una sola factura. La cuenta
+# es «2-5» si va en el 2 de 5, y queda vacía después de «Cambiar»: ahí no sigue otra pregunta, porque esa ya salió
+
+def nombre_dato(que: str, cosa: dict) -> str:
+    """'26 dic · Helado · $8.000 (ID 45)' o, si es del plan, 'sem. 4 ene · Transporte · $45.000 (12 de tu plan)'."""
+    if que == "gasto":
+        concepto, cuando = cosa["descripcion"] or "Gasto", dia_corto(cosa["fecha"][:10])
+        valor, numero = pesos(cosa["monto"]), f"ID {cosa['id']}"
+    else:
+        concepto, cuando = concepto_y_cuando(cosa)
+        valor, numero = pesos(cosa["presupuesto"] - cosa["van"]), f"{cosa['id']} de tu plan"
+        if cosa["van"]:
+            valor = f"faltan {valor}"
+    return f"{cuando} · {esc(acortar(concepto, MAX_NOMBRE))} · {valor} ({numero})"
+
+
+def pregunta_dato(uid: int, mes: str, cuenta: str, que: str, cosa: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """La pregunta de un gasto (cómo lo pagó o a cuántas cuotas) o de algo del plan (cómo lo va a pagar)."""
+    datos = f"dato:{mes}:{cuenta}:{que}:{cosa['id']}"
+    pregunta, filas = "¿Cómo lo vas a pagar?", [botones_medio(datos)]
+    if que == "gasto":
+        pregunta, _ = pregunta_pago(cosa, del_plan(uid, cosa["plan_id"]))
+        if cosa["medio_pago"]:
+            filas = botones_cuotas(datos)
+    nombre = nombre_dato(que, cosa)
+    if cuenta:
+        nombre = f"{cuenta.replace('-', ' de ')} · {nombre}"
+        filas.append([InlineKeyboardButton("Después", callback_data=f"{datos}:despues")])
+    return f"{nombre}\n{pregunta}", InlineKeyboardMarkup(filas)
+
+
+def siguiente_dato(uid: int, mes: str, cuenta: str = "0-0", anterior: tuple[str, dict] | None = None) -> tuple:
+    """La pregunta que sigue después de 'anterior' o, si ya no hay más, la factura con lo que quedó."""
+    def puesto(que, cosa):
+        return que == "plan", cosa["fecha"], cosa["id"]
+    faltan = [falta for falta in lo_que_falta(uid, mes) if anterior is None or puesto(*falta) > puesto(*anterior)]
+    if not faltan:
+        return mensaje_tarjeta(uid, mes)
+    van = int(cuenta.split("-")[0])
+    return pregunta_dato(uid, mes, f"{van + 1}-{van + len(faltan)}", *faltan[0])
+
+
+def guardar_dato(uid: int, que: str, cosa: dict, respuesta: str) -> dict:
+    """Guarda cómo se pagó (o se va a pagar) o a cuántas cuotas, y devuelve cómo quedó."""
+    if que == "plan":
+        db.corregir(uid, [cosa], medio_bot=respuesta)
+        return del_plan(uid, cosa["id"])
+    if respuesta in db.NOMBRE_MEDIO:
+        db.fijar_medio(uid, cosa["id"], respuesta)
+    elif respuesta != "otro":
+        db.fijar_cuotas(uid, cosa["id"], int(respuesta))  # si ya había dicho "sin intereses", se conserva
+    return db.gasto(uid, cosa["id"])
+
+
+def dato_guardado(uid: int, que: str, cosa: dict, respuesta: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Lo que queda en el mensaje después de contestar."""
+    if respuesta == "otro":
+        texto = f"💳 Crédito. {ejemplo_cuotas(cosa)}"
+    elif que == "gasto" and cosa["medio_pago"] == "tarjeta":
+        texto = texto_cuotas(uid, cosa)
+    else:
+        texto = f"💳 Medio de pago: {db.NOMBRE_MEDIO[cosa['medio_pago']]}"
+    cambiar = InlineKeyboardButton("Cambiar", callback_data=f"dato:::{que}:{cosa['id']}:cambiar")
+    return f"{nombre_dato(que, cosa)}\n{texto}", InlineKeyboardMarkup([[cambiar]])
+
+
+async def responder_completar(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """«Completarlos», debajo de /tarjeta: la primera pregunta sale en un mensaje nuevo."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        paso = siguiente_dato(uid, consulta.data.partition(":")[2]) if esta_activa(uid) else None
+    except Exception:
+        log.exception("No pude buscar lo que falta para la factura de %s", uid)
+        await contestar(consulta, "No pude buscar lo que falta. Intenta de nuevo.", alerta=True)
+        return
+    await contestar(consulta)
+    if paso:
+        await mandar_paso(context, uid, paso)
+
+
+async def responder_dato(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Los botones de esas preguntas. La respuesta queda en ese mensaje, con «Cambiar», y la que sigue sale en otro. «Después»
+    no guarda nada: pone la que sigue en el mismo mensaje."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        _, mes, cuenta, que, numero, respuesta = consulta.data.split(":")
+        numero, respuestas = leer_id(numero), {*db.NOMBRE_MEDIO, "despues", "cambiar"}
+        if que == "gasto":
+            respuestas |= {"otro", *(str(n) for n in range(1, ia_gemini.CUOTAS_MAXIMAS + 1))}
+        if respuesta not in respuestas:
+            raise ValueError("no es una respuesta")
+    except ValueError:
+        await contestar(consulta)
+        return
+    sigue = False
+    try:
+        if not esta_activa(uid):
+            await contestar(consulta)
+            return
+        cosa = db.gasto(uid, numero) if que == "gasto" else del_plan(uid, numero)
+        if cosa is None or cosa.get("hecho"):  # la borró o la compró después de ver la pregunta: se empieza con lo que falte
+            await contestar(consulta, "Eso ya está hecho." if cosa else "Ya no está entre lo tuyo.", alerta=True)
+            if cuenta:
+                await cambiar_mensaje(context, consulta, *siguiente_dato(uid, mes))
+            return
+        if respuesta == "despues":
+            paso = siguiente_dato(uid, mes, cuenta, (que, cosa))
+        elif respuesta == "cambiar":
+            paso = pregunta_dato(uid, mes, cuenta, que, {**cosa, "medio_pago": None})
+        else:
+            cosa = guardar_dato(uid, que, cosa, respuesta)
+            if que == "gasto" and respuesta == "tarjeta":  # falta la otra mitad: las cuotas
+                paso = pregunta_dato(uid, mes, cuenta, que, {**cosa, "cuotas": None})
+            else:
+                paso, sigue = dato_guardado(uid, que, cosa, respuesta), bool(cuenta)
+    except Exception:
+        log.exception("No pude guardar lo que contestó %s en «Completarlos»", uid)
+        await contestar(consulta, "No pude guardarlo. Intenta de nuevo.", alerta=True)
+        return
+    await contestar(consulta)
+    await cambiar_mensaje(context, consulta, *paso)
+    if sigue:
+        try:
+            paso = siguiente_dato(uid, mes, cuenta, (que, cosa))
+        except Exception:  # la respuesta ya quedó guardada
+            log.exception("No pude buscar el dato que sigue de %s", uid)
+            return
+        if paso[0] != ULTIMA.get(uid):  # con un doble toque, la que sigue ya salió
+            await mandar_paso(context, uid, paso)
 
 
 # ============================================================================ consultas
@@ -2888,6 +3036,8 @@ def main():
     app.add_handler(CallbackQueryHandler(responder_gasto_normal, pattern=r"^gasto:"))
     app.add_handler(CallbackQueryHandler(responder_cuotas, pattern=r"^cuotas:"))
     app.add_handler(CallbackQueryHandler(responder_tarjeta, pattern=r"^tarjeta:"))
+    app.add_handler(CallbackQueryHandler(responder_completar, pattern=r"^completar:"))
+    app.add_handler(CallbackQueryHandler(responder_dato, pattern=r"^dato:"))
     app.add_handler(CallbackQueryHandler(responder_tasa, pattern=r"^tasa:"))
     app.add_handler(CallbackQueryHandler(responder_plan, pattern=r"^plan:"))
     app.add_handler(CallbackQueryHandler(responder_mes_plan, pattern=r"^verplan:"))
