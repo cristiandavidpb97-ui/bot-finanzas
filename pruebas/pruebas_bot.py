@@ -3250,7 +3250,7 @@ async def prueba_parejas():
         revisar(un_gasto(compraste, 60000, el(23), "regalos", cosa_)[0] == ({0: [0]} if igual else {}),
                 f"«{compraste}» {'sí' if igual else 'no'} es «{planeaste}»: deben compartir al menos la mitad de las palabras")
     regalo = ("Regalo mamá", 100000, el(24), "regalos")
-    revisar(un_gasto("Regalo para mi mamá", 70000, el(23), "compras", regalo)[0] == {0: [0]}
+    revisar([un_gasto(d, 70000, el(23), "compras", regalo)[0] for d in ("Regalo para mi mamá", "Regalo de Navidad de mi mamá")] == [{0: [0]}] * 2
             and un_gasto("Almuerzo con mi mamá", 70000, el(23), "comida", regalo) == ({}, {}),
             "si quedó en otra categoría, debe traer el nombre completo")
     solo_regalo = ("Regalo", 60000, el(24), "regalos")
@@ -3327,14 +3327,82 @@ async def prueba_parejas():
             "si hay dos semanales de la misma categoría decide el nombre. Si no dice nada, ese gasto no entra")
     revisar(parejas([mercado, ("Almuerzos (semana)", 120000, el(24), "comida")], [pan, ("Pan", 5000, el(25), "comida")])
             == ({0: [0]}, {1: ([1], [0])}), "y no pone en duda los demás de esa semana")
-    revisar(parejas([mercado, ("Mercado", 120000, el(22), "comida")], claras[1:]) == ({}, {0: ([0], [1]), 1: ([0], [0])}),
-            "una semanal y otra que no lo es nunca dan igual")
     revisar(parejas([mercado, regalo], [("Regalo mamá", 90000, el(23), "comida")]) == ({1: [0]}, {}),
             "un regalo que quedó en Comida es el regalo, y no el mercado de esa semana")
     sin_nombre = ("Gastos (semana)", 120000, el(21), "comida")
     revisar(parejas([sin_nombre], [("", 5000, "2026-12-22 10:30:00", "comida"), (None, 5000, el(23), "comida")]) == ({0: [0, 1]}, {})
             and parejas([sin_nombre, mercado], [pan]) == ({}, {0: ([0], [1]), 1: ([0], [0])}),
             "sirve aunque el gasto no diga nada, o la fecha traiga la hora, como en los más viejos")
+
+
+async def prueba_sale_de_la_semana():
+    """Lo semanal no se lleva los gastos de otra cosa del plan, aunque sean de su categoría y de sus 7 días."""
+    paseo = ("Paseo al río: mi parte (gasolina + comida)", 300000, el(19), "viajes")
+    gasolina, mercado = ("Gasolina (semana)", 50000, el(14), "gasolina"), ("Mercado (semana)", 120000, el(14), "comida")
+    del_rio = [("Gasolina río", 80000, el(18), "gasolina"), ("Almuerzo en el río", 45000, el(19), "comida")]
+    normales = [("Gasolina", 30000, el(15), "gasolina"), ("Frutas", 20000, el(16), "comida"), ("Comida", 15000, el(17), "comida")]
+    revisar(parejas([paseo, gasolina, mercado], del_rio + normales) == ({1: [2], 2: [3, 4]}, {0: ([0, 1], [])}),
+            "los que comparten más palabras con otra cosa del plan quedan en su pregunta, y no en la semana")
+
+    def va(descripcion, otra, **cambios):
+        """A dónde va un gasto de comida del 18 de diciembre, si están planeados el mercado de esa semana y otra cosa."""
+        sale = parejas([mercado, otra], [(descripcion, 45000, el(18), "comida")], **cambios)
+        return {str(({0: [0]}, {})): "semana", str(({}, {1: ([0], [])})): "pregunta"}.get(str(sale), sale)
+    revisar([va("Almuerzo en el río", (*paseo[:2], el(d), "viajes")) for d in (10, 11, 25, 26)] == ["semana", "pregunta", "pregunta", "semana"]
+            and [va("Cena", ("Cena de Navidad", 150000, el(d), "comida")) for d in (25, 26)] == ["pregunta", "semana"],
+            "hasta 7 días antes o después: por una cena que está más lejos, la de hoy no sale de su semana")
+    rio = ("Paseo al río", 300000, el(19), "viajes")
+    revisar([va("Mercado río", rio), va("Mercado", ("Mercado", 50000, el(18), "comida")), va("Mercado", rio)] == ["semana"] * 3,
+            "si comparte las mismas palabras, o menos, sigue en la semana")
+    abuela = ("Almuerzo cumpleaños de la abuela", 100000, el(20))
+    revisar([va(d, (*abuela, "regalos")) for d in ("Almuerzo", "Almuerzo de cumpleaños")] == ["semana", "pregunta"]
+            and va("Almuerzo", (*abuela, "comida")) == "pregunta",
+            "una palabra que solo dice la categoría del gasto no lo saca por algo de otra categoría")
+    revisar(va("Frutas de diciembre", ("Internet diciembre", 80000, el(16), "internet")) == "semana", "y una que solo dice el mes, tampoco")
+    revisar(va("Almuerzo en el río", (*rio, {"compras": 1})) == ({}, {}), "si esa otra cosa ya está hecha, el gasto tampoco es de la semana")
+    revisar(va("Almuerzo en el río", rio, hoy=str(el(18))) == ({}, {}) and va("Almuerzo en el río", rio, hoy=str(el(19))) == "pregunta",
+            "y si no ha llegado su fecha, espera a que llegue")
+
+    revisar(parejas([(*mercado[:2], el(21), "comida"), rio], [("Almuerzo en el río", 45000, el(18), "comida")]) == ({}, {}),
+            "si no cabía en ninguna semana, todo sigue igual: en otra categoría debe traer el nombre completo")
+
+    # Cuando hay de dónde escoger
+    revisar(parejas([mercado, ("Cena", 50000, el(17), "comida"), ("Paseo al río: cena y hotel", 300000, el(19), "viajes")],
+                    [("Cena en el río", 48000, el(18), "comida")]) == ({}, {2: ([0], [])}),
+            "gana la que comparte más palabras, aunque otra tenga casi el mismo nombre")
+    revisar(parejas([mercado, *((f"Cena {quien}", 50000, el(17), "comida") for quien in ("Laura", "Andrés"))], [("Cena", 48000, el(18), "comida")])
+            == ({}, {1: ([0], [2]), 2: ([0], [1])}), "y si dos empatan, se pregunta por las dos")
+    revisar(parejas([mercado, rio], [("Paseo río", 250000, el(19), "viajes"), del_rio[1]]) == ({}, {1: ([0, 1], [])}),
+            "si esa otra cosa ya tenía pareja segura, se pregunta: el gasto no se puede perder sin que nadie lo sepa")
+    regalos = [(f"Regalo {quien}", 60000, el(20), "regalos") for quien in ("mamá", "papá", "tía")]
+    revisar(parejas([mercado, *regalos], [("Regalo mamá", 55000, el(19), "regalos"), ("Regalo papá", 58000, el(19), "regalos"),
+                                          ("Chocolates de regalo", 20000, el(18), "comida")]) == ({1: [0], 2: [1]}, {3: ([2], [1, 2])}),
+            "pero si se parece igual a varias, no pone en duda a las que ya tenían la suya")
+    mal_puesta = [("Gasolina", 30000, el(18), "comida")]
+    revisar(parejas([mercado, gasolina, (*gasolina[:2], el(21), "gasolina")], mal_puesta) == ({}, {1: ([0], [])})
+            and parejas([mercado, gasolina], [*mal_puesta, normales[0]]) == ({1: [1]}, {}),
+            "si se parece más a otra semanal, es la de esos días, y no pone en duda lo que ya tenía")
+    revisar(parejas([mercado, gasolina, ("Gasolina", 50000, el(20), "gasolina")], mal_puesta) == ({}, {1: ([0], [2]), 2: ([0], [1])}),
+            "una semanal y otra que no lo es nunca dan igual")
+
+    # En Telegram
+    base_nueva()
+    reloj_de_la_base(el(30))
+    db.guardar_plan(ADMIN, [cosa(*fila) for fila in (paseo, gasolina, mercado)], [])
+    for descripcion, monto, fecha, categoria in (*del_rio, normales[0]):
+        compra(monto, fecha, categoria=categoria, descripcion=descripcion)
+    with dia(2026, 12, 30):
+        r = await al_dia()
+        revisar(r.text.endswith("\n2 · Gasolina · sem. 14 dic: «Gasolina» (ID 6) · $30.000 de $50.000") and "río" not in r.text,
+                "en el grupo no salen los del paseo")
+        r = await responde(r, "Unirla", "Seguir")
+        revisar(r.text == "❓ 3 · Mercado · sem. 14 dic · $120.000\nNo encontré un gasto parecido.", "ni en la pregunta de la semana, que quedó sin compras")
+        r = await responde(r, "No lo haré")
+        revisar(r.text == "❓ 1 · Paseo al río: mi pa…(gasolina + comida) · 19 dic · $300.000\nSe parecen 2 gastos: ID 4 y 5.",
+                "y salen en la pregunta del paseo")
+        await elige(r, "Ya lo pagué")
+        revisar([texto for fila in botones(r) for texto in fila][:2] == ["▫️ Gasolina río · 18 dic · $80.000", "▫️ Almuerzo en el río · 19 dic · $45.000"],
+                "«Ya lo pagué» los trae de primeros")
 
 
 async def prueba_gastos_sueltos():
@@ -5532,7 +5600,8 @@ async def correr():
               ("Unir, cuando algo falla", prueba_unir_con_fallas), ("/unir", prueba_unir),
               ("Los botones del plan", prueba_botones_del_plan),
               ("El plan, de punta a punta", prueba_plan_de_punta_a_punta),
-              ("Parejas seguras", prueba_parejas), ("Gastos sin unir", prueba_gastos_sueltos),
+              ("Parejas seguras", prueba_parejas), ("Lo semanal y lo demás", prueba_sale_de_la_semana),
+              ("Gastos sin unir", prueba_gastos_sueltos),
               ("Unir el grupo", prueba_unir_el_grupo),
               ("Quitar del grupo", prueba_quitar_del_grupo), ("Deshacer el grupo", prueba_deshacer_el_grupo),
               ("Un grupo que cambia", prueba_grupo_que_cambia), ("Semanas sin compras", prueba_semanas_sin_compras),

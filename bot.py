@@ -1713,7 +1713,8 @@ def que_se_parece(planeado: dict, gastos: list[dict], otras: list[dict]) -> str:
         return f"{texto}, pero costó {pesos(monto)}: menos de la mitad."
     if monto > 2 * planeado["presupuesto"]:
         return f"{texto}, pero costó {pesos(monto)}: más del doble."
-    return f"{texto}, que costó {pesos(monto)}."  # era pareja segura, y la persona la quitó del grupo
+    # Era pareja segura, y la persona la quitó del grupo. O cabía en algo semanal, pero se parece más a esto
+    return f"{texto}, que costó {pesos(monto)}."
 
 
 def del_plan(uid: int, plan_id: int) -> dict | None:
