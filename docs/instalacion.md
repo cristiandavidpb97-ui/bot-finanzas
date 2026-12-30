@@ -14,6 +14,8 @@ En todos los comandos, `USUARIO` es el dueño del repositorio en GitHub.
 
 Los turnos de trabajo son opcionales. Si los quieres, crea una cuenta de servicio en Google Cloud, guarda su llave como `credenciales.json` en la carpeta del bot (con `chmod 600 credenciales.json`, para que solo la lea tu usuario) y comparte tu hoja de cálculo con el correo de esa cuenta. La hoja debe tener una pestaña `Registro_Bot`, y su nombre va en `HOJA_NOMINA`.
 
+El dashboard también es opcional, y es otro proyecto. Cuando lo tengas, pon su dirección en `DASHBOARD_URL` y reinicia el bot con `sudo systemctl restart botfinanzas`: ahí aparece `/dashboard`, que da un código para entrar.
+
 ## 2. Instala
 
 ```bash

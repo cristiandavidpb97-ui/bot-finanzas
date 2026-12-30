@@ -9,6 +9,7 @@ import asyncio
 import atexit
 import contextlib
 import datetime
+import hashlib
 import html
 import io
 import itertools
@@ -26,6 +27,8 @@ import threading
 import time
 import traceback
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -37,13 +40,18 @@ atexit.register(shutil.rmtree, TMP, True)
 # prueba puede llamar a Gemini de verdad.
 os.environ.update(DB_PATH=os.path.join(TMP, "inicial.db"), TELEGRAM_TOKEN="123:ABC", MI_TELEGRAM_ID="111111111",
                   MI_NOMBRE="Admin", HOJA_NOMINA="Nomina de prueba", PISTAS="mascota: Luna; inventada: x",
-                  GEMINI_API_KEY="", GOOGLE_API_KEY="", GEMINI_MODEL="", GEMINI_THINKING="auto")
+                  GEMINI_API_KEY="", GOOGLE_API_KEY="", GEMINI_MODEL="", GEMINI_THINKING="auto",
+                  DASHBOARD_URL=" http://mi-pi.local:8000 ",
+                  TZ="Asia/Tokyo")  # ni UTC ni Colombia: así se nota si algo usa la hora del equipo
+if hasattr(time, "tzset"):  # en Windows no existe
+    time.tzset()
 os.chdir(TMP)
 sys.path.insert(0, RAIZ)
 
 import gspread  # noqa: E402
 import httpx  # noqa: E402
 import openpyxl  # noqa: E402
+from dotenv import dotenv_values  # noqa: E402
 from google.genai import errors, types  # noqa: E402
 from openpyxl.worksheet.worksheet import Worksheet  # noqa: E402
 from telegram import CallbackQuery, Chat, InaccessibleMessage, Update, User  # noqa: E402
@@ -1242,6 +1250,14 @@ CREATE TABLE transacciones (
     tipo TEXT CHECK (tipo IN ('ingreso', 'gasto')), subtipo TEXT, monto REAL, descripcion TEXT, usuario_id INTEGER,
     medio_pago TEXT, plan_id INTEGER, creado TEXT)
 """
+USUARIOS_1_3 = """
+CREATE TABLE usuarios (
+    telegram_id INTEGER PRIMARY KEY, nombre TEXT NOT NULL,
+    rol TEXT NOT NULL DEFAULT 'usuario' CHECK (rol IN ('admin', 'usuario')),
+    estado TEXT NOT NULL DEFAULT 'pendiente' CHECK (estado IN ('pendiente', 'activo', 'rechazado')),
+    creado TEXT NOT NULL DEFAULT (datetime('now')), reportes INTEGER NOT NULL DEFAULT 1, corte_tarjeta INTEGER,
+    pago_tarjeta INTEGER, hoja_nomina TEXT)
+"""
 VISTAS_1_3 = """
 DROP VIEW IF EXISTS v_movimientos;
 CREATE VIEW v_movimientos AS
@@ -1272,6 +1288,9 @@ async def prueba_cambio_de_version():
     gasto = ("2026-12-05", "gasto", "comida", 50000, "Mercado", ADMIN, "tarjeta")
     with db.conectar() as con:
         con.execute(TABLA_1_3)
+        con.execute(USUARIOS_1_3)
+        con.executemany("INSERT INTO usuarios (telegram_id, nombre, rol, estado) VALUES (?, ?, ?, 'activo')",
+                        [(ADMIN, "Admin", "admin"), (ANA, "Ana", "usuario")])
         con.execute(GUARDAR_1_3, gasto)
         con.execute("PRAGMA user_version = 2")
     db.preparar(ADMIN, "Admin")
@@ -1280,25 +1299,31 @@ async def prueba_cambio_de_version():
     revisar([(x["monto"], x["medio_pago"], x["cuotas"], x["sin_interes"]) for x in m] == [(50000, "tarjeta", None, 0)],
             "una base de la 1.3 recibe las columnas nuevas y conserva sus gastos")
     revisar("3 cuotas" in await comando(bot.fijar_cuotas, f"{m[0]['id']} 3"), "y se les pueden poner cuotas")
+    codigo = db.nuevo_codigo(ANA)
+    revisar({uid: c for uid, (c, _) in en_el_dashboard().items()} == {ADMIN: None, ANA: sha256(codigo)},
+            "sus cuentas siguen aprobadas y pueden pedir un código para el dashboard")
 
     vieja = db.ruta_base()
     base_nueva()
     with db.conectar() as una, db.conectar(vieja) as otra:
-        columnas = [[tuple(c) for c in con.execute("PRAGMA table_info(transacciones)")] for con in (una, otra)]
+        columnas = [[tuple(c) for t in ("transacciones", "usuarios") for c in con.execute(f"PRAGMA table_info({t})")]
+                    for con in (una, otra)]
         nombres = [{f["name"] for f in con.execute("SELECT name FROM sqlite_master")} for con in (una, otra)]
-    revisar(columnas[0] == columnas[1] and nombres[0] == nombres[1] and {"plan", "plan_detalle", "idx_mov_plan"} <= nombres[0],
+    revisar(columnas[0] == columnas[1] and nombres[0] == nombres[1]
+            and {"plan", "plan_detalle", "idx_mov_plan", "v_cuentas"} <= nombres[0],
             "una base nueva y una actualizada quedan con las mismas tablas, vistas y columnas")
     revisar("v_plan" not in nombres[0], "v_plan no existe todavía: el dashboard la lee apenas aparezca")
 
     db.fijar_tasa(ADMIN, "2026-12", 28)
     compra = db.agregar_movimiento(ADMIN, "2026-12-18", "gasto", "salidas", 300000, "Concierto", "tarjeta", 3)
     db.guardar_plan(ADMIN, [planeado("Concierto", 300000)], [])
+    db.nuevo_codigo(ADMIN)
     with db.conectar() as con:
         con.execute("UPDATE transacciones SET plan_id = (SELECT id FROM plan) WHERE id = ?", (compra,))
 
     def vistas(con):
         return [[tuple(f) for f in con.execute(f"SELECT * FROM {v} ORDER BY 1, 2, 3")]
-                for v in ("v_movimientos", "v_presupuesto_mes", "plan_detalle")]
+                for v in ("v_movimientos", "v_presupuesto_mes", "plan_detalle", "v_cuentas")]
     with db.conectar() as con:  # aquí trabaja la 1.3
         antes = vistas(con)
         db.ejecutar_sql(con, VISTAS_1_3)
@@ -1957,9 +1982,10 @@ async def prueba_ver_plan():
             await bot.responder_mes_plan(b, c)
             revisar(b.callback_query.answer.await_count == 1 and not avisos(c), f"un botón raro ({datos}): deja de cargar y ya")
         b = toca("verplan:2027-01")
-        with patch.object(db, "plan", side_effect=sqlite3.OperationalError("database is locked")), TestLog("bot"):
+        with patch.object(db, "plan", side_effect=sqlite3.OperationalError("database is locked")), TestLog("bot") as log:
             await bot.responder_mes_plan(b, c)
-        revisar("Intenta de nuevo" in b.callback_query.answer.await_args.args[0] and not avisos(c), "si la base falla, lo dice")
+        revisar("Intenta de nuevo" in b.callback_query.answer.await_args.args[0] and not avisos(c)
+                and b.callback_query.answer.await_args.kwargs["show_alert"] and "No pude" in log.texto, "si la base falla, lo dice")
         with db.conectar() as con:
             con.execute("UPDATE plan SET cierre = 'descartado' WHERE concepto IN ('Mercado (semana)', 'Viaje')")
             con.execute("""INSERT INTO transacciones (fecha, tipo, subtipo, monto, usuario_id, plan_id)
@@ -1975,14 +2001,18 @@ async def prueba_ver_plan():
         await importa(*(planeo(datetime.date(2027 + i // 12, i % 12 + 1, 1), "Arriendo") for i in range(14)), uid=ANA)
         meses = [dato.partition(":")[2] for fila in botones(await orden_a(bot.ver_plan, uid=ANA)) for dato in fila.values()]
         revisar(meses == [f"2027-{m:02d}" for m in range(3, 13)] + ["2028-01", "2028-02"], "muestra máximo 12 meses más, los últimos")
-        await importa(*(planeo(el(28), f"Cosa {i} " + "&" * 90) for i in range(130)), planeo(el(28, 1), "Cine"), uid=ANA)
+        await importa(*(planeo(el(28), f"Cosa {i} " + "&" * 90) for i in range(101)), planeo(el(28, 1), "Cine"), uid=ANA)
         u = escribe("/plan", ANA)
         await bot.ver_plan(u, contexto())
         partes = [e.text for e in u.message.enviados]
-        revisar(len(partes) > 1 and sum(p.count("Cosa") for p in partes) == 100 and "… y 30 más" in partes[-1]
-                and "130 pendientes" in partes[0], "un mes con muchas cosas sale en varios mensajes, hasta 100")
+        revisar(len(partes) > 1 and sum(p.count("Cosa") for p in partes) == 100 and "… y 1 más" in partes[-1]
+                and "101 pendientes" in partes[0], "un mes con muchas cosas sale en varios mensajes, hasta 100")
         revisar([bool(e.kw["reply_markup"]) for e in u.message.enviados] == [False] * (len(partes) - 1) + [True],
                 "con los botones solo debajo del último")
+        db.guardar_plan(ANA, [planeado(f"Cosa {i}") for i in range(100)], [])
+        r = await orden_a(bot.ver_plan, uid=ANA)
+        revisar(r.text.count("Cosa") == 100 and "… y" not in r.text and "Otros meses" not in r.text and not r.kw["reply_markup"],
+                "si son cien salen todas y, si no hay nada en otro mes, no hay botones")
         db.cambiar_estado(ANA, "rechazado")
         c = contexto()
         await bot.responder_mes_plan(toca_boton(u.message.enviados[-1], ANA), c)
@@ -2155,12 +2185,31 @@ async def prueba_que_ofrece_en_detalle():
         revisar(ofrece_de([regalo], "Almuerzo con Laura", 30000, el(10), "comida") == []
                 and ofrece_de([regalo], "Papel de regalo", 5000, el(22), "compras") == [],
                 "y no sale si es de otras fechas, o si lo que comparten es solo el nombre de la categoría")
+        # «Almuerzo» sale en la ayuda de Comida, y «evento», solo en el nombre de Salidas
+        mercado, helado = ("Mercado (semana)", 120000, el(21), "comida"), ("Helado", 25000, el(23), "comida")
+        abuela, viaje = ("Almuerzo cumpleaños de la abuela", 30000, el(23), "regalos"), ("Viaje a Cartagena", 900000, el(24), "viajes")
+        de_la_abuela, del_mercado = "Almuerzo cumpleaños de la abuela · 23 dic", "Mercado (semana) · 21 dic"
+        revisar(ofrece_de([abuela, viaje, mercado], "Almuerzo", 30000, el(22), "comida") == [del_mercado, de_la_abuela]
+                and ofrece_de([("Evento del grado", 30000, el(20), "grado"), cine], "Evento", 30000, el(20), "salidas")
+                == ["Cine · 19 dic", "Evento del grado · 20 dic"],
+                "a lo de otra categoría no le suman las palabras que solo dicen la categoría del gasto")
+        revisar(ofrece_de([abuela, viaje, mercado], "Almuerzo en Cartagena", 30000, el(22), "comida")
+                == ["Viaje a Cartagena · 24 dic", del_mercado, de_la_abuela],
+                "las demás sí, y pesan más que la categoría")
+        perro = ("Comida del perro de Laura", 90000, el(24), "mascota")
+        revisar(ofrece_de([perro, regalo], "Comida con Laura", 79000, el(22), "comida")
+                == ["Regalo Laura · 24 dic", "Comida del perro de Laura · 24 dic"],
+                "tampoco le suman para salir antes que algo de una tercera categoría: ahí decide el monto")
+        revisar(ofrece_de([regalo, mercado], "Mercado con Laura", 80000, el(22), "comida") == [del_mercado, "Regalo Laura · 24 dic"],
+                "si comparten la misma cantidad de palabras, primero lo de la misma categoría")
         internet, drogueria = ("Internet hogar", 80000, el(10), "internet"), ("Droguería", 60000, el(28), "salud")
         revisar(ofrece_de([drogueria], "Droguería Cruz Verde", 35000, el(10), "salud") == ["Droguería · 28 dic"]
-                and ofrece_de([internet, cine], "Internet hogar", 80000, el(28), "otros") == ["Internet hogar · 10 dic"]
+                and ofrece_de([internet, cine], "Internet hogar Claro", 80000, el(28), "otros") == ["Internet hogar · 10 dic"]
                 and ofrece_de([internet, cine], "Cine", 40000, el(5), "otros") == ["Cine · 19 dic"]
                 and ofrece_de([internet, cine], "Crispetas del cine", 12000, el(5), "comida") == [],
                 "si dices su nombre completo sale siempre, aunque sea otro día o haya quedado en otra categoría")
+        revisar(ofrece_de([("Cine", 40000, el(19), "ya_no_existe")], "Cine", 40000, el(19), "tampoco_existe") == ["Cine · 19 dic"],
+                "si una categoría ya no está en categorias.py, busca igual")
 
         # Lo que se repite cada mes, y lo que está en dos filas
         dos_meses = [("Regalo mamá", 50000, el(24), "regalos"), ("Regalo profesora", 50000, el(28, 1), "regalos")]
@@ -2169,21 +2218,41 @@ async def prueba_que_ofrece_en_detalle():
         celular = [("Celular", 40000, el(5), "internet"), ("Plan del celular", 45000, el(5, 1), "internet")]
         revisar(ofrece_de(celular, "Recarga celular", 45000, el(16), "internet") == ["Celular · 5 dic", "Plan del celular · 5 ene"],
                 "pero lo de cada mes puede tener el nombre casi igual")
+        revisar(ofrece_de([("Internet diciembre", 80000, el(10), "internet"), ("Internet hogar", 85000, el(10, 1), "internet")],
+                          "Internet hogar diciembre", 85000, el(12), "internet")
+                == ["Internet diciembre · 10 dic", "Internet hogar · 10 ene"], "y de esos sale primero el de fecha más cercana")
+
+        def recarga(dia_, *otra):
+            """Lo que ofrece el 16 de diciembre, si el celular de papá está el 5 y también en ese otro día."""
+            papa = [("Celular papá", 40000, cuando, "internet") for cuando in (el(5), dia_)]
+            return ofrece_de([*otra, *papa], "Recarga celular", 40000, el(16), "internet")
+        revisar([len(recarga(d)) for d in (el(24), el(25))] == [0, 2], "dos cosas iguales son de cada mes si las separan 20 días o más")
+        revisar(recarga(el(27), ("Celular mamá", 90000, el(16), "internet"))
+                == ["Celular papá · 5 dic", "Celular papá · 27 dic", "Celular mamá · 16 dic"],
+                "si las dos quedan igual de lejos, ninguna es la más cercana")
+        papa = [("Regalo papá", 40000, el(16), "regalos"), ("Celular papá", 40000, el(5), "internet"),
+                ("Celular papá Claro", 40000, el(28), "internet")]
+        revisar(ofrece_de(papa, "Recarga papá", 40000, el(16), "internet")
+                == ["Celular papá · 5 dic", "Celular papá Claro · 28 dic", "Regalo papá · 16 dic"],
+                "lo del otro mes va después, pero antes que lo de otra categoría")
         ropa = [("Tenis (contado)", 100000, el(28), "compras"), ("Tenis (3 cuotas)", 400000, el(28), "compras"),
                 ("Camisa", 90000, el(28), "compras"), ("Vinilo", 110000, el(28), "compras")]
         revisar(ofrece_de(ropa, "Zapatos", 95000, el(28), "compras")[:2] == ["Tenis (contado) · 28 dic", "Tenis (3 cuotas) · 28 dic"],
                 "lo que está en dos filas sale seguido, aunque otras cosas tengan el monto más parecido")
 
         # El monto y la fecha
+        revisar([len(ofrece_de([cine], "Boletas", 40000, el(19) + datetime.timedelta(dias), "salidas")) for dias in (-8, -7, 7, 8)]
+                == [0, 1, 1, 0], "por ser de la misma categoría se ofrece hasta 7 días antes o después, y ni uno más")
         teatro = [cine, ("Teatro", 40000, el(22), "salidas")]
         revisar([ofrece_de(teatro, "Boletas", 40000, d, "salidas")[0] for d in (el(20), el(21))] == ["Cine · 19 dic", "Teatro · 22 dic"]
                 and ofrece_de([cine, ("Teatro", 60000, el(22), "salidas")], "Boletas", 58000, el(19), "salidas")[0] == "Teatro · 22 dic",
                 "la fecha más cercana desempata, pero solo si el monto es igual de parecido")
-        mercado, cena = ("Mercado (semana)", 120000, el(21), "comida"), ("Cena", 128000, el(23), "comida")
-        helado = ("Helado", 25000, el(23), "comida")
+        cena = ("Cena", 128000, el(23), "comida")
         revisar(ofrece_de([helado, mercado], "Almuerzo", 18000, el(22), "comida")[0] == "Mercado (semana) · 21 dic"
                 and ofrece_de([mercado, cena], "Almuerzo", 130000, el(22), "comida")[0] == "Cena · 23 dic",
                 "en lo semanal caben varias compras: basta con que esta quepa")
+        revisar(ofrece_de([mercado, cena, helado], "Almuerzo", 25000, el(23), "comida")[0] == "Helado · 23 dic",
+                "pero caber no es mejor que costar justo lo planeado: ahí decide la fecha")
         db.unir(ANA, db.agregar_movimiento(ANA, "2026-12-21", "gasto", "comida", 100000, "Regalo"), en_plan("Cena", uid=ANA)["id"])
         revisar(ofrece_de([mercado, cena, ("Asado", 70000, el(23), "comida")], "Parrilla", 28000, el(22), "comida")
                 == ["Mercado (semana) · 21 dic", "Cena · 23 dic", "Asado · 23 dic"],
@@ -2233,13 +2302,16 @@ async def prueba_es_de_tu_plan():
         revisar(ultimo("plan_id", "monto") == (None, 35000) and not any(p["compras"] for p in db.plan(ADMIN)),
                 "si no contestas, queda guardado igual, sin unir")
         await elige(r, "Droguería", contesta=BadRequest("Query is too old"))
-        revisar(r.text.endswith("\n\n🔗 Droguería: van $35.000 de $60.000") and "¿Es de tu plan?" not in r.text
+        revisar(r.text.endswith(f"\n\n🔗 {drogueria} · Droguería: van $35.000 de $60.000") and "¿Es de tu plan?" not in r.text
                 and [list(f) for f in botones(r)] == [["Ya está completo", "Faltan compras"]] and ultimo("plan_id") == (drogueria,),
                 "al tocarla queda unido, aunque el toque sea viejo, y pregunta si ya está completo")
         revisar(not en_plan("Droguería")["hecho"], "si eso no lo contestas, sigue abierto")
         await elige(r, "Ya está completo")
-        revisar(r.text.endswith("\n\n🔗 Droguería: van $35.000 de $60.000, completo\n¿Cómo lo pagaste? Lo planeaste con crédito.")
+        revisar(r.text.endswith(f"\n\n🔗 {drogueria} · Droguería: van $35.000 de $60.000, completo\n"
+                                "¿Cómo lo pagaste? Lo planeaste con crédito.")
                 and en_plan("Droguería")["hecho"], "si está completo queda hecho, y sigue el medio: te recuerda el que planeaste")
+        revisar("Droguería" not in await comando(bot.ver_plan),
+                "ya no sale en /plan: por eso el mensaje dice su número, que es el que pide /unir")
         await elige(r, "Crédito")
         revisar(r.text.endswith(f", completo\n{bot.PREGUNTA_CUOTAS}"), "después, las cuotas")
         await elige(r, "1")
@@ -2258,7 +2330,8 @@ async def prueba_es_de_tu_plan():
                     f"«No está en el plan» lo deja por fuera y pregunta solo lo que falte ({medio}, {cuotas} cuotas)")
         r, _ = await registra("Tiquetes", 300000, el(27), "viajes", medio_pago="efectivo")
         await elige(r, "Tiqu")
-        revisar(r.text.endswith("🔗 Tiquetes Cartagena (contado): van $300.000 de $300.000") and not r.kw["reply_markup"]
+        contado = "Tiquetes Cartagena (contado)"
+        revisar(r.text.endswith(f"🔗 {en_plan(contado)['id']} · {contado}: van $300.000 de $300.000") and not r.kw["reply_markup"]
                 and ultimo("medio_pago") == ("efectivo",), "haber pagado con otro medio no impide unirlo, y manda el de verdad")
 
         r, _ = await registra("Me devolvieron el cine", 9000, el(19), "otros_ingresos", tipo="ingreso")
@@ -2291,32 +2364,64 @@ async def prueba_es_de_tu_plan():
                 "así se llega a los nueve, y después vuelven los primeros")
 
 
+async def prueba_fuera_del_plan():
+    """«No está en el plan» queda guardado: así la fase 5 no vuelve a ofrecer ese gasto."""
+    base_nueva()
+    db.guardar_plan(ADMIN, [planeado("Droguería", 60000.0)], [])
+    drogueria = en_plan("Droguería")["id"]
+
+    def en_la_vista():
+        with db.conectar() as con:
+            return dict(con.execute("SELECT * FROM v_movimientos ORDER BY id DESC").fetchone())
+    with dia(2026, 12, 28):
+        _, mov = await registra("Pastillas", 35000, el(28), "salud")
+        antes = en_la_vista()
+        revisar(ultimo("plan_id", "fuera_plan") == (None, 0), "si no contestas, no se sabe si está en el plan")
+        for lo_une in (lambda: comando(bot.unir_gasto, f"{mov} {drogueria}"), lambda: atiende_boton(toca(f"unir:{mov}:{drogueria}"))):
+            await atiende_boton(toca(f"unir:{mov}:0"))
+            revisar(ultimo("plan_id", "fuera_plan") == (None, 1) and en_la_vista() == antes,
+                    "«No está en el plan» queda guardado, y el dashboard sigue viendo lo mismo")
+            await lo_une()
+            revisar(ultimo("plan_id", "fuera_plan") == (drogueria, 0), "si después lo unes, esa respuesta ya no vale")
+        await comando(bot.unir_gasto, f"{mov} 0")
+        revisar(ultimo("plan_id", "fuera_plan") == (None, 1) and en_la_vista() == antes, "/unir con 0 dice lo mismo que ese botón")
+    revisar(list(antes) == ["id", "usuario_id", "fecha", "mes", "tipo", "categoria", "categoria_nombre", "monto", "descripcion",
+                            "medio_pago", "plan_id", "planeado"], "v_movimientos trae las mismas columnas de siempre")
+
+
 async def prueba_varias_compras():
     """Lo que se compra por partes: una semana, un viaje y lo que se paga en tres."""
     base_nueva()
     db.guardar_plan(ADMIN, plan_inventado(), [])
+    semana, hotel = en_plan("Mercado (semana)", el(21))["id"], en_plan("Hotel Cartagena")["id"]
     with dia(2026, 12, 23):
         for compra, monto, van in ((el(21), 60000, "$60.000"), (el(23), 60000, "$120.000"), (el(27), 10000, "$130.000")):
             r, _ = await registra("Mercado", monto, compra, "comida")
-            revisar(list(botones(r)[0]) == [f"{en_plan('Mercado (semana)', el(21))['id']} · Mercado · sem. 21 dic · $120.000"],
+            revisar(list(botones(r)[0]) == [f"{semana} · Mercado · sem. 21 dic · $120.000"],
                     f"el {compra.day} ofrece la semana del 21, aunque ya haya llegado a lo planeado")
             await elige(r, "Mercado")
-            revisar(r.text.endswith(f"🔗 Mercado (semana): van {van} de $120.000\n¿Cómo lo pagaste? Lo planeaste con débito."),
+            revisar(r.text.endswith(f"🔗 {semana} · Mercado (semana): van {van} de $120.000\n"
+                                    "¿Cómo lo pagaste? Lo planeaste con débito."),
                     f"van {van}: no pregunta si está completo, porque la semana se cierra sola")
-        semana = en_plan("Mercado (semana)", el(21))
-        revisar((semana["compras"], semana["van"], semana["hecho"]) == (3, 130000, 1),
+        como_va = en_plan("Mercado (semana)", el(21))
+        revisar((como_va["compras"], como_va["van"], como_va["hecho"]) == (3, 130000, 1),
                 "las tres quedan en la misma semana, y se ve que te pasaste")
         r, _ = await registra("Mercado", 60000, "2027-02-10", "comida")
         revisar("🔗" not in r.text, "si ninguna semana cubre ese día, no pregunta")
+        db.guardar_plan(ANA, [planeado("Mercado (semana)", 120000.0, "2099-12-28", semanal=True)], [])
+        r, _ = await registra("Mercado", 60000, "2099-12-30", "salud", ANA, medio_pago="debito")
+        await elige(r, "Mercado", ANA)
+        revisar(r.text.endswith("van $60.000 de $120.000") and not r.kw["reply_markup"] and not db.plan(ANA)[0]["hecho"],
+                "tampoco pregunta si está completa en una semana que no ha terminado")
 
         r, _ = await registra("Reserva del hotel", 200000, el(23), "viajes")
         await elige(r, "Hotel")
         await elige(r, "Faltan compras")
-        revisar(r.text.endswith("🔗 Hotel Cartagena: van $200.000 de $600.000, faltan compras\n¿Cómo lo pagaste?")
+        revisar(r.text.endswith(f"🔗 {hotel} · Hotel Cartagena: van $200.000 de $600.000, faltan compras\n¿Cómo lo pagaste?")
                 and not en_plan("Hotel Cartagena")["hecho"], "un viaje en dos compras: si faltan, sigue abierto")
         r, _ = await registra("Pago final", 400000, el(1, 3), "viajes", medio_pago="debito")
         await elige(r, "Hotel")
-        revisar(r.text.endswith("🔗 Hotel Cartagena: van $600.000 de $600.000") and not r.kw["reply_markup"]
+        revisar(r.text.endswith(f"🔗 {hotel} · Hotel Cartagena: van $600.000 de $600.000") and not r.kw["reply_markup"]
                 and en_plan("Hotel Cartagena")["hecho"], "lo ofrece hasta que llega a lo planeado, y ahí se cierra sin preguntar")
 
         # 100.000 en 3 pagos: el Excel dice 33.333,33 y tú pagas 33.333
@@ -2325,8 +2430,9 @@ async def prueba_varias_compras():
             db.guardar_plan(ANA, [planeado("Curso", presupuesto)], [])
             r, mov = await registra("Curso", monto, el(28), "salud", ANA, medio_pago="debito")
             await elige(r, "Curso", ANA)
-            revisar(r.text.endswith(f"🔗 Curso: van {bot.pesos(monto)} de $33.333") and bool(r.kw["reply_markup"]) == pregunta
-                    and en_plan("Curso", uid=ANA)["hecho"] != pregunta, por_que)
+            curso = en_plan("Curso", uid=ANA)
+            revisar(r.text.endswith(f"🔗 {curso['id']} · Curso: van {bot.pesos(monto)} de $33.333")
+                    and bool(r.kw["reply_markup"]) == pregunta and curso["hecho"] != pregunta, por_que)
             db.borrar_movimiento(ANA, mov)
 
 
@@ -2414,17 +2520,19 @@ async def prueba_unir_con_fallas():
         for boton in (f"unir:{mov}:{drogueria}", f"unir:{mov}:0", f"otros:{mov}:3", f"cierre:{mov}:{drogueria}:completo"):
             b = toca_boton(r)
             b.callback_query.data = boton
-            with patch.object(db, "conectar", side_effect=no_abre), TestLog("bot"):
+            with patch.object(db, "conectar", side_effect=no_abre), TestLog("bot") as log:
                 await atiende_boton(b)
             revisar("Intenta de nuevo" in b.callback_query.answer.await_args.args[0] and r.text.endswith("🔗 ¿Es de tu plan?")
-                    and r.kw["reply_markup"], f"si la base falla ({boton}), lo dice y la pregunta sigue ahí")
+                    and b.callback_query.answer.await_args.kwargs["show_alert"] and r.kw["reply_markup"] and "No pude" in log.texto,
+                    f"si la base falla ({boton}), lo dice y la pregunta sigue ahí")
 
         async def no_cambia(boton, lo_dice="", uid=ADMIN):
             """Un botón con esos datos solo le avisa eso a la persona: no cambia el mensaje ni la base."""
             antes, b = (todo_lo_de(ADMIN), todo_lo_de(ANA)), toca(boton, uid)
             await atiende_boton(b)
-            aviso = b.callback_query.answer.await_args.args[0] or ""
-            revisar((lo_dice in aviso if lo_dice else aviso == "") and b.callback_query.answer.await_count == 1
+            aviso, alerta = b.callback_query.answer.await_args.args[0] or "", b.callback_query.answer.await_args.kwargs["show_alert"]
+            revisar((lo_dice in aviso if lo_dice else aviso == "") and alerta == bool(lo_dice)
+                    and b.callback_query.answer.await_count == 1
                     and not b.callback_query.edit_message_text.await_count and (todo_lo_de(ADMIN), todo_lo_de(ANA)) == antes,
                     f"el botón {boton}{' de Ana' if uid == ANA else ''}: {lo_dice or 'solo deja de cargar'}")
         for datos_raros in ("unir:x:1", f"unir:{mov}", f"unir:{mov}:-1", f"otros:{mov}:x", "otros:1:2:3", f"cierre:{mov}:{drogueria}",
@@ -2435,20 +2543,22 @@ async def prueba_unir_con_fallas():
         for ajeno, lo_dice in ((f"unir:{mov}:{de_ana}", "No encontré ese gasto"), (f"unir:{mov}:0", "No encontré ese gasto"),
                                (f"otros:{mov}:0", "Ya no encuentro nada"), (f"cierre:{mov}:{drogueria}:completo", "ya no está unido")):
             await no_cambia(ajeno, lo_dice, ANA)
-        b = toca_boton(r)
-        b.callback_query.data = f"otros:{mov}:99"
-        await atiende_boton(b)
-        revisar(len(botones(r)) == 3 and r.text.endswith("🔗 ¿Es de tu plan?"), "«Ver otros», si el plan cambió, muestra los primeros")
+        for desde in (2, 99):  # son dos parecidas
+            b = toca_boton(r)
+            b.callback_query.data = f"otros:{mov}:{desde}"
+            await atiende_boton(b)
+            revisar(len(botones(r)) == 3 and r.text.endswith("🔗 ¿Es de tu plan?"),
+                    f"«Ver otros» desde la {desde}: si el plan cambió, muestra los primeros")
         db.unir(ADMIN, mov, drogueria)
         await no_cambia(f"cierre:{mov}:{examenes}:completo", "ya no está unido")
         borrado = db.agregar_movimiento(ADMIN, "2026-12-28", "gasto", "salud", 5000, "Curas")
         db.borrar_movimiento(ADMIN, borrado)
         await no_cambia(f"unir:{borrado}:{drogueria}", "No encontré ese gasto")
 
-        suyo = db.agregar_movimiento(ANA, "2026-12-28", "gasto", "salud", 5000, "Curas")
+        suelto, suyo = (db.agregar_movimiento(ANA, "2026-12-28", "gasto", "salud", 5000, "Curas") for _ in range(2))
         db.unir(ANA, suyo, de_ana)
         db.cambiar_estado(ANA, "rechazado")
-        for boton, lo_dice in ((f"unir:{suyo}:0", "No encontré"), (f"otros:{suyo}:0", "Ya no"),
+        for boton, lo_dice in ((f"unir:{suelto}:{de_ana}", "No encontré"), (f"unir:{suyo}:0", "No encontré"), (f"otros:{suyo}:0", "Ya no"),
                                (f"cierre:{suyo}:{de_ana}:completo", "ya no")):
             await no_cambia(boton, lo_dice, ANA)  # ya no tiene acceso
 
@@ -2496,7 +2606,7 @@ async def prueba_unir():
         return {p["id"]: (p["van"], p["hecho"]) for p in db.plan(ADMIN) if p["compras"]}
     with dia(2026, 12, 28):
         r = await orden_a(bot.unir_gasto, f"{mov} {drogueria}")
-        revisar(r.text == f"✅ {pastillas}Droguería &lt;3: van $35.000 de $60.000" and r.kw["parse_mode"] == "HTML"
+        revisar(r.text == f"✅ {pastillas}{drogueria} · Droguería &lt;3: van $35.000 de $60.000" and r.kw["parse_mode"] == "HTML"
                 and list(botones(r)[0]) == completo_o_faltan and plan() == {drogueria: (35000, 0)},
                 "/unir une un gasto con algo del plan, y pregunta si ya está completo")
         await elige(r, "Ya está completo")
@@ -2505,10 +2615,10 @@ async def prueba_unir():
         otra_vez = await orden_a(bot.unir_gasto, f"{mov} {drogueria}")
         revisar(list(botones(otra_vez)[0]) == completo_o_faltan, "si te equivocaste de botón, con /unir otra vez vuelve a preguntar")
         await elige(r, "Efectivo")
-        revisar(r.text == f"✅ {pastillas}Droguería &lt;3: van $35.000 de $60.000, completo\n💳 Medio de pago: Efectivo"
+        revisar(r.text == f"✅ {pastillas}{drogueria} · Droguería &lt;3: van $35.000 de $60.000, completo\n💳 Medio de pago: Efectivo"
                 and ultimo("medio_pago") == ("efectivo",), "vale con lo que pagaste, no con lo planeado")
         texto = await comando(bot.unir_gasto, f"{mov} {examenes}")
-        revisar(texto.endswith("\n🔗 Exámenes: van $35.000 de $90.000") and plan() == {examenes: (35000, 0)},
+        revisar(texto.endswith(f"\n🔗 {examenes} · Exámenes: van $35.000 de $90.000") and plan() == {examenes: (35000, 0)},
                 "unirlo con otra cosa lo suelta de la primera, que vuelve a quedar pendiente")
         r = await orden_a(bot.unir_gasto, f"{mov} 0")
         revisar(r.text == f"↩️ {pastillas}No está en tu plan" and not r.kw["reply_markup"] and plan() == {}, "/unir con 0 lo suelta")
@@ -2516,7 +2626,7 @@ async def prueba_unir():
         r = await orden_a(bot.unir_gasto, f"{mov} {aseo}")
         revisar(plan() == {aseo: (35000, 1)} and not r.kw["reply_markup"], "una semana que ya pasó queda hecha, sin preguntar")
         r = await orden_a(bot.unir_gasto, f"{mov} {mercado}")
-        revisar(r.text.endswith("\n🔗 Mercado (semana): van $35.000 de $120.000") and list(botones(r)[0]) == completo_o_faltan,
+        revisar(r.text.endswith(f"\n🔗 {mercado} · Mercado (semana): van $35.000 de $120.000") and list(botones(r)[0]) == completo_o_faltan,
                 "con /unir también se puede cerrar una semana antes de que termine")
         await elige(r, "Ya está completo")
         revisar(plan() == {mercado: (35000, 1)}, "y queda hecha")
@@ -2573,8 +2683,8 @@ async def prueba_botones_del_plan():
 class TelegramFalso:
     """Un Telegram de mentira para la librería de verdad: contesta cada llamada y anota lo que mandó el bot."""
 
-    def __init__(self, archivo):
-        self.archivo, self.enviado = archivo, []
+    def __init__(self, archivo=b""):
+        self.archivo, self.enviado, self.datos, self.a_medias = archivo, [], {}, False
 
     async def do_request(self, url, method, request_data=None, *args, **kwargs):
         if "/file/bot" in url:
@@ -2586,9 +2696,11 @@ class TelegramFalso:
         elif metodo == "getFile":
             resultado = {"file_id": "abc", "file_unique_id": "abc", "file_path": "documents/plan.xlsx"}
         elif metodo in ("sendMessage", "editMessageText"):
+            self.datos = datos
             self.enviado.append((datos["chat_id"], datos["text"]))
             resultado = self.mensaje(datos["chat_id"], datos.get("message_id", next(_numero)), text=datos["text"])
-        return 200, json.dumps({"ok": True, "result": resultado}).encode()
+        respuesta = json.dumps({"ok": True, "result": resultado}).encode()
+        return 200, respuesta[:-1] if self.a_medias else respuesta
 
     @staticmethod
     def mensaje(uid, numero, **contenido):
@@ -2596,15 +2708,32 @@ class TelegramFalso:
                 "from": {"id": uid, "is_bot": False, "first_name": "Alguien"}, **contenido}
 
 
-async def prueba_plan_de_punta_a_punta():
-    """Con la librería de Telegram de verdad: llega el Excel y, mientras se lee, el bot les contesta a los demás."""
-    aplicaciones, contenido = [], excel(planeo(el(28), "Droguería"))
+@contextlib.asynccontextmanager
+async def bot_prendido(telegram):
+    """El bot completo, con una base nueva y la librería de Telegram de verdad, el 18 de diciembre. Entrega una función para
+    que le llegue algo: un mensaje o el toque de un botón."""
+    aplicaciones = []
     os.environ["DB_PATH"] = os.path.join(TMP, f"base_{next(_numero)}.db")
     with patch("telegram.ext.Application.run_polling", lambda app, **_: aplicaciones.append(app)), patch("logging.basicConfig"):
         bot.main()
     db.registrar_pendiente(ANA, "Ana")
     db.cambiar_estado(ANA, "activo")
-    app, telegram = aplicaciones[0], TelegramFalso(contenido)
+    app = aplicaciones[0]
+
+    async def llega(**que):
+        await app.process_update(Update.de_json({"update_id": next(_numero), **que}, app.bot))
+    with patch.object(HTTPXRequest, "do_request", lambda self, *a, **kw: telegram.do_request(*a, **kw)), dia(2026, 12, 18):
+        await app.initialize()
+        await app.start()
+        yield llega
+        await app.stop()
+        await app.shutdown()
+
+
+async def prueba_plan_de_punta_a_punta():
+    """Con la librería de Telegram de verdad: llega el Excel y, mientras se lee, el bot les contesta a los demás."""
+    contenido = excel(planeo(el(28), "Droguería"))
+    telegram = TelegramFalso(contenido)
     leyendo, siga, leer = threading.Event(), threading.Event(), plan_excel.leer
 
     def leer_despacio(datos):
@@ -2612,18 +2741,13 @@ async def prueba_plan_de_punta_a_punta():
         siga.wait(20)
         return leer(datos)
 
-    async def llega(**que):
-        await app.process_update(Update.de_json({"update_id": next(_numero), **que}, app.bot))
-
     async def hasta(que_pase):
         async with asyncio.timeout(30):  # si nunca pasa, la prueba falla en vez de quedarse esperando
             while not que_pase():
                 await asyncio.sleep(0.01)
     documento = {"file_id": "abc", "file_unique_id": "abc", "file_name": "plan.xlsx", "file_size": len(contenido)}
     orden = {"text": "/plan", "entities": [{"type": "bot_command", "offset": 0, "length": 5}]}
-    with patch.object(HTTPXRequest, "do_request", lambda self, *a, **kw: telegram.do_request(*a, **kw)), dia(2026, 12, 18):
-        await app.initialize()
-        await app.start()
+    async with bot_prendido(telegram) as llega:
         with patch.object(plan_excel, "leer", leer_despacio):
             await llega(message=telegram.mensaje(ADMIN, 77, document=documento))
             await hasta(leyendo.is_set)
@@ -2653,11 +2777,193 @@ async def prueba_plan_de_punta_a_punta():
                                         "message": telegram.mensaje(ADMIN, 82, text=texto, entities=[negrilla])})
         revisar(telegram.enviado[-1][1] == (
             f"✨ <b>Registrado</b> (ID {mov})\n🗓️ 18/12/2026\n💸 Gasto · Salud y droguería\n💰 $35.000\n"
-            "📝 Droguería &amp; &lt;3\n\n🔗 Droguería: van $35.000 de $50.000, faltan compras\n💳 Medio de pago: Débito")
+            f"📝 Droguería &amp; &lt;3\n\n🔗 {numero} · Droguería: van $35.000 de $50.000, faltan compras\n💳 Medio de pago: Débito")
                 and pregunta.endswith("\n\n🔗 ¿Es de tu plan?") and ultimo("plan_id", "medio_pago") == (numero, "debito"),
                 "después registra un gasto, lo une con el plan y dice cómo lo pagó, todo en el mismo mensaje")
-        await app.stop()
-        await app.shutdown()
+
+
+# ---- /dashboard: el dashboard es otro proyecto, y busca los códigos en la vista v_cuentas
+
+def en_el_dashboard():
+    """{persona: (código, cuándo vence)} en v_cuentas. El dashboard abre la base solo para leer."""
+    with contextlib.closing(sqlite3.connect(Path(db.ruta_base()).as_uri() + "?mode=ro", uri=True)) as con:
+        return {uid: (codigo, vence) for uid, codigo, vence in con.execute("SELECT usuario_id, codigo, codigo_vence FROM v_cuentas")}
+
+
+def sha256(codigo):
+    return hashlib.sha256(codigo.encode()).hexdigest()
+
+
+def codigo_en(texto):
+    """El código que trae un mensaje de /dashboard."""
+    return re.search(r"<code>(\d{8})</code>", texto)[1]
+
+
+async def pide_codigo(uid=ADMIN, c=None):
+    """Alguien aprobado escribe /dashboard. Devuelve el código que le llegó."""
+    c = c or contexto()
+    await bot.dar_codigo(escribe("/dashboard", uid), c)
+    return codigo_en(avisos(c)[-1])
+
+
+async def prueba_dashboard():
+    base_nueva()
+    revisar(bot.DASHBOARD_URL == "http://mi-pi.local:8000", "la dirección sale de DASHBOARD_URL")
+    revisar(en_el_dashboard() == {ADMIN: (None, None), ANA: (None, None)}, "v_cuentas trae una fila por cuenta aprobada, y sin código va vacía")
+    u, c = escribe("/dashboard", ANA), contexto()
+    dos = "En la casa: http://mi-pi.local:8000/?a=1&b=2 · Afuera: https://gastos.example.com"
+    with patch.object(bot, "DASHBOARD_URL", dos), patch.object(db.secrets, "randbelow", side_effect=[42]) as azar:
+        await bot.dar_codigo(u, c)
+    enviado = c.bot.send_message.await_args
+    revisar(enviado.args == (ANA, (
+        "🔑 Tu código para entrar al dashboard. Tócalo para copiarlo:\n\n<code>00000042</code>\n\n"
+        "En la casa: http://mi-pi.local:8000/?a=1&amp;b=2 · Afuera: https://gastos.example.com\n\n"
+        "Dura 10 minutos y sirve una sola vez. Si pides otro, este deja de servir.\n"
+        "⚠️ No lo compartas: quien lo tenga ve tus gastos.")) and enviado.kwargs["parse_mode"] == "HTML"
+            and c.bot.send_message.await_count == 1 and not u.message.enviados,
+            "/dashboard manda un código que se copia con un toque, y la dirección tal como está en el .env")
+    revisar(azar.call_args.args == (100_000_000,), "el código sale de secrets, entre cien millones")
+    with db.conectar() as con:
+        fila = con.execute("SELECT * FROM v_cuentas WHERE usuario_id = ?", (ANA,)).fetchone()
+    # El SHA-256 de 00000042 sale de sha256sum, y no del código que se prueba
+    revisar(fila.keys() == ["usuario_id", "nombre", "codigo", "codigo_vence"] and tuple(fila)[:3]
+            == (ANA, "Ana", "9eb28d78bf031f585fa27cc8a86d417e050cf8a09c933feb73bbfdc756568561"),
+            "en v_cuentas queda su SHA-256, en hexadecimal")
+
+    def reloj():  # en UTC
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+
+    def pasan(segundos):
+        """Como si el administrador hubiera pedido su código hace ese tiempo más."""
+        with db.conectar() as con:
+            con.execute("UPDATE usuarios SET codigo_vence = datetime(codigo_vence, ?) WHERE telegram_id = ?", (f"-{segundos} seconds", ADMIN))
+    antes, codigo, despues = reloj(), await pide_codigo(), reloj()
+    suyo, vence = en_el_dashboard()[ADMIN]
+    pedido = datetime.datetime.strptime(vence, "%Y-%m-%d %H:%M:%S") - datetime.timedelta(minutes=10)
+    revisar(antes <= str(pedido) <= despues, "vence 10 minutos exactos después de pedirlo, en hora UTC")
+    pasan(9 * 60)
+    a_los_9 = en_el_dashboard()[ADMIN]
+    pasan(60)
+    revisar(suyo == a_los_9[0] == sha256(codigo) and en_el_dashboard()[ADMIN] == (None, None),
+            "a los 9 minutos todavía aparece, y a los 10 ya no")
+
+    primero, segundo = [await pide_codigo() for _ in range(2)]
+    revisar(primero != segundo and en_el_dashboard()[ADMIN][0] == sha256(segundo), "pedir otro cancela el anterior")
+    revisar(en_el_dashboard()[ANA][0] == sha256("00000042"), "y no toca el de los demás")
+    with patch.object(db.secrets, "randbelow", side_effect=[7, 7, 8, 7, 8, 9]):
+        codigos = [await pide_codigo(uid) for uid in (ADMIN, ANA, ADMIN)]
+    revisar(codigos == ["00000007", "00000008", "00000009"], "si al azar sale uno vigente, suyo o de otra persona, saca otro")
+
+    u, c = escribe("/dashboard"), contexto()
+    antes = en_el_dashboard()
+    with patch.object(bot, "DASHBOARD_URL", ""):
+        await bot.dar_codigo(u, c)
+    revisar([e.text for e in u.message.enviados] == ["El dashboard todavía no está listo."] and not avisos(c)
+            and en_el_dashboard() == antes, "sin DASHBOARD_URL en el .env dice que todavía no está listo, y no da un código")
+    ejemplo = re.search(r"(?m)^# (DASHBOARD_URL=(.+))$", Path(RAIZ, ".env.ejemplo").read_text(encoding="utf-8"))
+    revisar(dotenv_values(stream=io.StringIO(ejemplo[1])) == {"DASHBOARD_URL": ejemplo[2]}, "el ejemplo de .env.ejemplo se lee completo")
+
+
+async def prueba_dos_codigos_a_la_vez():
+    base_nueva()
+    c = contexto()
+
+    async def despacio(*_, **__):
+        await asyncio.sleep(0.01)
+    c.bot.send_message.side_effect = despacio
+    await asyncio.gather(*(bot.dar_codigo(escribe("/dashboard", uid), c) for uid in (ADMIN, ANA)))
+    recibio = {a.args[0]: codigo_en(a.args[1]) for a in c.bot.send_message.await_args_list}
+    revisar({uid: codigo for uid, (codigo, _) in en_el_dashboard().items()} == {uid: sha256(recibio[uid]) for uid in (ADMIN, ANA)}
+            and recibio[ADMIN] != recibio[ANA], "si dos piden a la vez, cada uno recibe el suyo y en v_cuentas queda con su cuenta")
+
+    # Dos programas al mismo tiempo, a los que el azar les da el mismo número
+    los_dos, veces = threading.Barrier(2), threading.local()
+
+    def mismo_numero(_):
+        veces.n = getattr(veces, "n", 0) + 1
+        if veces.n == 1:
+            with contextlib.suppress(threading.BrokenBarrierError):
+                los_dos.wait(0.5)  # le da tiempo al otro de entrar. Si van de a uno, como debe ser, no llega
+        return veces.n
+    with patch.object(db.secrets, "randbelow", mismo_numero), ThreadPoolExecutor(2) as hilos:
+        codigos = dict(zip((ADMIN, ANA), hilos.map(db.nuevo_codigo, (ADMIN, ANA)), strict=True))
+    revisar(sorted(codigos.values()) == ["00000001", "00000002"]
+            and {uid: codigo for uid, (codigo, _) in en_el_dashboard().items()} == {uid: sha256(x) for uid, x in codigos.items()},
+            "nunca hay dos iguales, aunque los pidan en el mismo instante")
+
+
+async def prueba_codigo_sin_acceso():
+    base_nueva()
+    db.registrar_pendiente(LAURA, "Laura")
+    for estado, responde in (("pendiente", 1), ("rechazado", 0)):
+        db.cambiar_estado(LAURA, estado)
+        u, c = escribe("/dashboard", LAURA), contexto()
+        await bot.dar_codigo(u, c)
+        revisar(len(u.message.enviados) == responde and all("pendiente" in e.text for e in u.message.enviados) and not avisos(c)
+                and db.nuevo_codigo(LAURA) is None and db.usuario(LAURA)["codigo"] is None and LAURA not in en_el_dashboard(),
+                f"una cuenta en «{estado}» no recibe código ni aparece en v_cuentas")
+    revisar(db.nuevo_codigo(999) is None and set(en_el_dashboard()) == {ADMIN, ANA}, "ni alguien que nunca ha escrito")
+
+    def de_ana():
+        return [db.usuario(ANA)[columna] for columna in ("codigo", "codigo_vence")]
+    suyo = sha256(await pide_codigo(ADMIN))
+    await pide_codigo(ANA)
+    tenia = de_ana()
+    await comando(bot.rechazar, str(ANA))
+    revisar(all(tenia) and de_ana() == [None, None] and ANA not in en_el_dashboard(), "si rechazas a alguien, sale de la vista y se borra su código")
+    await comando(bot.aprobar, str(ANA))
+    revisar(en_el_dashboard()[ANA] == (None, None), "si lo vuelves a aprobar, el código viejo no revive")
+    await pide_codigo(ANA)
+    with db.conectar() as con:  # así rechaza una versión anterior del bot, que no sabe de códigos
+        con.execute("UPDATE usuarios SET estado = 'rechazado' WHERE telegram_id = ?", (ANA,))
+    revisar(ANA not in en_el_dashboard() and all(de_ana()), "si lo rechaza una versión anterior del bot, también sale de la vista")
+    await comando(bot.aprobar, str(ANA))
+    revisar(en_el_dashboard() == {ADMIN: (suyo, db.usuario(ADMIN)["codigo_vence"]), ANA: (None, None)},
+            "y al aprobarlo tampoco revive. El de los demás sigue igual")
+
+    nuevo_codigo = db.nuevo_codigo
+
+    def justo_antes(uid):
+        db.cambiar_estado(uid, "rechazado")
+        return nuevo_codigo(uid)
+    u, c = escribe("/dashboard", ANA), contexto()
+    with patch.object(db, "nuevo_codigo", justo_antes):
+        await bot.dar_codigo(u, c)
+    revisar(not u.message.enviados and not avisos(c) and de_ana() == [None, None], "si lo rechazas justo cuando lo pide, no le llega nada")
+
+
+async def prueba_codigo_sin_rastro():
+    """En la base queda solo el SHA-256 y en el registro del servidor no queda nada."""
+    base_nueva()
+    with contextlib.closing(sqlite3.connect(db.ruta_base())) as lector:
+        lector.execute("SELECT COUNT(*) FROM usuarios").fetchone()  # mientras alguien la lea, lo último queda en el archivo -wal
+        pantalla = io.StringIO()  # lo que el bot escriba en la pantalla también va al registro del servidor
+        with (patch.object(db.secrets, "randbelow", side_effect=[90817263]), TestLog("") as log,
+              contextlib.redirect_stdout(pantalla), contextlib.redirect_stderr(pantalla)):
+            codigo = await pide_codigo()
+        archivos = sorted(Path(TMP).glob(Path(db.ruta_base()).name + "*"))
+        en_disco, en_tablas = b"".join(a.read_bytes() for a in archivos), "\n".join(lector.iterdump())
+    revisar(len(archivos) == 3 and all(sha256(codigo) in x for x in (en_disco.decode("latin-1"), en_tablas))
+            and not any(codigo in x for x in (en_disco.decode("latin-1"), en_tablas)), "en la base queda su SHA-256, y el código no está en ninguna parte")
+    revisar(log.texto + pantalla.getvalue() == "", "en el registro no queda nada")
+    with TestLog("") as log:
+        codigo = await pide_codigo(c=contexto(falla=TimedOut("lento")))
+    revisar("No pude enviarle un mensaje" in log.texto and codigo not in log.texto, "si Telegram falla queda la falla, sin el código")
+
+    telegram = TelegramFalso()
+    async with bot_prendido(telegram) as llega:  # con la librería de verdad
+        pide = {"text": "/dashboard", "entities": [{"type": "bot_command", "offset": 0, "length": 10}]}
+        with TestLog("") as log:
+            await llega(message=telegram.mensaje(ANA, 90, **pide))
+        a_quien, texto = telegram.enviado[-1]
+        revisar(a_quien == ANA and en_el_dashboard()[ANA][0] == sha256(codigo_en(texto)) and not log.texto
+                and telegram.datos["link_preview_options"] == {"is_disabled": True}, "a cada quien le llega el suyo, sin una vista previa de la página")
+        telegram.a_medias = True
+        with TestLog("") as log:
+            await llega(message=telegram.mensaje(ANA, 91, **pide))
+        codigo = codigo_en(telegram.enviado[-1][1])
+        revisar(len(telegram.enviado) == 2 and "Invalid server response" in log.texto and codigo not in log.texto,
+                "si la respuesta de Telegram, que repite el mensaje, llega cortada, el código tampoco queda en el registro")
 
 
 async def prueba_consultas():
@@ -3107,8 +3413,12 @@ async def prueba_arranque():
     pendiente = escribe("cena 45 mil")  # lo escribió el 31 por la noche, con el bot apagado
     pendiente.message.date = datetime.datetime(2026, 12, 31, 22, tzinfo=bot.ZONA)
     with dia(2027, 1, 1, 10):
-        await bot.al_iniciar(app)
-        menu = {c.command for c in app.bot.set_my_commands.await_args.args[0]}
+        menu, ayuda = {}, {}
+        for direccion in ("http://mi-pi.local:8000", ""):
+            with patch.object(bot, "DASHBOARD_URL", direccion):
+                await bot.al_iniciar(app)
+                menu[direccion] = [c.command for c in app.bot.set_my_commands.await_args.args[0]]
+                ayuda[direccion] = re.findall(r"(?m)^/(\w+)", bot.texto_ayuda({"nombre": "Ana", "rol": "usuario"}))
         antes = app.bot.send_message.await_count
         with patch.object(ia_gemini, "interpretar_texto", entiende(monto=45000.0, fecha="2026-12-31")):
             await bot.procesar_texto(pendiente, contexto())
@@ -3180,12 +3490,28 @@ async def prueba_arranque():
     revisar(sorted(h.pattern.pattern for h in manejadores if isinstance(h, CallbackQueryHandler))
             == ["^acceso:", "^cierre:", "^cuotas:", "^gasto:", "^medio:", "^otros:", "^plan:", "^tasa:", "^unir:", "^verplan:"],
             "los diez tipos de botón están conectados")
-    revisar(len(comandos) == 19 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
+    revisar(len(comandos) == 20 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
                                         if not isinstance(h, CallbackQueryHandler)),
-            "los 19 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")
-    ayuda = set(re.findall(r"(?m)^/(\w+)", bot.texto_ayuda({"nombre": "Ana", "rol": "usuario"})))
-    revisar(menu - {"start"} == ayuda and menu <= {c for h in comandos for c in h.commands},
+            "los 20 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")
+    con, sin = menu
+    revisar(menu[con] == [*ayuda[con], "start"] and set(menu[con]) <= {c for h in comandos for c in h.commands},
             "el menú y la ayuda tienen los mismos comandos, y todos existen")
+    revisar(menu[sin] == [*ayuda[sin], "start"] and set(menu[con]) - set(menu[sin]) == {"dashboard"},
+            "sin DASHBOARD_URL, /dashboard no sale en el menú ni en la ayuda")
+    ayudas = [bot.texto_ayuda({"nombre": "Ana", "rol": rol}) for rol in ("usuario", "admin")]
+    revisar([sum(f"/{c} " in texto for c in ("turno", "usuarios", "aprobar", "rechazar")) for texto in ayudas] == [0, 4],
+            "los comandos del administrador solo salen en su ayuda")
+    db.registrar_pendiente(LAURA, "Laura")
+    respuestas = {}
+    for estado in ("pendiente", "rechazado"):
+        db.cambiar_estado(LAURA, estado)
+        respuestas[estado] = set()
+        for comando_ in comandos:
+            u = escribe("/comando", LAURA)
+            await comando_.callback(u, contexto("1", "2"))
+            respuestas[estado].add(tuple(e.text for e in u.message.enviados))
+    revisar(respuestas == {"pendiente": {("Tu solicitud de acceso sigue pendiente. Te aviso apenas la aprueben.",)}, "rechazado": {()}},
+            "a quien está pendiente ningún comando le sirve, y a quien fue rechazado ni le contesta")
     trabajos = {j.name: j.job for j in capturado["app"].job_queue.jobs()}
     revisar(set(trabajos) == {"reporte_mensual", "nuevo_mes", "ponerse_al_dia_luego"}
             and all(t.misfire_grace_time == 3600 for t in trabajos.values()),
@@ -3212,11 +3538,14 @@ async def correr():
               ("Un solo cambio en el plan", prueba_cada_cambio_del_plan), ("Confirmar el plan", prueba_confirmar_plan),
               ("Archivos", prueba_archivos), ("/plan", prueba_ver_plan), ("Cuándo queda hecho", prueba_hecho_del_plan),
               ("Qué ofrece del plan", prueba_que_ofrece), ("Qué ofrece, en detalle", prueba_que_ofrece_en_detalle),
-              ("¿Es de tu plan?", prueba_es_de_tu_plan), ("Varias compras", prueba_varias_compras),
+              ("¿Es de tu plan?", prueba_es_de_tu_plan), ("No está en el plan", prueba_fuera_del_plan),
+              ("Varias compras", prueba_varias_compras),
               ("Unir lo ajeno", prueba_unir_lo_ajeno), ("Lo completo se reabre", prueba_reabrir),
               ("Unir, cuando algo falla", prueba_unir_con_fallas), ("/unir", prueba_unir),
               ("Los botones del plan", prueba_botones_del_plan),
               ("El plan, de punta a punta", prueba_plan_de_punta_a_punta),
+              ("/dashboard", prueba_dashboard), ("Dos códigos a la vez", prueba_dos_codigos_a_la_vez),
+              ("Sin acceso no hay código", prueba_codigo_sin_acceso), ("El código no deja rastro", prueba_codigo_sin_rastro),
               ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar),
               ("Tareas del día 1", prueba_dia_1), ("El día 1, si algo falla", prueba_dia_1_con_fallas),
               ("Gemini (sin llamar a Google)", prueba_gemini),

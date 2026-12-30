@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import hashlib
 import os
+import secrets
 import sqlite3
 
 import categorias as cats
@@ -24,6 +26,7 @@ VERSION = 2
 MEDIOS = ("tarjeta", "debito", "efectivo")
 # En la base sigue siendo "tarjeta", que es lo que leen el dashboard y las versiones anteriores del bot
 NOMBRE_MEDIO = {"tarjeta": "Crédito", "debito": "Débito", "efectivo": "Efectivo"}
+MINUTOS_CODIGO = 10  # lo que dura un código. El dashboard cuenta con que son 10: así calcula cuándo se pidió
 
 TABLAS = """
 CREATE TABLE IF NOT EXISTS usuarios (
@@ -114,10 +117,13 @@ CREATE INDEX IF NOT EXISTS idx_mov_plan ON transacciones (plan_id);
 COLUMNAS_NUEVAS = [
     ("transacciones", "cuotas", "INTEGER"),                          # vacío: todavía no ha dicho a cuántas
     ("transacciones", "sin_interes", "INTEGER NOT NULL DEFAULT 0"),  # 1: promoción sin intereses
+    ("transacciones", "fuera_plan", "INTEGER NOT NULL DEFAULT 0"),   # 1: la persona dijo que no está en su plan
+    ("usuarios", "codigo", "TEXT"),        # el SHA-256 del último código que pidió para entrar al dashboard
+    ("usuarios", "codigo_vence", "TEXT"),  # en UTC, como 'creado'
 ]
 
 # Vistas que lee el dashboard (otro proyecto). Todas traen usuario_id: quien las lea debe filtrar
-# siempre por la cuenta, o mezclaría los gastos de varias personas.
+# siempre por la cuenta, o mezclaría los gastos de varias personas. En v_cuentas busca de quién es un código.
 VISTAS = """
 DROP VIEW IF EXISTS v_movimientos;
 CREATE VIEW v_movimientos AS
@@ -155,6 +161,15 @@ FROM (SELECT usuario_id, mes, categoria, monto AS presupuesto, 0.0 AS gastado
       WHERE tipo = 'gasto') m
 LEFT JOIN categorias c ON c.clave = m.categoria
 GROUP BY m.usuario_id, m.mes, m.categoria;
+
+DROP VIEW IF EXISTS v_cuentas;
+CREATE VIEW v_cuentas AS
+SELECT telegram_id                                                    AS usuario_id,
+       nombre,
+       CASE WHEN codigo_vence > datetime('now') THEN codigo END       AS codigo,
+       CASE WHEN codigo_vence > datetime('now') THEN codigo_vence END AS codigo_vence
+FROM usuarios
+WHERE estado = 'activo';
 """
 
 # Vista interna: la usa el bot, no el dashboard. Junta lo que dice el Excel con lo que se corrigió en el bot, y suma los
@@ -297,10 +312,29 @@ def registrar_pendiente(telegram_id: int, nombre: str) -> bool:
 
 
 def cambiar_estado(telegram_id: int, estado: str) -> dict | None:
+    """Aprueba o rechaza una cuenta. También borra su código del dashboard: si la vuelves a aprobar, el viejo no revive."""
     with conectar() as con:
-        con.execute("UPDATE usuarios SET estado = ? WHERE telegram_id = ? AND rol <> 'admin'",
-                    (estado, telegram_id))
+        con.execute("""UPDATE usuarios SET estado = ?, codigo = NULL, codigo_vence = NULL
+                       WHERE telegram_id = ? AND rol <> 'admin'""", (estado, telegram_id))
     return usuario(telegram_id)
+
+
+def nuevo_codigo(usuario_id: int) -> str | None:
+    """Un código de 8 números para entrar al dashboard, que reemplaza al que la persona tuviera. En la base solo queda su
+    SHA-256. Devuelve None si la cuenta no está aprobada."""
+    with conectar() as con:
+        con.execute("BEGIN IMMEDIATE")  # de a una persona a la vez: así dos no pueden quedar con el mismo código
+        vigentes = {c["usuario_id"]: c["codigo"] for c in con.execute("SELECT usuario_id, codigo FROM v_cuentas")}
+        if usuario_id not in vigentes:
+            return None
+        while True:
+            codigo = f"{secrets.randbelow(10 ** 8):08d}"  # con sus ceros a la izquierda
+            sha = hashlib.sha256(codigo.encode()).hexdigest()
+            if sha not in vigentes.values():
+                break
+        con.execute("UPDATE usuarios SET codigo = ?, codigo_vence = datetime('now', ?) WHERE telegram_id = ?",
+                    (sha, f"+{MINUTOS_CODIGO} minutes", usuario_id))
+    return codigo
 
 
 def actualizar_nombre(telegram_id: int, nombre: str) -> None:
@@ -580,15 +614,16 @@ def unir(usuario_id: int, mov_id: int, plan_id: int) -> dict | None:
             _soltar(con, usuario_id, mov_id)
             if not planeado["compras"]:  # lo que dijera su cierre hablaba de una compra que ya no está
                 con.execute("UPDATE plan SET cierre = NULL WHERE id = ? AND usuario_id = ?", (plan_id, usuario_id))
-            con.execute("UPDATE transacciones SET plan_id = ? WHERE id = ? AND usuario_id = ?",
+            con.execute("UPDATE transacciones SET plan_id = ?, fuera_plan = 0 WHERE id = ? AND usuario_id = ?",
                         (plan_id, mov_id, usuario_id))
         return _del_plan(con, usuario_id, plan_id)
 
 
 def soltar(usuario_id: int, mov_id: int) -> None:
-    """Deja un gasto propio por fuera del plan."""
+    """Deja un gasto propio por fuera del plan, y anota que la persona lo dijo: así no se le vuelve a ofrecer."""
     with conectar() as con:
         _soltar(con, usuario_id, mov_id)
+        con.execute("UPDATE transacciones SET fuera_plan = 1 WHERE id = ? AND usuario_id = ?", (mov_id, usuario_id))
 
 
 def _soltar(con: sqlite3.Connection, usuario_id: int, mov_id: int) -> None:

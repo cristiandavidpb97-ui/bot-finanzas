@@ -32,6 +32,8 @@ CUAL = _raices("""enero febrero marzo abril mayo junio julio agosto septiembre o
                   ene feb mar abr may jun jul ago sep sept oct nov dic contado cuota""")
 # Y estas no dicen más que la categoría: con «regalo» no se sabe cuál de todos los regalos es.
 DE_LA_CATEGORIA = {clave: _raices(nombre) for clave, nombre in cats.NOMBRES.items()}
+# Lo mismo con su ayuda, donde salen los gastos más comunes: en uno de comida, «almuerzo» solo dice que es comida.
+CON_SU_AYUDA = {clave: _raices(f"{nombre} {ayuda}") for clave, nombre, ayuda in cats.GASTOS}
 
 
 def palabras(texto: str) -> set[str]:
@@ -51,18 +53,23 @@ def buscar(plan: list[dict], gasto: dict) -> list[dict]:
         p["en_comun"] = suyas & dichas
         p["propias"] = p["en_comun"] - CUAL - DE_LA_CATEGORIA.get(p["categoria"], set())
         p["misma"] = p["categoria"] == gasto["subtipo"]
+        # Las que valen para el orden. A lo de otra categoría no le suman las que solo dicen la del gasto: «almuerzo» no
+        # pone el almuerzo de cumpleaños de la abuela, que es un regalo, antes que el mercado de esos días
+        p["suman"] = p["en_comun"] if p["misma"] else p["en_comun"] - CON_SU_AYUDA.get(gasto["subtipo"], set())
     opciones = [p for p in cosas if _se_parece(p, dichas, cosas)]
 
     def parecido(p: dict) -> tuple:
         sobra = gasto["monto"] - (p["presupuesto"] - p["van"])
         return (
             # 1. Las palabras. Si comparten las mismas, manda la categoría: «cine con Laura» es el cine, y no su regalo
-            -len(p["en_comun"]), not p["misma"], -len(p["propias"]),
+            -len(p["suman"]), not p["misma"],
             # 2. De lo que se repite cada mes, la fecha más cercana, aunque en otro mes el monto sea más parecido
             sum(_se_repite(p, otra) and abs(otra["dias"]) < abs(p["dias"]) for otra in opciones),
-            # 3. El monto. A lo semanal, y a lo que dejaste en «Faltan compras», le caben varias: basta con que quepa
+            # 3. Las palabras que dicen de qué es: entre «regalo Navidad tía» y «regalo mamá», «mamá» dice más que «Navidad»
+            -len(p["suman"] & p["propias"]),
+            # 4. El monto. A lo semanal, y a lo que dejaste en «Faltan compras», le caben varias: basta con que quepa
             max(sobra, 0) if p["semanal"] or _faltan_compras(p) else abs(sobra),
-            # 4. La fecha
+            # 5. La fecha
             abs(p["dias"]), p["id"])
 
     lugar = {p["id"]: parecido(p) for p in opciones}
@@ -78,7 +85,7 @@ def _se_parece(p: dict, dichas: set[str], cosas: list[dict]) -> bool:
             return False
     elif p["hecho"]:
         return False
-    cerca = p["semanal"] or _faltan_compras(p) or abs(p["dias"]) <= DIAS_CERCA
+    cerca = _faltan_compras(p) or abs(p["dias"]) <= DIAS_CERCA
     completo = bool(p["nombre"]) and p["nombre"] <= dichas  # dijo todo el nombre
     if p["misma"]:
         return bool(cerca or p["propias"] or completo

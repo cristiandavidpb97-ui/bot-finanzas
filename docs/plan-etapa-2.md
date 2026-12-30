@@ -1,6 +1,6 @@
 # Plan de la etapa 2
 
-**Estado:** aprobado. Fases 1 a 4 hechas; sigue la 5. Al terminar cada una se anota aquí.
+**Estado:** aprobado. Fases 1 a 4 hechas, y también la entrada al dashboard; sigue la 5. Al terminar cada una se anota aquí.
 
 El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcular la factura de la tarjeta. El dashboard, que es otro proyecto, lee el resultado en tres vistas. Los montos, fechas, días de corte y tasas de los ejemplos son inventados.
 
@@ -8,7 +8,7 @@ El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcula
 
 - Cada fase es un pull request que se instala solo y deja algo útil. Los commits llevan el autor del último commit de `main` y a Claude como coautor.
 - **La unión se guarda solo en el gasto** (`plan_id`). «Hecho» y «gastado» se calculan de ahí: si borras el gasto, lo planeado vuelve a pendiente, incluso con la 1.3.
-- **La base solo agrega:** en total, 4 tablas, 3 columnas y 3 vistas para el dashboard. Una prueba hace lo mismo que haría la 1.3 (rehace sus dos vistas, registra y borra) y revisa que todo siga funcionando.
+- **La base solo agrega:** en total, 4 tablas, 6 columnas y 4 vistas para el dashboard. Una prueba hace lo mismo que haría la 1.3 (rehace sus dos vistas, registra y borra) y revisa que todo siga funcionando.
 - **Las vistas del dashboard leen solo tablas**, nunca otra vista. Así no se dañan si el código vuelve a una versión anterior.
 - **`VERSION` de `db.py` sigue en 2.** Si sube, el bot cree que la base es de la versión 1 y no arranca.
 - **«Hoy» es la fecha de Colombia**, también en las vistas: `date('now', '-5 hours')`. Las pruebas fijan el día. Un mensaje y un comando son del día en que se escribieron, aunque el bot los lea después.
@@ -114,25 +114,52 @@ Mandas el Excel por Telegram, ves el resumen y solo se guarda si confirmas.
 [No está en el plan]
 
 (al tocar Droguería)
-🔗 Droguería: van $35.000 de $60.000
+🔗 12 · Droguería: van $35.000 de $60.000
 [Ya está completo] [Faltan compras]
 ```
 
 - **Orden de las preguntas**, en el mismo mensaje: plan, si está completo, medio de pago y cuotas. El plan va primero para que la del medio te recuerde con qué lo habías planeado. Lo que digas al registrar no se pregunta.
 - Muestra máximo 3 opciones: las de la misma categoría y fecha cercana (en los semanales, sus 7 días), las de nombre parecido y las que dejaste en «Faltan compras». Si hay más, «Ver otros» muestra las que siguen.
 - **Qué se parece:** lo de la misma categoría, hasta 7 días antes o después. Si es de otras fechas o de otra categoría, tienen que compartir una palabra que diga de qué es: «regalo» no alcanza, «mamá» sí. Si es de las dos, el nombre completo. Se compara la descripción que queda en el mensaje (📝), sin tildes y sin palabras como «de», «para» o «mi».
-- **En qué orden sale:** primero lo que comparte más palabras, después el monto más parecido y al final la fecha más cercana. Si empatan en palabras, va antes lo de la misma categoría. De lo que se repite cada mes, primero el pendiente de fecha más cercana. Lo que está en dos filas, una de contado y otra a cuotas, sale en las dos.
+- **En qué orden sale:** primero lo que comparte más palabras, después el monto más parecido y al final la fecha más cercana. Si empatan en palabras, va antes lo de la misma categoría. A lo de otra no le suman las palabras que solo dicen la categoría del gasto (las de su nombre y su ayuda en `categorias.py`): «Almuerzo» ofrece antes el mercado de esa semana que «Almuerzo cumpleaños de la abuela», que es de Regalos. De lo que se repite cada mes, primero el pendiente de fecha más cercana. Lo que está en dos filas, una de contado y otra a cuotas, sale en las dos.
 - Si no hay nada parecido, no pregunta. Si no contestas, el gasto queda guardado igual, sin unir. Si pagaste con otro medio, vale el real.
 - «Ya está completo» o «Faltan compras» solo sale si no es semanal y llevas menos de lo planeado. Si no contestas, sigue abierto. Si después sueltas o borras una de sus compras, lo completo vuelve a quedar pendiente.
 - Un semanal se cierra al llegar al presupuesto, al terminar sus 7 días con alguna compra, o si tocas «Ya está completo», que en los semanales sale con `/unir`. Si vuelves a comprar dentro de esos 7 días, te lo sigue ofreciendo: así se ve que te pasaste, en vez de quedar como gasto fuera del plan.
-- `/unir 46 12` corrige una unión y `/unir 46 0` la suelta.
+- `/unir 46 12` corrige una unión y `/unir 46 0` la suelta. El número del plan sale en ese mismo mensaje, porque lo que queda completo ya no está en `/plan`.
+- «No está en el plan» y `/unir 46 0` quedan guardados, para que la fase 5 no vuelva a ofrecer ese gasto. Si después lo unes, esa respuesta ya no vale.
 - `/plan` dice cuánto va en lo que ya empezaste, y suma solo lo que falta.
 
-**Base:** nada nuevo; empieza a usar `plan_id`, y en `cierre` guarda si faltan compras.
+**Base:** columna `fuera_plan` en `transacciones`, con 1 si dijiste que no está en el plan. Empieza a usar `plan_id`, y en `cierre` guarda si faltan compras.
 
 **Pruebas:** unir, corregir, soltar y borrar; una semana con varias compras; otra compra de una semana ya cerrada, dentro de sus 7 días; un viaje en dos compras; una compra en un día que ninguna semana cubre; no unir lo ajeno; y que una falla al buscar en el plan no diga «no pude guardar».
 
 **Riesgo:** que pregunte de más. En el peor caso son 4 toques por gasto.
+
+## Entrar al dashboard
+
+Va antes de la fase 5. Cada persona aprobada le pide al bot un código con `/dashboard`:
+
+```
+🔑 Tu código para entrar al dashboard. Tócalo para copiarlo:
+
+12345678
+
+En la casa: http://mi-pi.local:8000 · Afuera: https://gastos.example.com
+
+Dura 10 minutos y sirve una sola vez. Si pides otro, este deja de servir.
+⚠️ No lo compartas: quien lo tenga ve tus gastos.
+```
+
+- El código sale de `secrets`. En la base queda solo su SHA-256, y en el registro del servidor no queda nada.
+- Pedir otro cancela el anterior, y nunca hay dos vigentes iguales, aunque sean de personas distintas.
+- Si rechazas a alguien, se borra su código. Si lo vuelves a aprobar, el viejo no revive.
+- La dirección va en el `.env`, como `DASHBOARD_URL`, y sale tal como está escrita. Mientras no esté, `/dashboard` no sale en el menú ni en la ayuda, y a quien lo escriba le dice que todavía no está listo.
+
+**Base:** columnas `codigo` y `codigo_vence` en `usuarios`, y la vista `v_cuentas`.
+
+**Pruebas:** dos personas que lo piden a la vez, dos pedidos seguidos, uno vencido, alguien pendiente o rechazado, y que el código no aparezca en la base ni en el registro.
+
+**Riesgo:** que alguien de afuera acierte un código probando muchos: el dashboard debe limitar los intentos. El SHA-256 esconde poco, porque probar los 100 millones toma menos de un minuto. No es grave: quien puede leer la base ya ve los gastos.
 
 ## Fase 5. Ponerse al día y ver el ahorro
 
@@ -144,7 +171,7 @@ Mandas el Excel por Telegram, ves el resumen y solo se guarda si confirmas.
 [Unir los 8] [Quitar alguno] [Ahora no]
 ```
 
-- Los que unes en grupo quedan completos, para no preguntarte uno por uno. Los dudosos no entran en el grupo.
+- Los que unes en grupo quedan completos, para no preguntarte uno por uno. Los dudosos no entran en el grupo, ni los gastos que ya dijiste que no están en el plan (`fuera_plan`).
 - Los que sobran salen de a uno: `[Ya lo pagué] [Moverlo] [No lo haré]`. Nada se cierra solo.
 - «No lo haré» cuenta como gastado $0 y ahorrado, en una línea aparte.
 
@@ -249,9 +276,16 @@ y 2 sin confirmar cuotas cuentan como 1.
 
 Todas las vistas llevan `usuario_id`. `v_movimientos` no cambia.
 
+El dashboard abre la base solo para leer, y debe correr con el mismo usuario del bot. Aunque solo lea, SQLite crea dos archivos al lado de la base (`-wal` y `-shm`): si quedan a nombre de otro usuario, el bot no puede guardar.
+
 - **`v_plan`:** id, fecha, mes, concepto, categoria, categoria_nombre, presupuesto, medio_pago, hecho (1 o 0), gastado (NULL si no está hecho), diferencia (presupuesto − gastado), estado (pendiente, ahorrado, justo, deficit), se_paga_el (NULL si no es con tarjeta), nota. Cuando está hecho, `medio_pago` y `se_paga_el` son los reales. Cuenta en el mes de su última compra (`plan_id` y `mes` en `v_movimientos`); si no tiene compras, en su propio `mes`.
 - **`v_tarjeta`**, una fila por factura: fecha_pago, corte_desde, corte_hasta, saldo_previo (el que escribes más las cuotas siguientes de compras ya registradas), compras (la primera cuota de lo comprado en ese corte), pendientes_plan (0 si ya cerró), total_estimado, intereses (ya están dentro del total).
 - **`v_fechas_clave`:** id, fecha, tipo (ingreso, pago_tarjeta), descripcion, esperado, real (NULL mientras no pase), hecho (1 o 0).
+- **`v_cuentas`**, una fila por cuenta aprobada: usuario_id, nombre, codigo (SHA-256 del código vigente, en hexadecimal), codigo_vence (`YYYY-MM-DD HH:MM:SS`, en UTC). Los dos últimos van en NULL si no hay código o si ya venció.
+  - El SHA-256 es el de los 8 números como texto, con sus ceros a la izquierda, y va en minúsculas. El de `00000042` empieza por `9eb28d78`.
+  - Dura siempre 10 minutos exactos: se pidió 10 minutos antes de `codigo_vence`.
+  - El dashboard recuerda cuáles códigos ya se usaron, cada uno con su `codigo_vence`, porque el mismo número puede volver a salir otro día.
+  - A quien rechazas sale de la vista. El dashboard debe mirarla en cada visita, y no solo al entrar.
 
 ## Probar Gemini sin tocar el bot
 
@@ -269,4 +303,4 @@ Usa las librerías y la clave del bot, pero no toca su carpeta ni su base. El `.
 
 ## No entra en esta etapa
 
-El acceso de otras personas al dashboard, el resumen de los domingos y las gráficas.
+El resumen de los domingos y las gráficas.
