@@ -20,11 +20,15 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
+import contextlib
 import datetime
 import html
+import itertools
 import logging
 import os
 import re
+import secrets
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -217,6 +221,27 @@ def leer_tasa(texto: str) -> float:
     return tasa
 
 
+def leer_fecha(texto: str, actual: datetime.date) -> datetime.date:
+    """'20/1' -> el 20 de enero más cercano; '20/1/2027' o '20/1/27', el de ese año."""
+    partes = re.fullmatch(r"([0-9]{1,2})/([0-9]{1,2})(?:/(?:20)?([0-9]{2}))?", texto)
+    if not partes:
+        raise ValueError("no es una fecha")
+    dia, mes, anio = partes.groups()
+    if anio:
+        return datetime.date(2000 + int(anio), int(mes), int(dia))
+    fechas = []
+    for cerca in (actual.year - 1, actual.year, actual.year + 1):
+        with contextlib.suppress(ValueError):  # el 29 de febrero no sale todos los años
+            fechas.append(datetime.date(cerca, int(mes), int(dia)))
+    return min(fechas, key=lambda fecha: abs((fecha - actual).days))  # si no hay ninguna, también es un ValueError
+
+
+def un_mes_despues(dia: datetime.date) -> datetime.date:
+    """El mismo día del otro mes. Si no existe, el último: del 31 de enero pasa al 28 de febrero."""
+    otro_mes = dia.replace(day=1) + datetime.timedelta(days=32)
+    return otro_mes.replace(day=min(dia.day, calendar.monthrange(otro_mes.year, otro_mes.month)[1]))
+
+
 def porcentaje(valor: float) -> str:
     """29.1 -> '29,1 %'"""
     return f"{round(valor, 2):g} %".replace(".", ",")
@@ -266,8 +291,9 @@ def texto_ayuda(fila: dict) -> str:
         "<b>Comandos</b>\n"
         "/mes – cómo vas este mes (o /mes 11 para noviembre)\n"
         "/tope – tus topes del mes; /tope comida 300000 lo cambia\n"
-        "/plan – lo que tienes planeado (para cargarlo, mándame tu Excel)\n"
+        "/plan – cuánto ahorras con tu plan y qué falta (para cargarlo, mándame tu Excel)\n"
         "/unir 12 5 – el gasto 12 es el 5 de tu plan; /unir 12 0 lo suelta\n"
+        "/mover 5 20/1 – pasa el 5 de tu plan para el 20 de enero\n"
         "/gastos – tus últimos movimientos\n"
         "/borrar 12 – borra el movimiento 12\n"
         "/cuotas 12 3 – el gasto 12 fue con crédito, a 3 cuotas; /cuotas 12 0 se las quita\n"
@@ -1031,10 +1057,14 @@ def topes_pasados(uid: int, plan: list[dict]) -> list[str]:
     return lineas
 
 
+# Por qué algo que ya no está en el Excel sigue en el plan. Si no es por esto, es porque tiene compras
+SE_QUEDA_POR = {"no_lo_hare": "dijiste «No lo haré»", "otra_compra": "iba en otra compra"}
+
+
 def resumen_plan(uid: int, lectura: dict, cambios: dict) -> str:
     """Qué trae el Excel y qué cambiaría en el plan, para que la persona decida si lo guarda."""
     gastos, nuevos, cambian, salen = lectura["gastos"], cambios["nuevos"], cambios["cambian"], cambios["salen"]
-    ya_estaban = cambian + cambios["iguales"] + cambios["con_compras"]
+    ya_estaban = cambian + cambios["iguales"] + cambios["se_quedan"]
     lineas = [f"📥 No encontré gastos para guardar en la hoja «{plan_excel.HOJA}»."]
     if gastos:
         fechas = [g["fecha"] for g in gastos]
@@ -1057,8 +1087,8 @@ def resumen_plan(uid: int, lectura: dict, cambios: dict) -> str:
                    *lista_corta([f"🆕 {linea_plan(g)}" for g in nuevos]),
                    *lista_corta([f"✏️ {linea_cambio(g)}" for g in cambian]),
                    *lista_corta([f"🗑️ {linea_plan(g)}" for g in salen]),
-                   *lista_corta([f"🔗 {linea_plan(g)}: no está en el Excel, pero se queda porque ya tiene compras"
-                                 for g in cambios["con_compras"]])]
+                   *lista_corta([f"🔗 {linea_plan(g)}: no está en el Excel, pero se queda porque "
+                                 f"{SE_QUEDA_POR.get(g['cerrado_por'], 'ya tiene compras')}" for g in cambios["se_quedan"]])]
     texto, *sobra = en_mensajes(lineas)
     return texto + ("…" if sobra else "")
 
@@ -1098,7 +1128,7 @@ async def responder_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def ver_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/plan: lo que tienes planeado este mes y no has hecho; /plan 1, lo de enero."""
+    """/plan: cómo va el plan de este mes y lo que falta; /plan 1, el de enero."""
     fila = await cuenta(update, context)
     if not fila:
         return
@@ -1111,18 +1141,61 @@ async def ver_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(texto, parse_mode=HTML, reply_markup=teclado)
 
 
+def como_va(valor: float) -> str:
+    """'ahorras $38.000', 'déficit de $27.000' o, si la diferencia son solo centavos, 'vas justo'."""
+    if abs(valor) < 1:
+        return "vas justo"
+    return f"ahorras {pesos(valor)}" if valor > 0 else f"déficit de {pesos(-valor)}"
+
+
+def dias_contados(desde: str, hasta: str) -> str:
+    """' desde el 14 dic', ' hasta el 19 dic' o ' del 14 al 19 dic'. Nada, si es el mes completo."""
+    primero, ultimo = datetime.date.fromisoformat(desde), datetime.date.fromisoformat(hasta)
+    empezado, sin_terminar = primero.day > 1, (ultimo + datetime.timedelta(days=1)).day > 1
+    if empezado and sin_terminar:
+        return f" del {primero.day} al {dia_corto(hasta)}"
+    return f" desde el {dia_corto(desde)}" if empezado else f" hasta el {dia_corto(hasta)}" if sin_terminar else ""
+
+
+def lineas_ahorro(m: dict) -> list[str]:
+    """Cuánto ahorras en un mes del plan. Las sumas vienen de v_plan_mes, la vista que también lee el dashboard: aquí
+    solo se escriben."""
+    lineas, planeado = [], m["presupuesto"] - m["descartado"]
+    if round(planeado):
+        lineas.append(f"En lo planeado: {como_va(planeado - m['gastado'])} ({pesos(planeado)} − {pesos(m['gastado'])})")
+    if m["descartado"]:
+        lineas.append(f"«No lo haré»: ahorras {pesos(m['descartado'])}")
+    if m["fuera_cuantos"]:
+        lineas.append(f"Fuera del plan: {pesos(-m['fuera'])} · {cuantos(m['fuera_cuantos'], 'gasto', 'gastos')}"
+                      f"{dias_contados(m['fuera_desde'], m['fuera_hasta'])}")
+    hay_cuenta = bool(lineas)
+    if hay_cuenta:
+        lineas.append(f"{'📉' if m['ahorro'] <= -1 else '📈'} <b>Total: {como_va(m['ahorro'])}</b>")
+    if m["sin_revisar"]:
+        aviso = "cosa ya pasó y está" if m["sin_revisar"] == 1 else "cosas ya pasaron y están"
+        lineas.append(f"⚠️ {m['sin_revisar']} {aviso} sin revisar{': esta cuenta va a cambiar' if hay_cuenta else ''}.")
+    if m["en_curso_presupuesto"]:
+        lineas += ["", f"En curso: {pesos(m['en_curso_gastado'])} de {pesos(m['en_curso_presupuesto'])}"]
+    return lineas
+
+
 def mensajes_plan(uid: int, mes: str) -> list[tuple[str, InlineKeyboardMarkup | None]]:
-    """Lo que falta del plan de un mes, en los mensajes que hagan falta. Los otros meses van en botones debajo del último:
-    un «/plan 1» escrito ahí no serviría, porque al tocarlo Telegram manda solo «/plan»."""
+    """Cómo va el plan de un mes y lo que falta, en los mensajes que hagan falta. Los otros meses van en botones debajo del
+    último: un «/plan 1» escrito ahí no serviría, porque al tocarlo Telegram manda solo «/plan»."""
     plan = db.plan(uid)
     if not plan:
         return [(f"📋 Todavía no tienes un plan.\n{COMO_PLANEAR}", None)]
     pendientes = [p for p in plan if not p["hecho"]]
     del_mes = [p for p in pendientes if db.mes_de(p["fecha"]) == mes]
-    lineas = [f"📋 <b>Tu plan de {nombre_mes(mes)}</b>"]
+    lineas, m = [f"📋 <b>{nombre_mes(mes).capitalize()}</b>"], db.plan_mes(uid, mes)
+    if m:  # None: ese mes no hay nada, ni planeado ni comprado
+        if m["planeados"]:
+            lineas[0] += f" · {cuantos(m['hechos'], 'hecho', 'hechos')} de {m['planeados']}"
+        lineas += lineas_ahorro(m)
+    lineas.append("")
     if del_mes:
         falta = sum(p["presupuesto"] - p["van"] for p in del_mes)
-        lineas += [f"{cuantos(len(del_mes), 'pendiente', 'pendientes')} · {pesos(falta)}", ""]
+        lineas.append(f"{cuantos(len(del_mes), 'pendiente', 'pendientes')} · {pesos(falta)}")
         for p in del_mes[:100]:
             lineas.append(f"{p['id']} · {linea_plan(p)}" + (f" (van {pesos(p['van'])})" if p["compras"] else ""))
         if len(del_mes) > 100:
@@ -1130,14 +1203,16 @@ def mensajes_plan(uid: int, mes: str) -> list[tuple[str, InlineKeyboardMarkup | 
     else:
         lineas.append("No tienes nada pendiente.")
     otros = sorted({db.mes_de(p["fecha"]) for p in pendientes} - {mes})[-12:]  # para no llenar la pantalla de botones
-    teclado = None
+    filas, sin_revisar = [], sum(p["sin_revisar"] for p in plan)  # de todos los meses
     if otros:
         lineas += ["", "Otros meses:"]
         botones = [InlineKeyboardButton(f"{MESES[int(m[5:7])].capitalize()} {m[:4]}", callback_data=f"verplan:{m}")
                    for m in otros]
-        teclado = InlineKeyboardMarkup([botones[i:i + 2] for i in range(0, len(botones), 2)])
+        filas = [botones[i:i + 2] for i in range(0, len(botones), 2)]
+    if sin_revisar:
+        filas.append([InlineKeyboardButton(f"🔗 Ponerse al día ({sin_revisar})", callback_data="aldia")])
     *primeros, ultimo = en_mensajes(lineas)
-    return [(texto, None) for texto in primeros] + [(ultimo, teclado)]
+    return [(texto, None) for texto in primeros] + [(ultimo, InlineKeyboardMarkup(filas) if filas else None)]
 
 
 async def responder_mes_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1163,19 +1238,33 @@ async def responder_mes_plan(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 # ============================================================================ unir un gasto con el plan
 
-def boton_planeado(mov_id: int, planeado: dict) -> InlineKeyboardButton:
-    """«12 · Droguería · 28 dic · $60.000», o «8 · Mercado · sem. 14 dic · $120.000» si es para toda la semana. A un botón
-    muy largo Telegram le corta el final, que es el monto: si no cabe, se acorta el concepto. Se le quita del medio, porque
-    muchos empiezan igual («Regalo de…»)."""
+def concepto_y_cuando(planeado: dict) -> tuple[str, str]:
+    """('Droguería', '28 dic') o, si es para toda la semana, ('Mercado', 'sem. 14 dic')."""
     concepto, cuando = planeado["concepto"], dia_corto(planeado["fecha"])
     if planeado["semanal"]:
-        concepto, cuando = re.sub(r"\s*\(semana\)$", "", concepto, flags=re.IGNORECASE) or concepto, f"sem. {cuando}"
-    antes, despues = f"{planeado['id']} · ", f" · {cuando} · {pesos(planeado['presupuesto'])}"
-    caben = max(MAX_BOTON - len(antes) - len(despues), 9)
-    if len(concepto) > caben:
-        mitad = caben // 2
-        concepto = f"{concepto[:caben - mitad - 1].strip()}…{concepto[-mitad:].strip()}"
-    return InlineKeyboardButton(antes + concepto + despues, callback_data=f"unir:{mov_id}:{planeado['id']}")
+        return re.sub(r"\s*\(semana\)$", "", concepto, flags=re.IGNORECASE) or concepto, f"sem. {cuando}"
+    return concepto, cuando
+
+
+def acortar(texto: str, caben: int) -> str:
+    """Si no cabe, le quita letras del medio, porque muchos conceptos empiezan igual («Regalo de…»)."""
+    if len(texto) <= caben:
+        return texto
+    mitad = caben // 2
+    return f"{texto[:caben - mitad - 1].strip()}…{texto[-mitad:].strip()}"
+
+
+def texto_boton(antes: str, nombre: str, despues: str) -> str:
+    """A un botón muy largo Telegram le corta el final, que es donde van la fecha y el monto: si no cabe, se acorta el
+    nombre."""
+    return antes + acortar(nombre, max(MAX_BOTON - len(antes) - len(despues), 9)) + despues
+
+
+def boton_planeado(mov_id: int, planeado: dict) -> InlineKeyboardButton:
+    """«12 · Droguería · 28 dic · $60.000», o «8 · Mercado · sem. 14 dic · $120.000» si es para toda la semana."""
+    concepto, cuando = concepto_y_cuando(planeado)
+    texto = texto_boton(f"{planeado['id']} · ", concepto, f" · {cuando} · {pesos(planeado['presupuesto'])}")
+    return InlineKeyboardButton(texto, callback_data=f"unir:{mov_id}:{planeado['id']}")
 
 
 def teclado_plan(mov_id: int, opciones: list[dict], desde: int = 0) -> InlineKeyboardMarkup:
@@ -1333,6 +1422,683 @@ async def unir_gasto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     texto, teclado = como_quedo(gasto, planeado, al_registrar=False)
     await update.message.reply_text(f"{icono} {esc(gasto['descripcion'] or 'Gasto')} · {pesos(gasto['monto'])}\n{texto}",
                                     parse_mode=HTML, reply_markup=teclado)
+
+
+# ============================================================================ ponerse al día con el plan
+
+MAX_GRUPO = 20      # cosas del plan que van en una lista: si hay más, quedan para la siguiente
+MAX_NOMBRE = 40     # letras de cada nombre en esas listas
+MAX_LISTAS = 200    # listas que se recuerdan; las más viejas se van olvidando
+MAX_GASTOS = 5      # gastos que se ofrecen a la vez para escoger
+MAX_DATOS = 64      # letras que puede llevar un botón por dentro; es un límite de Telegram
+# Las listas que el bot ha mostrado, {clave: lista}, con lo que hace falta para deshacerlas. Están solo en la memoria: si el
+# bot se reinicia, sus botones dejan de servir. La clave es al azar, para que uno viejo nunca caiga en una lista nueva.
+LISTAS: dict[str, dict] = {}
+# Los números del plan que cada persona quitó de una lista: no se le vuelven a proponer en grupo
+QUITADAS: dict[int, set[int]] = {}
+# Los gastos que cada persona va marcando en «Ya lo pagué», {(persona, número del plan): {IDs}}
+ESCOGIDOS: dict[tuple[int, int], set[int]] = {}
+# La última pregunta que se le mandó a cada persona, para no mandarla dos veces seguidas
+ULTIMA: dict[int, str] = {}
+YA_NO_SE_DESHACE = "⚠️ Ese «Deshacer» ya no sirve, porque el bot se reinició. No cambié nada.\n"
+COMO_CORREGIR = {  # el «Deshacer» de las parejas y el de las semanas
+    "deshacer": ("Para corregir algo de esta lista usa sus números: <code>/unir 46 12</code> une el gasto con ID 46 con el "
+                 "12 de tu plan, y <code>/unir 46 0</code> lo suelta."),
+    "reabrir": "Para volver a abrir una de estas semanas usa su número y su fecha: <code>/mover 2 14/12</code>",
+}
+YA_NO_ESTA = "Eso ya no está en tu plan."
+
+
+def boton_seguir(texto: str = "Seguir") -> InlineKeyboardButton:
+    return InlineKeyboardButton(texto, callback_data="aldia")
+
+
+def enumerar(gastos: list[dict]) -> str:
+    """Sus ID, de menor a mayor: '32, 33 y 34'. Si pasan de 30, los primeros y cuántos faltan."""
+    ids = [str(numero) for numero in sorted(gasto["id"] for gasto in gastos)]
+    if len(ids) > 30:
+        ids[29:] = [f"{len(ids) - 29} más"]
+    *primeras, ultima = ids
+    return f"{', '.join(primeras)} y {ultima}" if primeras else ultima
+
+
+def nombre_gasto(gasto: dict) -> str:
+    """'«Droguería» (ID 42)'"""
+    return f"«{esc(acortar(gasto['descripcion'] or 'Gasto', MAX_NOMBRE))}» (ID {gasto['id']})"
+
+
+def nombre_planeado(planeado: dict) -> str:
+    """'15 · Droguería · 28 dic'. El número es el de /plan: con él se puede corregir, aunque el bot se haya reiniciado."""
+    concepto, cuando = concepto_y_cuando(planeado)
+    return f"{planeado['id']} · {esc(acortar(concepto, MAX_NOMBRE))} · {cuando}"
+
+
+def linea_pareja(planeado: dict, gastos: list[dict]) -> str:
+    """'15 · Droguería · 28 dic: «Droguería» (ID 42) · $55.000 de $60.000' o, si no hay gastos,
+    '2 · Transporte · sem. 14 dic · $45.000'."""
+    if not gastos:
+        return f"{nombre_planeado(planeado)} · {pesos(planeado['presupuesto'])}"
+    compras = f"{len(gastos)} compras (ID {enumerar(gastos)})"
+    if len(gastos) == 1:
+        compras = nombre_gasto(gastos[0])
+    van, antes = planeado["van"] + sum(gasto["monto"] for gasto in gastos), ""
+    if planeado["compras"]:
+        antes = "con las de antes, "
+    return f"{nombre_planeado(planeado)}: {compras} · {antes}{pesos(van)} de {pesos(planeado['presupuesto'])}"
+
+
+def nueva_lista(uid: int, parejas: list[tuple[dict, list[dict]]]) -> str:
+    """Recuerda una lista antes de mostrarla, y devuelve la clave que va en sus botones. Las semanas sin compras son parejas
+    sin gastos."""
+    clave = secrets.token_hex(4)
+    LISTAS[clave] = {"uid": uid, "parejas": parejas, "semanas": not parejas[0][1], "estado": "abierta", "quitando": False,
+                     "quitadas": set()}
+    while len(LISTAS) > MAX_LISTAS:
+        del LISTAS[next(iter(LISTAS))]
+    return clave
+
+
+def mostrar_lista(clave: str) -> tuple[str, InlineKeyboardMarkup | None]:
+    """El mensaje de una lista, según en qué vaya."""
+    estado = LISTAS[clave]["estado"]
+    if estado == "abierta":
+        return lista_abierta(clave)
+    if estado == "hecha":
+        return lista_hecha(clave)
+    if estado == "deshecha":
+        return lista_deshecha(clave)
+    return "👌 No cambié nada. Cuando quieras seguir, está en /plan.", None
+
+
+def lista_abierta(clave: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Las parejas seguras, o las semanas sin compras. Con «Quitar alguna» sale un botón por cada una, para dejarla por
+    fuera o volverla a poner."""
+    lista = LISTAS[clave]
+    total = len(lista["parejas"])
+    van = total - len(lista["quitadas"])
+    if lista["semanas"]:
+        lineas = ["📅 Estas semanas pasaron sin compras:"]
+        hacer = "No gasté en la otra" if van == 1 else f"No gasté en las otras {van}" if van else "No cerrar ninguna"
+        if van == total:
+            hacer = "No gasté en ninguna"
+    else:
+        lineas = [f"🔗 Encontré pareja para {cuantos(total, 'cosa', 'cosas')} de tu plan:"]
+        hacer = "Unirla" if van == 1 else f"Unir las {van}" if van else "No unir ninguna"
+    for planeado, gastos in lista["parejas"]:
+        linea = linea_pareja(planeado, gastos)
+        lineas.append(f"<s>{linea}</s>" if planeado["id"] in lista["quitadas"] else linea)
+    unir = InlineKeyboardButton(hacer, callback_data=f"grupo:unir:{clave}")
+    ahora_no = InlineKeyboardButton("Ahora no", callback_data=f"grupo:no:{clave}")
+    if not lista["quitando"]:
+        quitar = InlineKeyboardButton("Quitar alguna", callback_data=f"grupo:quitar:{clave}")
+        return "\n".join(lineas), InlineKeyboardMarkup([[unir], [quitar, ahora_no]])
+    lineas += ["", "Toca las que quieras quitar. Después te las pregunto de a una."]
+    filas = []
+    for planeado, _ in lista["parejas"]:
+        concepto, cuando = concepto_y_cuando(planeado)
+        marca = "▫️" if planeado["id"] in lista["quitadas"] else "✅"
+        filas.append([InlineKeyboardButton(texto_boton(f"{marca} {planeado['id']} · ", concepto, f" · {cuando}"),
+                                           callback_data=f"grupo:quitar:{clave}:{planeado['id']}")])
+    return "\n".join(lineas), InlineKeyboardMarkup([*filas, [unir, ahora_no]])
+
+
+def quedan_por_revisar(uid: int) -> int | None:
+    """Cuántas cosas del plan ya pasaron y siguen pendientes. Si no se puede saber es None, y no un error: se usa después de
+    guardar, y parecería que no se guardó."""
+    try:
+        return sum(planeado["sin_revisar"] for planeado in db.plan(uid))
+    except Exception:
+        log.exception("No pude contar lo que falta por revisar de %s", uid)
+        return None
+
+
+def lista_hecha(clave: str) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Qué quedó unido, o cuáles semanas quedaron cerradas, y cuánto falta por revisar."""
+    lista = LISTAS[clave]
+    hechas = [linea_pareja(*pareja) for pareja in lista["parejas"] if pareja[0]["id"] in lista["cambio"]]
+    cambiaron, quedan = len(lista["parejas"]) - len(lista["quitadas"]) - len(hechas), quedan_por_revisar(lista["uid"])
+    if lista["semanas"]:
+        texto = f"👌 Cerré {cuantos(len(hechas), 'semana', 'semanas')} sin compras." if hechas else "📅 No cerré ninguna."
+    else:
+        texto = f"✅ Uní {cuantos(len(hechas), 'cosa', 'cosas')} de tu plan." if hechas else "🔗 No uní ninguna."
+    if quedan is not None:
+        faltan = f"{'Queda' if quedan == 1 else 'Quedan'} {quedan} por revisar." if quedan else "No queda nada por revisar."
+        texto += f" {faltan}"
+    if cambiaron:
+        texto += f"\n⚠️ No toqué {cambiaron}, porque {'cambió' if cambiaron == 1 else 'cambiaron'} mientras decidías."
+    botones = [] if quedan == 0 else [boton_seguir()]
+    if hechas:
+        texto += "\n\n" + "\n".join(hechas)
+        deshacer = "reabrir" if lista["semanas"] else "deshacer"  # si el bot se reinicia, así se sabe qué lista era
+        botones.append(InlineKeyboardButton("↩️ Deshacer", callback_data=f"grupo:{deshacer}:{clave}"))
+    return texto, InlineKeyboardMarkup([botones]) if botones else None
+
+
+def lista_deshecha(clave: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Cuántas cosas volvieron a quedar como estaban."""
+    hechas, volvieron = len(LISTAS[clave]["cambio"]), len(LISTAS[clave]["volvieron"])
+    texto = f"↩️ Listo: {cuantos(volvieron, 'cosa quedó', 'cosas quedaron')} como antes."
+    if volvieron < hechas:
+        texto = f"↩️ Deshice {volvieron} de {hechas}. Lo demás ya lo habías cambiado, y no lo toqué."
+    return texto, InlineKeyboardMarkup([[boton_seguir("🔗 Ponerse al día")]])
+
+
+def siguiente_paso(uid: int, despues_de: dict | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Lo que sigue para ponerse al día: las parejas seguras, en una lista; después las semanas sin compras, en otra; y lo
+    demás de a uno, por fecha. Con 'despues_de' va directo a la pregunta que sigue de esa."""
+    plan, quitadas = db.plan(uid), QUITADAS.get(uid, set())
+    seguras, dudosas = parecidos.emparejar(plan, db.gastos_sueltos(uid), str(hoy()))
+    faltan = [planeado for planeado in plan if planeado["sin_revisar"]]
+    if despues_de is None:
+        parejas = [(planeado, seguras[planeado["id"]]) for planeado in plan
+                   if planeado["id"] in seguras and planeado["id"] not in quitadas]
+        semanas = [(planeado, []) for planeado in faltan
+                   if planeado["semanal"] and planeado["id"] not in {*seguras, *dudosas, *quitadas}]
+        lista = parejas or (semanas if len(semanas) > 1 else [])
+        del lista[MAX_GRUPO:]
+        while len("\n".join(linea_pareja(*pareja) for pareja in lista)) > MAX_MENSAJE - 800:  # las que no quepan, después
+            lista.pop()
+        if lista:
+            return mostrar_lista(nueva_lista(uid, lista))
+    for planeado in faltan:
+        if despues_de is None or (planeado["fecha"], planeado["id"]) > (despues_de["fecha"], despues_de["id"]):
+            return pregunta_del_plan(planeado, seguras, dudosas)
+    if faltan:
+        quedan = "Queda 1" if len(faltan) == 1 else f"Quedan {len(faltan)}"
+        return (f"🔗 Eso era todo por ahora. {quedan} para después.",
+                InlineKeyboardMarkup([[boton_seguir("Empezar otra vez")]]))
+    return "✅ Ya estás al día con tu plan.", InlineKeyboardMarkup(
+        [[InlineKeyboardButton("📋 Ver mi plan", callback_data=f"verplan:{db.mes_de(hoy())}")]])
+
+
+async def mandar_paso(context, uid: int, paso: tuple[str, InlineKeyboardMarkup | None]) -> None:
+    """Manda una lista o una pregunta en un mensaje nuevo."""
+    ULTIMA[uid] = paso[0]
+    await enviar(context, uid, paso[0], reply_markup=paso[1])
+
+
+async def responder_al_dia(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """«Ponerse al día», debajo de /plan, y «Seguir»: lo que sigue sale en un mensaje nuevo."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        paso = siguiente_paso(uid) if esta_activa(uid) else None
+    except Exception:
+        log.exception("No pude buscar lo que falta por revisar de %s", uid)
+        await contestar(consulta, "No pude mirar tu plan. Intenta de nuevo.", alerta=True)
+        return
+    await contestar(consulta)
+    if paso:
+        await mandar_paso(context, uid, paso)
+
+
+async def responder_grupo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Los botones de una lista: unirlas (o cerrarlas, si son semanas), quitar alguna, ahora no y deshacer. Si eso ya se
+    hizo, como con un doble toque, no cambia nada y muestra cómo quedó."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    _, accion, clave, numero = (consulta.data.split(":") + ["", ""])[:4]
+    lista = LISTAS.get(clave)
+    try:
+        if not esta_activa(uid):
+            await contestar(consulta)
+            return
+        if lista is None or lista["uid"] != uid:
+            await contestar_lista_vieja(context, consulta, accion)
+            return
+        if accion == "unir" and lista["estado"] == "abierta":
+            quedan = [pareja for pareja in lista["parejas"] if pareja[0]["id"] not in lista["quitadas"]]
+            if lista["semanas"]:
+                lista["cambio"] = db.corregir(uid, [semana for semana, _ in quedan], cierre="descartado", va_con=None)
+            else:
+                lista["cambio"] = db.unir_grupo(uid, quedan)
+            lista["estado"] = "hecha"
+            QUITADAS.setdefault(uid, set()).update(lista["quitadas"])
+        elif accion in COMO_CORREGIR and lista["estado"] == "hecha":
+            lista["volvieron"] = db.deshacer(uid, lista["cambio"])
+            lista["estado"] = "deshecha"
+    except Exception:
+        log.exception("No pude cambiar las uniones de %s", uid)
+        await contestar(consulta, "No pude hacerlo. Intenta de nuevo.", alerta=True)
+        return
+    if lista["estado"] == "abierta" and accion == "quitar":
+        lista["quitando"] = True
+        # Con ^ la que no estaba quitada se quita, y la que sí, vuelve
+        lista["quitadas"] ^= {planeado["id"] for planeado, _ in lista["parejas"] if str(planeado["id"]) == numero}
+    elif lista["estado"] == "abierta" and accion == "no":
+        lista["estado"] = "cerrada"
+    await contestar(consulta)
+    await cambiar_mensaje(context, consulta, *mostrar_lista(clave))
+
+
+async def contestar_lista_vieja(context, consulta, accion: str) -> None:
+    """El botón de una lista de antes de que el bot se reiniciara. Ya no se sabe qué tenía: no cambia nada y dice qué
+    hacer."""
+    if accion not in COMO_CORREGIR:
+        await contestar(consulta, "Esa lista ya no sirve. Toca «Ponerse al día» en /plan y te muestro otra.", alerta=True)
+        return
+    await contestar(consulta)
+    texto = getattr(consulta.message, "text_html", None) or ""  # la lista queda a la vista, para copiar sus números
+    await cambiar_mensaje(context, consulta, f"{texto}\n\n{YA_NO_SE_DESHACE}{COMO_CORREGIR[accion]}".strip(),
+                          InlineKeyboardMarkup([[boton_seguir()]]))
+
+
+# ============================================================================ lo que falta del plan, de a uno
+
+def pregunta_del_plan(planeado: dict, seguras: dict, dudosas: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """Algo del plan que ya pasó, por qué no se unió en el grupo y qué se puede hacer. 'seguras' y 'dudosas' son lo que
+    devuelve parecidos.emparejar()."""
+    def boton(texto: str, datos: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(texto, callback_data=f"{datos}:{planeado['id']}")
+    moverlo, despues = boton("Moverlo", "ver:fechas"), boton("Después", "ver:siguiente")
+    if planeado["compras"]:  # ya le unió algo, y contestó «Faltan compras»
+        return (f"❓ {nombre_planeado(planeado)}\nVan {pesos(planeado['van'])} de {pesos(planeado['presupuesto'])}.",
+                InlineKeyboardMarkup([[boton("Ya está completo", "rev:completo"), boton("Unir otro gasto", "ver:gastos")],
+                                      [moverlo, despues]]))
+    gastos, otras = dudosas.get(planeado["id"]) or (seguras.get(planeado["id"], []), [])
+    return (f"❓ {linea_pareja(planeado, [])}\n{que_se_parece(planeado, gastos, otras)}",
+            InlineKeyboardMarkup([[boton("Ya lo pagué", "ver:gastos"), moverlo], [boton("No lo haré", "rev:no"), despues]]))
+
+
+def que_se_parece(planeado: dict, gastos: list[dict], otras: list[dict]) -> str:
+    """El renglón que explica la duda. 'otras' son las cosas del plan a las que ese gasto se parece igual."""
+    if not gastos:
+        return "No encontré un gasto parecido."
+    if len(gastos) > 1:
+        return f"Se parecen {len(gastos)} gastos: ID {enumerar(gastos)}."
+    texto, monto = f"Se parece {nombre_gasto(gastos[0])}", gastos[0]["monto"]
+    if otras:
+        return f"{texto}, pero también puede ser {' o '.join(nombre_planeado(otra) for otra in otras[:3])}."
+    if monto < planeado["presupuesto"] / 2:
+        return f"{texto}, pero costó {pesos(monto)}: menos de la mitad."
+    if monto > 2 * planeado["presupuesto"]:
+        return f"{texto}, pero costó {pesos(monto)}: más del doble."
+    return f"{texto}, que costó {pesos(monto)}."  # era pareja segura, y la persona la quitó del grupo
+
+
+def del_plan(uid: int, plan_id: int) -> dict | None:
+    """Algo del plan de esa persona; None si ya no está o si le quitaron el acceso."""
+    return next((planeado for planeado in db.plan(uid) if planeado["id"] == plan_id), None) if esta_activa(uid) else None
+
+
+# ---- Lo que muestran los botones «ver:…», que no guardan nada
+
+def ver_pregunta(uid: int, planeado: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """La pregunta completa, con lo que se le parece en este momento."""
+    return pregunta_del_plan(planeado, *parecidos.emparejar(db.plan(uid), db.gastos_sueltos(uid), str(hoy())))
+
+
+def ver_fechas(uid: int, planeado: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """«Moverlo»: en una semana, en dos o en un mes. Para otra fecha está /mover."""
+    fechas = [hoy() + datetime.timedelta(days=7), hoy() + datetime.timedelta(days=14), un_mes_despues(hoy())]
+    otra = hoy() + datetime.timedelta(days=21)
+    botones = [InlineKeyboardButton(dia_corto(str(fecha)), callback_data=f"rev:fecha:{planeado['id']}:{fecha}")
+               for fecha in fechas]
+    volver = InlineKeyboardButton("Volver", callback_data=f"ver:pregunta:{planeado['id']}")
+    return (f"📅 {linea_pareja(planeado, [])}\n¿Para cuándo lo pasas? Otra fecha se escribe así: "
+            f"<code>/mover {planeado['id']} {otra.day}/{otra.month}</code>", InlineKeyboardMarkup([botones, [volver]]))
+
+
+def boton_gasto(gasto: dict, datos: str, marca: str = "") -> InlineKeyboardButton:
+    """«✅ Droguería · 27 dic · $22.000»"""
+    despues = f" · {dia_corto(gasto['fecha'][:10])} · {pesos(gasto['monto'])}"
+    texto = texto_boton(marca, gasto["descripcion"] or "Gasto", despues)
+    return InlineKeyboardButton(texto, callback_data=f"{datos}:{gasto['id']}")
+
+
+def ver_gastos_sueltos(uid: int, planeado: dict, desde: int | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    """«Ya lo pagué»: los gastos sin unir, para marcar uno o varios. Primero van los más parecidos. Los que ya marcó en otra
+    página salen arriba, para que siempre vea cuáles van."""
+    plan_id = planeado["id"]
+    if desde is None:  # acaba de tocar «Ya lo pagué»: empieza sin ninguno
+        ESCOGIDOS[uid, plan_id] = set()
+    gastos = parecidos.ordenar(planeado, db.gastos_sueltos(uid))
+    escogidos = [gasto for gasto in gastos if gasto["id"] in ESCOGIDOS.get((uid, plan_id), ())]
+    ESCOGIDOS[uid, plan_id] = {gasto["id"] for gasto in escogidos}  # sin los que ya borró o unió con otra cosa
+    desde = desde if desde and desde < len(gastos) else 0
+    pagina = gastos[desde:desde + MAX_GASTOS]
+    texto = f"❓ {linea_pareja(planeado, [])}\n" + (
+        "¿Con qué lo pagaste? Puedes escoger varios." if gastos else "No tienes gastos sin unir desde que empezó tu plan.")
+    filas = [[boton_gasto(gasto, f"ver:marcar:{plan_id}:{desde}", "✅ " if gasto in escogidos else "▫️ ")]
+             for gasto in [*(gasto for gasto in escogidos if gasto not in pagina), *pagina]]
+    abajo = []
+    if escogidos:
+        van = planeado["van"] + sum(gasto["monto"] for gasto in escogidos)
+        texto += f"\nVan {pesos(van)} de {pesos(planeado['presupuesto'])}."
+        # El botón lleva por dentro cuáles son: une justo lo que muestra este mensaje, aunque haya otro o el bot se reinicie
+        ids = juntar_ids([gasto["id"] for gasto in escogidos])
+        abajo.append(InlineKeyboardButton("Unirlo" if len(escogidos) == 1 else f"Unir los {len(escogidos)}",
+                                          callback_data=f"rev:unir:{plan_id}:{ids}"))
+    if len(gastos) > MAX_GASTOS:
+        siguiente = desde + MAX_GASTOS if desde + MAX_GASTOS < len(gastos) else 0  # de los últimos vuelve a los primeros
+        abajo.append(InlineKeyboardButton("Ver otros", callback_data=f"ver:gastos:{plan_id}:{siguiente}"))
+    otros = [InlineKeyboardButton("No está registrado", callback_data=f"ver:escribir:{plan_id}")]
+    if not planeado["compras"]:
+        otros.insert(0, InlineKeyboardButton("Iba en otra compra", callback_data=f"ver:unidas:{plan_id}"))
+    volver = InlineKeyboardButton("Volver", callback_data=f"ver:pregunta:{plan_id}")
+    return texto, InlineKeyboardMarkup([fila for fila in (*filas, abajo, otros, [volver]) if fila])
+
+
+def marcar(uid: int, planeado: dict, mov_id: int) -> str | None:
+    """Marca un gasto en «Ya lo pagué» o, si ya estaba marcado, lo desmarca. Devuelve un aviso si ya no cabe otro: el
+    «Deshacer» de después lleva todos sus ID, y en un botón no caben tantos."""
+    escogidos = ESCOGIDOS.get((uid, planeado["id"]), set()) ^ {mov_id}
+    quedaria, estaba = {"cierre": "completo", "va_con": None}, {campo: planeado[campo] for campo in ("cierre", "va_con")}
+    if len(boton_deshacer(planeado["id"], (list(escogidos), quedaria, estaba)).callback_data) > MAX_DATOS:
+        return ("No me caben más de una vez. Primero une estos. Los demás los unes después con /unir, o aquí mismo si "
+                "contestas «Faltan compras».")
+    ESCOGIDOS[uid, planeado["id"]] = escogidos
+    return None
+
+
+def ver_compras_unidas(uid: int, planeado: dict, desde: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    """«Iba en otra compra»: las que ya unió con otras cosas del plan, para decir en cuál iba esta."""
+    compras = parecidos.ordenar(planeado, db.compras_unidas(uid))
+    desde = desde if desde < len(compras) else 0
+    filas = [[boton_gasto(compra, f"rev:iba:{planeado['id']}")] for compra in compras[desde:desde + MAX_GASTOS]]
+    abajo = [InlineKeyboardButton("Volver", callback_data=f"ver:gastos:{planeado['id']}:0")]
+    if len(compras) > MAX_GASTOS:
+        siguiente = desde + MAX_GASTOS if desde + MAX_GASTOS < len(compras) else 0
+        abajo.insert(0, InlineKeyboardButton("Ver otras", callback_data=f"ver:unidas:{planeado['id']}:{siguiente}"))
+    return (f"❓ {linea_pareja(planeado, [])}\n" + ("¿En cuál compra iba?" if compras else
+            "Todavía no hay ninguna compra unida con tu plan. Primero une esa compra con la otra cosa que pagaste ahí."),
+            InlineKeyboardMarkup([*filas, abajo]))
+
+
+def ver_como_escribirlo(uid: int, planeado: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """«No está registrado»: el mensaje que hay que mandar, con la fecha para que no quede con la de hoy."""
+    concepto, fecha = concepto_y_cuando(planeado)[0], datetime.date.fromisoformat(planeado["fecha"])
+    miles, sobra = divmod(planeado["presupuesto"], 1000)
+    monto = f"{miles:.0f} mil" if miles < 1000 and not sobra else pesos(planeado["presupuesto"])
+    nombre = re.sub(r"\W*\d+$", "", concepto) or concepto  # «Regalo sobrino 1 50 mil» se podría leer como 150 mil
+    return (f"✍️ {linea_pareja(planeado, [])}\nEscríbelo con su fecha y lo que costó:\n"
+            f"<code>{esc(nombre)} {monto} el {fecha.day} de {MESES[fecha.month]}</code>\n"
+            f"Cuando te pregunte si es de tu plan, toca {esc(concepto)}.\n"
+            f"Si ya sale en /gastos, no lo repitas: únelo con <code>/unir ID {planeado['id']}</code>",
+            InlineKeyboardMarkup([[InlineKeyboardButton("Volver", callback_data=f"ver:gastos:{planeado['id']}:0"),
+                                   InlineKeyboardButton("Seguir", callback_data=f"ver:siguiente:{planeado['id']}")]]))
+
+
+PANTALLAS = {"pregunta": ver_pregunta, "siguiente": siguiente_paso, "fechas": ver_fechas, "gastos": ver_gastos_sueltos,
+             "marcar": ver_gastos_sueltos, "unidas": ver_compras_unidas, "escribir": ver_como_escribirlo}
+
+
+async def responder_ver(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Los botones de una pregunta que solo cambian lo que se ve: ver:<pantalla>:<número del plan>[:<más datos>]."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        _, cual, plan_id, *datos = consulta.data.split(":")
+        plan_id, datos, pantalla = leer_id(plan_id), [leer_id(dato) for dato in datos], PANTALLAS[cual]
+    except (ValueError, KeyError):
+        await contestar(consulta)
+        return
+    aviso = None
+    try:
+        planeado = del_plan(uid, plan_id)
+        if planeado is None:
+            await contestar(consulta, YA_NO_ESTA, alerta=True)
+            return
+        if planeado["hecho"] and cual != "siguiente":  # contestó en otro mensaje, o fue un doble toque
+            await contestar(consulta, "Eso ya quedó hecho.")
+            return
+        if cual == "marcar":
+            aviso = marcar(uid, planeado, datos.pop())
+        texto, teclado = pantalla(uid, planeado, *datos)
+    except Exception:
+        log.exception("No pude mostrar lo que falta por revisar de %s", uid)
+        await contestar(consulta, "No pude mirar tu plan. Intenta de nuevo.", alerta=True)
+        return
+    if cual == "siguiente":
+        ULTIMA[uid] = texto
+    await contestar(consulta, aviso, alerta=bool(aviso))
+    await cambiar_mensaje(context, consulta, texto, teclado)
+
+
+# ---- Los botones «rev:…» contestan la pregunta. Cada función guarda y devuelve el texto de la respuesta, lo que cambió
+# (vacío si ya no se podía) y los botones de lo que falte por contestar. None es que ya estaba así, como con un doble toque
+
+def no_lo_hare(uid: int, planeado: dict) -> tuple[str, dict, list]:
+    """Cuenta como gastado $0: lo que pensaba gastar es ahorro."""
+    cambio = {} if planeado["compras"] else db.corregir(uid, [planeado], cierre="descartado", va_con=None)
+    return f"👌 {nombre_planeado(planeado)}: no lo harás. Ahorras {pesos(planeado['presupuesto'])}.", cambio, []
+
+
+def ya_esta_completo(uid: int, planeado: dict) -> tuple[str, dict, list]:
+    """Lo que tenía compras y decía «Faltan compras»."""
+    cambio = db.corregir(uid, [planeado], cierre="completo", va_con=None) if planeado["compras"] else {}
+    van = f"{pesos(planeado['van'])} de {pesos(planeado['presupuesto'])}"
+    return f"✅ {nombre_planeado(planeado)}: {van}\nYa está completo.", cambio, []
+
+
+def mover_a(uid: int, planeado: dict, fecha: str) -> tuple[str, dict, list] | None:
+    """Pasa algo del plan para otra fecha. Lo que había cerrado sin compras vuelve a quedar pendiente."""
+    fecha = str(datetime.date.fromisoformat(fecha))
+    if planeado["fecha"] == fecha and not planeado["hecho"]:
+        return None
+    # «abierto» se borra con la primera compra: así, si después la une, el «Deshacer» de este mensaje ya no cambia nada
+    cierre = "abierto" if planeado["hecho"] else planeado["cierre"]
+    cambio = db.corregir(uid, [planeado], cierre=cierre, va_con=None, fecha_bot=fecha)
+    texto = f"📅 {nombre_planeado({**planeado, 'fecha': fecha})}"
+    if planeado["fecha"] != fecha:
+        texto += f"\nAntes era para el {dia_corto(planeado['fecha'])}."
+    return texto + ("\nVuelve a estar pendiente." if planeado["hecho"] else ""), cambio, []
+
+
+def iba_en_otra(uid: int, planeado: dict, mov_id: str) -> tuple[str, dict, list]:
+    """Una sola compra pagó dos cosas del plan: la segunda queda hecha con $0, para que la suma de las dos dé bien."""
+    plan, compra = db.plan(uid), db.gasto(uid, leer_id(mov_id))
+    otra = next((p for p in plan if compra and p["id"] == compra["plan_id"] and p["cerrado_por"] == "compra"), None)
+    if otra is None or planeado["compras"]:
+        return "", {}, []
+    cambio = db.corregir(uid, [planeado], cierre=None, va_con=otra["id"])
+    juntas = [otra, planeado, *(p for p in plan if p["va_con"] == otra["id"])]
+    cuantas = "Las dos cosas" if len(juntas) == 2 else f"Las {len(juntas)} cosas"
+    return (f"✅ {nombre_planeado(planeado)} iba en {nombre_gasto(compra)}.\n"
+            f"{cuantas}: {pesos(otra['van'])} de {pesos(sum(p['presupuesto'] for p in juntas))}", cambio, [])
+
+
+def unir_escogidos(uid: int, planeado: dict, ids: str) -> tuple[str, dict, list] | None:
+    """Une los gastos que marcó en «Ya lo pagué». Si costaron menos de lo planeado, falta saber si ya está completo."""
+    plan_id, gastos = planeado["id"], [db.gasto(uid, mov_id) for mov_id in separar_ids(ids)]
+    if all(gasto and gasto["plan_id"] == plan_id for gasto in gastos):  # ya los unió: es un doble toque
+        return None
+    if not all(gasto and gasto["plan_id"] is None and not gasto["fuera_plan"] for gasto in gastos):  # alguno cambió
+        return "", {}, []
+    cambio = db.unir_grupo(uid, [(planeado, gastos)], completas=False)
+    linea, van = linea_pareja(planeado, gastos), planeado["van"] + sum(gasto["monto"] for gasto in gastos)
+    if not cambio or planeado["semanal"] or van > planeado["presupuesto"] - 1:
+        return f"✅ {linea}", cambio, []
+    datos = datos_cambio(plan_id, cambio[plan_id])
+    return f"🔗 {linea}\n¿Ya está completo?", cambio, [InlineKeyboardButton("Ya está completo", callback_data=f"com:{datos}"),
+                                                       InlineKeyboardButton("Faltan compras", callback_data=f"fal:{datos}")]
+
+
+RESPUESTAS = {"no": no_lo_hare, "completo": ya_esta_completo, "fecha": mover_a, "iba": iba_en_otra, "unir": unir_escogidos}
+
+
+async def responder_revision(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Los botones que contestan una pregunta: rev:<respuesta>:<número del plan>[:<más datos>]. La respuesta queda en ese
+    mensaje, con «Deshacer», y la pregunta que sigue sale en otro."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        _, cual, plan_id, *datos = consulta.data.split(":")
+        plan_id, contesta = leer_id(plan_id), RESPUESTAS[cual]
+    except (ValueError, KeyError):
+        await contestar(consulta)
+        return
+    try:
+        planeado = del_plan(uid, plan_id)
+        if planeado is None:
+            await contestar(consulta, YA_NO_ESTA, alerta=True)
+            return
+        respuesta = None if planeado["hecho"] else contesta(uid, planeado, *datos)
+        otra_vez = ver_pregunta(uid, planeado) if respuesta and not respuesta[1] else None
+    except Exception:
+        log.exception("No pude guardar lo que contestó %s de su plan", uid)
+        await contestar(consulta, "No pude guardarlo. Intenta de nuevo.", alerta=True)
+        return
+    if respuesta is None:
+        await contestar(consulta, "Eso ya quedó guardado.")
+        return
+    if otra_vez:
+        await contestar(consulta, "Algo cambió mientras decidías, y no guardé nada. Contesta otra vez.", alerta=True)
+        await cambiar_mensaje(context, consulta, *otra_vez)
+        return
+    await contestar(consulta)
+    texto, cambio, botones = respuesta
+    teclado = [fila for fila in (botones, [boton_deshacer(plan_id, cambio[plan_id])]) if fila]
+    await cambiar_mensaje(context, consulta, texto, InlineKeyboardMarkup(teclado))
+    if not botones:
+        await mandar_siguiente(context, uid, planeado)
+
+
+async def mandar_siguiente(context, uid: int, planeado: dict) -> None:
+    """La pregunta que sigue después de contestar esa. Nunca lanza error: la respuesta ya quedó guardada."""
+    try:
+        paso = siguiente_paso(uid, planeado)
+    except Exception:
+        log.exception("No pude buscar la pregunta que sigue de %s", uid)
+        return
+    if paso[0] != ULTIMA.get(uid):  # si deshizo una y la contestó otra vez, la que sigue ya está en el chat
+        await mandar_paso(context, uid, paso)
+
+
+async def responder_completo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """«Ya está completo» y «Faltan compras», después de unir unos gastos que costaron menos de lo planeado."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    cual, _, datos = consulta.data.partition(":")
+    cierre = "completo" if cual == "com" else "abierto"
+    try:
+        plan_id, (ids, quedo, estaba) = leer_cambio(datos)
+    except (ValueError, KeyError):
+        await contestar(consulta)
+        return
+    try:
+        planeado = del_plan(uid, plan_id)
+        gastos = [gasto for gasto in (db.gasto(uid, mov_id) for mov_id in ids) if gasto and gasto["plan_id"] == plan_id]
+        cerrado = db.cerrar(uid, gastos[0]["id"], plan_id, cierre) if planeado and gastos else None
+    except Exception:
+        log.exception("No pude guardar si lo planeado %s quedó completo", plan_id)
+        await contestar(consulta, "No pude guardarlo. Intenta de nuevo.", alerta=True)
+        return
+    if cerrado is None:
+        await contestar(consulta, "Esos gastos ya no están unidos con eso.", alerta=True)
+        return
+    await contestar(consulta)
+    # linea_pareja() suma esos gastos a los que ya había: por eso aquí se quitan
+    antes = {"van": planeado["van"] - sum(gasto["monto"] for gasto in gastos), "compras": planeado["compras"] - len(gastos)}
+    linea = linea_pareja({**planeado, **antes}, gastos)
+    texto = f"✅ {linea}\nYa está completo." if cierre == "completo" else f"🔗 {linea}\nFaltan compras."
+    cambio = ([gasto["id"] for gasto in gastos], {**quedo, "cierre": cierre}, estaba)
+    await cambiar_mensaje(context, consulta, texto, InlineKeyboardMarkup([[boton_deshacer(plan_id, cambio)]]))
+    await mandar_siguiente(context, uid, planeado)
+
+
+# ---- «Deshacer» una respuesta. El botón lleva por dentro lo que cambió: por eso sirve aunque el bot se reinicie
+
+CIERRE_DE = {"": None, "a": "abierto", "c": "completo", "d": "descartado"}
+
+
+def juntar_ids(ids: list[int]) -> str:
+    """'42.3.75' son el 42, el 45 y el 120: de cada uno va lo que le suma al anterior, para que en un botón quepan más."""
+    return ".".join(str(este - anterior) for anterior, este in itertools.pairwise([0, *sorted(ids)]))
+
+
+def separar_ids(texto: str) -> list[int]:
+    """Lo contrario de juntar_ids()."""
+    return list(itertools.accumulate(leer_id(salto) for salto in texto.split("."))) if texto else []
+
+
+def datos_cambio(plan_id: int, cambio: tuple[list[int], dict, dict]) -> str:
+    """Un cambio de db.corregir() o de db.unir_grupo(), escrito en pocas letras. '15:42.3:c,:,8' es el 15 del plan, los
+    gastos 42 y 45 y, de cada columna, cómo quedó y cómo estaba."""
+    gastos, quedo, estaba = cambio
+    columnas = [",".join((como["cierre"] or "")[:1] for como in (quedo, estaba))]  # de cómo se cerró basta la inicial
+    columnas += [f"{quedo[campo] or ''},{estaba[campo] or ''}" for campo in ("va_con", "fecha_bot") if campo in quedo]
+    return ":".join([str(plan_id), juntar_ids(gastos), *columnas])
+
+
+def leer_cambio(datos: str) -> tuple[int, tuple[list[int], dict, dict]]:
+    """Lo contrario de datos_cambio()."""
+    plan_id, gastos, cierre, va_con, *fecha = datos.split(":")
+    quedo, estaba = ({"cierre": CIERRE_DE[letra], "va_con": leer_id(numero) if numero else None}
+                     for letra, numero in zip(cierre.split(","), va_con.split(","), strict=True))
+    if fecha:
+        quedo["fecha_bot"], estaba["fecha_bot"] = (str(datetime.date.fromisoformat(dia)) if dia else None
+                                                   for dia in fecha[0].split(","))
+    return leer_id(plan_id), (separar_ids(gastos), quedo, estaba)
+
+
+def boton_deshacer(plan_id: int, cambio: tuple[list[int], dict, dict]) -> InlineKeyboardButton:
+    return InlineKeyboardButton("↩️ Deshacer", callback_data=f"des:{datos_cambio(plan_id, cambio)}")
+
+
+async def responder_deshacer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """«Deshacer», debajo de una respuesta: deja todo como estaba y vuelve a preguntar."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        plan_id, cambio = leer_cambio(consulta.data.partition(":")[2])
+    except (ValueError, KeyError):
+        await contestar(consulta)
+        return
+    try:
+        volvio = db.deshacer(uid, {plan_id: cambio}) if esta_activa(uid) else None
+    except Exception:
+        log.exception("No pude deshacer lo que contestó %s de su plan", uid)
+        await contestar(consulta, "No pude deshacerlo. Intenta de nuevo.", alerta=True)
+        return
+    if not volvio:
+        await contestar(consulta, "No cambié nada: eso ya no está como lo dejaste aquí. Para corregirlo usa /unir o /mover.",
+                        alerta=True)
+        return
+    await contestar(consulta)
+    await cambiar_mensaje(context, consulta, *volver_a_preguntar(uid, plan_id))
+
+
+def volver_a_preguntar(uid: int, plan_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Lo que se muestra después de deshacer. Nunca lanza error: ya se deshizo, y parecería que no."""
+    try:
+        planeado = del_plan(uid, plan_id)
+        if planeado["sin_revisar"]:
+            return ver_pregunta(uid, planeado)
+        return f"↩️ Listo: {nombre_planeado(planeado)} quedó como antes.", None
+    except Exception:
+        log.exception("No pude mostrar cómo quedó lo planeado %s", plan_id)
+        return "↩️ Listo: quedó como antes.", None
+
+
+async def mover(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/mover 15 20/1: pasa el 15 del plan para el 20 de enero. También vuelve a abrir lo que se cerró sin compras: con «No
+    lo haré», con «Iba en otra compra» o como semana sin gastos."""
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    uid = fila["telegram_id"]
+    try:
+        numero, fecha = context.args
+        plan_id, fecha = leer_id(numero), leer_fecha(fecha, fecha_mensaje(update))
+    except ValueError:  # algo no se entiende, o no son dos cosas
+        await update.message.reply_text("⚠️ Uso: /mover <número del plan> <día/mes>. El número sale en /plan.\n"
+                                        "Ejemplo: /mover 15 20/1")
+        return
+    planeado = del_plan(uid, plan_id)
+    if planeado is None:
+        await update.message.reply_text("❌ No encontré ese número en tu plan. Usa /plan para verlos.")
+        return
+    if planeado["cerrado_por"] == "compra":
+        await update.message.reply_text(f"✅ {nombre_planeado(planeado)} ya está comprado, y no se puede mover. Si uno de "
+                                        "sus gastos no era de ahí, suéltalo con /unir ID 0", parse_mode=HTML)
+        return
+    respuesta = mover_a(uid, planeado, str(fecha))
+    if respuesta is None:
+        await update.message.reply_text(f"📅 {nombre_planeado(planeado)}: ya estaba para esa fecha.", parse_mode=HTML)
+        return
+    texto, cambio, _ = respuesta
+    await enviar(context, uid, texto, reply_markup=InlineKeyboardMarkup([[boton_deshacer(plan_id, cambio[plan_id])]]))
 
 
 # ============================================================================ consultas
@@ -1770,8 +2536,9 @@ async def al_iniciar(app):
     comandos = [
         BotCommand("mes", "Cómo vas este mes"),
         BotCommand("tope", "Tus topes del mes"),
-        BotCommand("plan", "Lo que tienes planeado"),
+        BotCommand("plan", "Tu plan: cuánto ahorras y qué falta"),
         BotCommand("unir", "Unir un gasto con algo de tu plan"),
+        BotCommand("mover", "Pasar algo de tu plan para otra fecha"),
         BotCommand("gastos", "Tus últimos movimientos"),
         BotCommand("borrar", "Borrar un movimiento por su ID"),
         BotCommand("cuotas", "A cuántas cuotas fue un gasto"),
@@ -1840,6 +2607,7 @@ def main():
     app.add_handler(CommandHandler("tope", fijar_tope, filters=solo_nuevos))
     app.add_handler(CommandHandler("plan", ver_plan, filters=solo_nuevos))
     app.add_handler(CommandHandler("unir", unir_gasto, filters=solo_nuevos))
+    app.add_handler(CommandHandler("mover", mover, filters=solo_nuevos))
     app.add_handler(CommandHandler("categorias", ver_categorias, filters=solo_nuevos))
     app.add_handler(CommandHandler("exportar", exportar_excel, filters=solo_nuevos))
     app.add_handler(CommandHandler("dashboard", dar_codigo, filters=solo_nuevos))
@@ -1858,6 +2626,12 @@ def main():
     app.add_handler(CallbackQueryHandler(responder_unir, pattern=r"^unir:"))
     app.add_handler(CallbackQueryHandler(responder_otros, pattern=r"^otros:"))
     app.add_handler(CallbackQueryHandler(responder_cierre, pattern=r"^cierre:"))
+    app.add_handler(CallbackQueryHandler(responder_al_dia, pattern=r"^aldia$"))
+    app.add_handler(CallbackQueryHandler(responder_grupo, pattern=r"^grupo:"))
+    app.add_handler(CallbackQueryHandler(responder_ver, pattern=r"^ver:"))
+    app.add_handler(CallbackQueryHandler(responder_revision, pattern=r"^rev:"))
+    app.add_handler(CallbackQueryHandler(responder_completo, pattern=r"^(com|fal):"))
+    app.add_handler(CallbackQueryHandler(responder_deshacer, pattern=r"^des:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & solo_nuevos, procesar_texto))
     app.add_handler(MessageHandler(filters.VOICE & solo_nuevos, procesar_audio))
     # block=False: no hay que esperar a que termine para atender el siguiente mensaje
