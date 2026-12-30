@@ -35,6 +35,35 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+COPIAS = 3  # en cuántos procesos se reparten las pruebas. La Pi tiene cuatro núcleos: queda uno libre para el bot
+
+
+def en_otro_proceso(parte: int) -> subprocess.CompletedProcess:
+    """Abre este mismo programa para que corra una parte de las pruebas, y espera a que termine."""
+    return subprocess.run([sys.executable, __file__, str(parte)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def correr_todas() -> int:
+    """Corre todas las pruebas y devuelve cuántas cosas fallaron. Python usa un solo núcleo por programa, y así en la Pi se
+    podían pasar de los 5 minutos que les da actualizar.sh. Por eso las reparte en varias copias a la vez."""
+    print(f"Corriendo las pruebas en {COPIAS} procesos a la vez. Cada uno muestra lo suyo cuando termina.", flush=True)
+    cuantas = 0
+    with ThreadPoolExecutor(COPIAS) as hilos:
+        for copia in hilos.map(en_otro_proceso, range(COPIAS)):
+            print(copia.stdout, end="")
+            fallas = copia.stdout.count("  FALLA ")
+            if copia.returncode and not fallas:
+                print(f"  FALLA una de las copias se cayó antes de terminar (código {copia.returncode})")
+                fallas = 1
+            cuantas += fallas
+    return cuantas
+
+
+if __name__ == "__main__" and len(sys.argv) == 1:  # va antes de cargar las librerías: este proceso solo espera
+    total = correr_todas()
+    print("\n" + ("TODO BIEN" if not total else f"{total} FALLAS"))
+    sys.exit(1 if total else 0)
+
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="pruebas_bot_")
 tempfile.tempdir = TMP  # los archivos temporales del bot también van aquí
@@ -113,7 +142,7 @@ def reloj_de_la_base(hoy):
     """Las vistas del plan miran el reloj de SQLite, y dia() solo cambia el del bot: las rehace como si fuera esa fecha."""
     with db.conectar() as con:
         for nombre, sql in con.execute("""SELECT name, sql FROM sqlite_master
-                                          WHERE name IN ('plan_detalle', 'v_plan', 'v_plan_mes')""").fetchall():
+                                          WHERE name IN ('plan_detalle', 'v_plan', 'v_plan_mes', 'v_tarjeta')""").fetchall():
             con.execute(f"DROP VIEW {nombre}")
             con.execute(re.sub(r"date\('[^']+', '-5 hours'\)", f"date('{hoy} 12:00:00', '-5 hours')", sql))
 
@@ -1313,7 +1342,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
 """
 
 
-VISTAS_DEL_DASHBOARD = ("v_movimientos", "v_presupuesto_mes", "v_plan", "v_plan_mes", "v_cuentas")
+VISTAS_DEL_DASHBOARD = ("v_movimientos", "v_presupuesto_mes", "v_plan", "v_plan_mes", "v_cuentas", "v_tarjeta")
 
 
 async def prueba_cambio_de_version():
@@ -1351,6 +1380,8 @@ async def prueba_cambio_de_version():
     compra = db.agregar_movimiento(ADMIN, "2026-12-18", "gasto", "salidas", 300000, "Concierto", "tarjeta", 3)
     db.guardar_plan(ADMIN, [planeado("Concierto", 300000)], [])
     db.nuevo_codigo(ADMIN)
+    db.fijar_tarjeta(ADMIN, 20, 10, "2026-12-18")
+    db.fijar_saldo(ADMIN, "2027-01", 5000)
     with db.conectar() as con:
         con.execute("UPDATE transacciones SET plan_id = (SELECT id FROM plan) WHERE id = ?", (compra,))
 
@@ -1374,7 +1405,8 @@ async def prueba_cambio_de_version():
         revisar(sola == antes[1 + VISTAS_DEL_DASHBOARD.index(vista)] != [], f"{vista} lee solo tablas: sirve aunque falten las otras vistas")
     db.preparar(ADMIN, "Admin")
     revisar(db.movimiento(ADMIN, compra)["cuotas"] == 3 and db.tasa(ADMIN, "2026-12")["tasa_ea"] == 28
-            and db.plan(ADMIN)[0]["hecho"] == 1, "al volver el bot nuevo, las cuotas, las tasas y el plan siguen ahí")
+            and db.plan(ADMIN)[0]["hecho"] == 1 and db.factura(ADMIN, "2027-01")["total_estimado"] == 111235,
+            "al volver el bot nuevo, las cuotas, las tasas, el plan y la factura siguen ahí")
     with db.conectar() as con:  # así borra la 1.3
         con.execute("DELETE FROM transacciones WHERE id = ? AND usuario_id = ?", (compra, ADMIN))
     revisar(db.plan(ADMIN)[0]["hecho"] == 0, "y si la 1.3 borró un gasto que estaba unido, lo planeado vuelve a quedar pendiente")
@@ -2174,14 +2206,20 @@ async def prueba_v_plan():
         con.execute("""INSERT INTO transacciones (fecha, tipo, subtipo, monto, usuario_id, plan_id, medio_pago)
                        VALUES ('2027-03-01', 'ingreso', 'salario', 10, ?, ?, 'otro')""", (ADMIN, numero["Ahorro"]))
     filas = vista("v_plan", clave="concepto")
-    revisar(set(filas["Nada"]) == {
+    revisar(list(filas["Nada"]) == [
         "id", "usuario_id", "fecha", "mes", "concepto", "categoria", "categoria_nombre", "presupuesto", "medio_pago", "hecho",
-        "gastado", "diferencia", "estado", "se_paga_el", "nota", "cuenta_en", "cerrado_por"}, "trae las columnas que espera el dashboard")
+        "gastado", "diferencia", "estado", "se_paga_el", "nota", "cuenta_en", "cerrado_por", "semanal", "van", "sin_revisar"],
+        "trae las columnas que espera el dashboard: las de antes en su orden, y las nuevas al final")
     revisar(filas["Nada"] == {
         "id": numero["Nada"], "usuario_id": ADMIN, "fecha": "2026-12-28", "mes": "2026-12", "concepto": "Nada", "categoria": "salud",
         "categoria_nombre": "Salud y droguería", "presupuesto": 50000, "medio_pago": "tarjeta", "hecho": 0, "gastado": None,
         "diferencia": None, "estado": "pendiente", "se_paga_el": None, "nota": "La de la esquina", "cuenta_en": None,
-        "cerrado_por": None}, "lo que no se ha comprado está pendiente, y dice cómo se piensa pagar")
+        "cerrado_por": None, "semanal": 0, "van": 0, "sin_revisar": 0},
+        "lo que no se ha comprado está pendiente, y dice cómo se piensa pagar")
+    van = {concepto: f["van"] for concepto, f in filas.items() if f["van"]}
+    revisar(van == {"A medias": 20000, "Ahorro": 30000, "Justo": 50000, "Centavos": 33333, "Un peso menos": 49999, "Déficit": 50001,
+                    "Mercado (semana)": 9000, "Regalo abuelo": 90000}, "«van» suma sus compras, esté hecha o no. La que iba en otra compra, 0")
+    revisar([concepto for concepto, f in filas.items() if f["semanal"]] == ["Mercado (semana)"], "«semanal» dice cuáles duran 7 días")
 
     def dice(concepto):
         f = vista("v_plan", clave="concepto")[concepto]
@@ -2201,6 +2239,13 @@ async def prueba_v_plan():
             "«Iba en otra compra» gastó $0, y cuenta en el mes de esa compra")
     db.borrar_movimiento(ADMIN, regalo)
     revisar({dice(c)[0] for c in ("Regalo abuelo", "Regalo abuela")} == {"pendiente"}, "si esa compra se borra, las dos vuelven a quedar pendientes")
+
+    def sin_revisar(hoy):
+        reloj_de_la_base(hoy)
+        return {concepto for concepto, f in vista("v_plan", clave="concepto").items() if f["sin_revisar"]}
+    revisar([sin_revisar(d) for d in ("2026-12-28", "2026-12-29")] == [set(), {"Nada", "A medias", "Regalo abuelo", "Regalo abuela"}],
+            "«sin_revisar» es lo que ya pasó y sigue pendiente, aunque vaya a medias")
+    reloj_de_la_base("2026-12-21")
     compra(20000, "2027-01-05", numero["Regalo abuelo"])
     cierra("Regalo abuela", va_con=numero["Regalo abuelo"])
     revisar(dice("Regalo abuela")[0] == "pendiente", "y si la otra va a medias, tampoco está hecha")
@@ -2242,6 +2287,14 @@ async def prueba_ahorro_del_mes():
             "una compra que cubre dos cosas: $110.000 de $120.000 son $10.000 de ahorro, aparte de «No lo haré»")
     db.borrar_movimiento(ADMIN, regalo)
     revisar(dice("2026-12") == (4, 1, 40000, 0, 40000), "y si se borra, no queda un ahorro inventado")
+    compra(50000, "2026-12-22", numero["Regalo abuelo"])
+    resto = compra(70000, "2026-12-23", numero["Regalo abuelo"])
+    cierra("Regalo abuela", va_con=numero["Regalo abuelo"])
+    en_curso = ("en_curso_gastado", "en_curso_presupuesto")  # el viaje va a medias: $100.000 de $300.000
+    revisar(dice("2026-12") == (4, 3, 160000, 120000, 40000) and dice("2026-12", *en_curso) == (100000, 300000), "igual si se pagaron con dos gastos")
+    db.borrar_movimiento(ADMIN, resto)
+    revisar(dice("2026-12") == (4, 1, 40000, 0, 40000) and dice("2026-12", *en_curso) == (150000, 360000),
+            "si se borra uno, la primera queda a medias y la segunda vuelve a pendiente: en curso se suma solo la primera")
     cierra("Taxi", fecha_bot="2026-12-31")
     revisar(dice("2026-12") == (5, 1, 40000, 0, 40000) and dice("2027-01") is None, "lo que se mueve en el bot pasa al otro mes")
 
@@ -2365,8 +2418,8 @@ def cuenta_aparte(plan, gastos, hoy):
                                           or bool(p["semanal"]) and termina(p, p["fecha_bot"] or p["fecha"]) < hoy)
     for p in plan:
         fecha = p["fecha_bot"] or p["fecha"]
-        pagada_en = p if unidos[p["id"]] else None if p["cierre"] == "descartado" else por_id.get(p["va_con"])
-        no_lo_hara = p["cierre"] == "descartado" and not unidos[p["id"]]
+        no_lo_hara, otra = p["cierre"] == "descartado" and not unidos[p["id"]], por_id.get(p["va_con"])
+        pagada_en = p if unidos[p["id"]] else otra if otra and lista(otra) and not no_lo_hara else None
         hecha = no_lo_hara or bool(pagada_en) and lista(pagada_en)
         meses[fecha[:7]]["planeados"] += 1
         meses[fecha[:7]]["hechos"] += hecha
@@ -2374,7 +2427,7 @@ def cuenta_aparte(plan, gastos, hoy):
         if no_lo_hara:
             meses[fecha[:7]]["presupuesto"] += p["presupuesto"]
             meses[fecha[:7]]["descartado"] += p["presupuesto"]
-        elif pagada_en and unidos[pagada_en["id"]]:
+        elif pagada_en:  # si la otra va a medias, esta sigue pendiente y todavía no es de ningún mes
             suyo = meses[max(g["fecha"] for g in unidos[pagada_en["id"]])[:7]]
             for total, valor in (("presupuesto", p["presupuesto"]), ("gastado", sum(g["monto"] for g in unidos[p["id"]]))):
                 suyo[total if hecha else f"en_curso_{total}"] += valor
@@ -2671,7 +2724,8 @@ async def atiende_boton(b, c=None):
                "medio": bot.responder_medio, "cuotas": bot.responder_cuotas, "gasto": bot.responder_gasto_normal,
                "aldia": bot.responder_al_dia, "grupo": bot.responder_grupo, "ver": bot.responder_ver, "rev": bot.responder_revision,
                "com": bot.responder_completo, "fal": bot.responder_completo, "des": bot.responder_deshacer,
-               "verplan": bot.responder_mes_plan}
+               "verplan": bot.responder_mes_plan, "tarjeta": bot.responder_tarjeta, "completar": bot.responder_completar,
+               "dato": bot.responder_dato}
     await atiende[b.callback_query.data.split(":")[0]](b, c or contexto())
 
 
@@ -3213,6 +3267,9 @@ async def prueba_plan_de_punta_a_punta():
 
 # ---- ponerse al día: qué gasto va con qué cosa del plan
 
+HECHA, A_MEDIAS = {"compras": 1, "cerrado_por": "compra"}, {"compras": 1}  # algo del plan, para parejas()
+
+
 def parejas(cosas, gastos, hoy="2027-01-31", desde="2026-12-01"):
     """Lo que dice emparejar() de un plan pequeño. Las cosas y los gastos se dicen por su lugar en la lista: las parejas
     seguras son {cosa: [gastos]}, y las dudosas, {cosa: ([gastos], [otras cosas])}."""
@@ -3250,7 +3307,7 @@ async def prueba_parejas():
         revisar(un_gasto(compraste, 60000, el(23), "regalos", cosa_)[0] == ({0: [0]} if igual else {}),
                 f"«{compraste}» {'sí' if igual else 'no'} es «{planeaste}»: deben compartir al menos la mitad de las palabras")
     regalo = ("Regalo mamá", 100000, el(24), "regalos")
-    revisar(un_gasto("Regalo para mi mamá", 70000, el(23), "compras", regalo)[0] == {0: [0]}
+    revisar([un_gasto(d, 70000, el(23), "compras", regalo)[0] for d in ("Regalo para mi mamá", "Regalo de Navidad de mi mamá")] == [{0: [0]}] * 2
             and un_gasto("Almuerzo con mi mamá", 70000, el(23), "comida", regalo) == ({}, {}),
             "si quedó en otra categoría, debe traer el nombre completo")
     solo_regalo = ("Regalo", 60000, el(24), "regalos")
@@ -3261,8 +3318,9 @@ async def prueba_parejas():
             == [({}, {})] * 2, "algo que se llame solo «Cuota de diciembre» no se parece a nada")
 
     # Cuándo un gasto o una cosa ya no cuentan
-    revisar([un_gasto("Droguería", **c) for c in ({"compras": 1}, {"cerrado_por": "no_lo_hare"}, {"cerrado_por": "otra_compra"})]
-            == [({}, {})] * 3, "lo que ya tiene una compra, o ya cerraste, no se propone")
+    revisar([un_gasto("Droguería", **c) for c in (HECHA, {"cerrado_por": "no_lo_hare"}, {"cerrado_por": "otra_compra"})]
+            == [({}, {})] * 3, "lo que ya está hecho, o ya cerraste, no se propone")
+    revisar(un_gasto("Droguería", **A_MEDIAS) == ({}, {0: ([0], [])}), "a lo que va a medias no se une en grupo: ese gasto sale en su pregunta")
     revisar([parejas([drogueria], [("Droguería", 55000, el(19), "salud")], hoy=str(el(d)))[0] for d in (19, 20)] == [{}, {0: [0]}],
             "solo entra lo que ya llegó a su fecha")
 
@@ -3318,8 +3376,8 @@ async def prueba_parejas():
     revisar(parejas([(*mercado, {"compras": 2})], semana)[0] == {0: [0, 1]}, "aunque ya tuviera otras")
     revisar(parejas([mercado, cena], [("Cena de Navidad", 140000, el(24), "comida"), ("Pavo", 90000, el(23), "comida")])[0] == {0: [1], 1: [0]},
             "menos las que se parecen más a otra cosa del plan")
-    revisar(parejas([mercado, (*cena, {"compras": 1})], [("Cena de Navidad", 9000, el(24), "comida")]) == ({}, {}),
-            "aunque esa ya esté hecha: la segunda compra de la cena no es del mercado")
+    revisar([parejas([mercado, (*cena, como)], [("Cena de Navidad", 9000, el(24), "comida")]) for como in (A_MEDIAS, HECHA)]
+            == [({}, {1: ([0], [])}), ({0: [0]}, {})], "si a esa cena le faltan compras, sigue siendo de ella; si ya está hecha, es de la semana")
     otra, pan = ("Almuerzos (semana)", 120000, el(21), "comida"), ("Pan", 5000, el(22), "comida")
     claras = [("Almuerzo ejecutivo", 18000, el(22), "comida"), ("Mercado", 50000, el(22), "comida")]
     revisar(parejas([mercado, otra], [*claras, pan]) == ({0: [1], 1: [0]}, {})
@@ -3327,14 +3385,142 @@ async def prueba_parejas():
             "si hay dos semanales de la misma categoría decide el nombre. Si no dice nada, ese gasto no entra")
     revisar(parejas([mercado, ("Almuerzos (semana)", 120000, el(24), "comida")], [pan, ("Pan", 5000, el(25), "comida")])
             == ({0: [0]}, {1: ([1], [0])}), "y no pone en duda los demás de esa semana")
-    revisar(parejas([mercado, ("Mercado", 120000, el(22), "comida")], claras[1:]) == ({}, {0: ([0], [1]), 1: ([0], [0])}),
-            "una semanal y otra que no lo es nunca dan igual")
     revisar(parejas([mercado, regalo], [("Regalo mamá", 90000, el(23), "comida")]) == ({1: [0]}, {}),
             "un regalo que quedó en Comida es el regalo, y no el mercado de esa semana")
     sin_nombre = ("Gastos (semana)", 120000, el(21), "comida")
     revisar(parejas([sin_nombre], [("", 5000, "2026-12-22 10:30:00", "comida"), (None, 5000, el(23), "comida")]) == ({0: [0, 1]}, {})
             and parejas([sin_nombre, mercado], [pan]) == ({}, {0: ([0], [1]), 1: ([0], [0])}),
             "sirve aunque el gasto no diga nada, o la fecha traiga la hora, como en los más viejos")
+
+
+async def prueba_sale_de_la_semana():
+    """Lo semanal no se lleva los gastos de otra cosa del plan, aunque sean de su categoría y de sus 7 días."""
+    paseo = ("Paseo al río: mi parte (gasolina + comida)", 300000, el(19), "viajes")
+    gasolina, mercado = ("Gasolina (semana)", 50000, el(14), "gasolina"), ("Mercado (semana)", 120000, el(14), "comida")
+    del_rio = [("Gasolina río", 80000, el(18), "gasolina"), ("Almuerzo en el río", 45000, el(19), "comida")]
+    normales = [("Gasolina", 30000, el(15), "gasolina"), ("Frutas", 20000, el(16), "comida"), ("Comida", 15000, el(17), "comida")]
+    revisar(parejas([paseo, gasolina, mercado], del_rio + normales) == ({1: [2], 2: [3, 4]}, {0: ([0, 1], [])}),
+            "los que comparten más palabras con otra cosa del plan quedan en su pregunta, y no en la semana")
+
+    def va(descripcion, otra, **cambios):
+        """A dónde va un gasto de comida del 18 de diciembre, si están planeados el mercado de esa semana y otra cosa."""
+        sale = parejas([mercado, otra], [(descripcion, 45000, el(18), "comida")], **cambios)
+        return {str(({0: [0]}, {})): "semana", str(({}, {1: ([0], [])})): "pregunta"}.get(str(sale), sale)
+    revisar([va("Almuerzo en el río", (*paseo[:2], el(d), "viajes")) for d in (10, 11, 25, 26)] == ["semana", "pregunta", "pregunta", "semana"]
+            and [va("Cena", ("Cena de Navidad", 150000, el(d), "comida")) for d in (25, 26)] == ["pregunta", "semana"],
+            "hasta 7 días antes o después: por una cena que está más lejos, la de hoy no sale de su semana")
+    rio = ("Paseo al río", 300000, el(19), "viajes")
+    revisar([va("Mercado río", rio), va("Mercado", ("Mercado", 50000, el(18), "comida")), va("Mercado", rio)] == ["semana"] * 3,
+            "si comparte las mismas palabras, o menos, sigue en la semana")
+    abuela = ("Almuerzo cumpleaños de la abuela", 100000, el(20))
+    revisar([va(d, (*abuela, "regalos")) for d in ("Almuerzo", "Almuerzo de cumpleaños")] == ["semana", "pregunta"]
+            and va("Almuerzo", (*abuela, "comida")) == "pregunta",
+            "una palabra que solo dice la categoría del gasto no lo saca por algo de otra categoría")
+    revisar(va("Frutas de diciembre", ("Internet diciembre", 80000, el(16), "internet")) == "semana", "y una que solo dice el mes, tampoco")
+    revisar([va("Almuerzo en el río", (*rio, como)) for como in (HECHA, {"cerrado_por": "no_lo_hare"}, {"cerrado_por": "otra_compra"}, A_MEDIAS)]
+            == ["semana", "semana", "semana", "pregunta"],
+            "solo lo saca algo que siga pendiente: si ya está hecho, o dijiste «No lo haré», el gasto vuelve a la semana")
+    con_laura = ("Almuerzo en el río con Laura", 60000)
+    revisar(all(parejas([mercado, rio, (*con_laura, *otra)], [(*con_laura, el(18), "comida")]) == ({}, {1: ([0], [])})
+                for otra in ((el(19), "regalos", HECHA), (el(28), "regalos"))),
+            "lo que ya está hecho, o está lejos, tampoco le quita su lugar a lo que sí se puede preguntar")
+    revisar(va("Almuerzo en el río", rio, hoy=str(el(18))) == ({}, {}) and va("Almuerzo en el río", rio, hoy=str(el(19))) == "pregunta",
+            "y si no ha llegado su fecha, espera a que llegue")
+
+    revisar(parejas([(*mercado[:2], el(21), "comida"), rio], [("Almuerzo en el río", 45000, el(18), "comida")]) == ({}, {}),
+            "si no cabía en ninguna semana, todo sigue igual: en otra categoría debe traer el nombre completo")
+
+    # Cuando hay de dónde escoger
+    revisar(parejas([mercado, ("Cena", 50000, el(17), "comida"), ("Paseo al río: cena y hotel", 300000, el(19), "viajes")],
+                    [("Cena en el río", 48000, el(18), "comida")]) == ({}, {2: ([0], [])}),
+            "gana la que comparte más palabras, aunque otra tenga casi el mismo nombre")
+    revisar(parejas([mercado, *((f"Cena {quien}", 50000, el(17), "comida") for quien in ("Laura", "Andrés"))], [("Cena", 48000, el(18), "comida")])
+            == ({}, {1: ([0], [2]), 2: ([0], [1])}), "y si dos empatan, se pregunta por las dos")
+    revisar(parejas([mercado, rio], [("Paseo río", 250000, el(19), "viajes"), del_rio[1]]) == ({}, {1: ([0, 1], [])}),
+            "si esa otra cosa ya tenía pareja segura, se pregunta: el gasto no se puede perder sin que nadie lo sepa")
+    regalos = [(f"Regalo {quien}", 60000, el(20), "regalos") for quien in ("mamá", "papá", "tía")]
+    revisar(parejas([mercado, *regalos], [("Regalo mamá", 55000, el(19), "regalos"), ("Regalo papá", 58000, el(19), "regalos"),
+                                          ("Chocolates de regalo", 20000, el(18), "comida")]) == ({1: [0], 2: [1]}, {3: ([2], [1, 2])}),
+            "pero si se parece igual a varias, no pone en duda a las que ya tenían la suya")
+    chocolates = [(f"Regalo {quien}", 55000, el(19), "regalos") for quien in ("mamá", "papá", "tía")] + [("Chocolates de regalo", 20000, el(18), "comida")]
+    revisar([parejas([mercado, *regalos[:2], (*regalos[2][:2], el(25), "regalos")], chocolates, hoy=str(el(d))) for d in (24, 25)]
+            == [({1: [0], 2: [1]}, {}), ({0: [3], 1: [0], 2: [1], 3: [2]}, {})],
+            "si todas ya tienen la suya, nadie preguntaría: vuelve a su semana. Si a una no le ha llegado la fecha, la espera")
+    mal_puesta = [("Gasolina", 30000, el(18), "comida")]
+    revisar(parejas([mercado, gasolina, (*gasolina[:2], el(21), "gasolina")], mal_puesta) == ({}, {1: ([0], [])})
+            and parejas([mercado, gasolina], [*mal_puesta, normales[0]]) == ({0: [0], 1: [1]}, {}),
+            "si se parece más a otra semanal, es la de esos días. Pero no pone en duda lo que esa ya tenía: vuelve a la de su categoría")
+    revisar(parejas([mercado, (*mercado[:2], el(16), "comida"), gasolina], [*mal_puesta, normales[0]]) == ({1: [0], 2: [1]}, {}),
+            "y a una sola, aunque quepa en dos iguales")
+    almuerzos = ("Almuerzos (semana)", 120000, el(14), "comida")
+    revisar(parejas([mercado, almuerzos, gasolina], [*mal_puesta, normales[0]]) == ({2: [1]}, {0: ([0], [1]), 1: ([0], [0])}),
+            "pero si hay dos distintas y no se sabe cuál es, se pregunta")
+    revisar(parejas([(*mercado, {"cerrado_por": "no_lo_hare"}), gasolina], [*mal_puesta, normales[0]]) == ({1: [1]}, {}),
+            "y si la persona cerró la suya sin compras, no la vuelve a abrir")
+    de_otro_lado = ("Mercado", 60000, el(16), "gasolina")  # quedó en otra categoría, y por eso el bot pregunta por él
+    revisar(parejas([mercado, gasolina], [*mal_puesta, normales[0], de_otro_lado]) == ({1: [1]}, {0: ([0, 2], [])}),
+            "si la suya ya tenía una pregunta por otro gasto, sale en esa misma pregunta")
+    revisar(parejas([mercado, gasolina, ("Gasolina", 50000, el(20), "gasolina")], mal_puesta) == ({}, {1: ([0], [2]), 2: ([0], [1])}),
+            "una semanal y otra que no lo es nunca dan igual")
+
+    # En Telegram
+    base_nueva()
+    reloj_de_la_base(el(30))
+    db.guardar_plan(ADMIN, [cosa(*fila) for fila in (paseo, gasolina, mercado)], [])
+    for descripcion, monto, fecha, categoria in (*del_rio, normales[0]):
+        compra(monto, fecha, categoria=categoria, descripcion=descripcion)
+    with dia(2026, 12, 30):
+        r = await al_dia()
+        revisar(r.text.endswith("\n2 · Gasolina · sem. 14 dic: «Gasolina» (ID 6) · $30.000 de $50.000") and "río" not in r.text,
+                "en el grupo no salen los del paseo")
+        r = await responde(r, "Unirla", "Seguir")
+        revisar(r.text == "❓ 3 · Mercado · sem. 14 dic · $120.000\nNo encontré un gasto parecido.", "ni en la pregunta de la semana, que quedó sin compras")
+        r = await responde(r, "No lo haré")
+        revisar(r.text == "❓ 1 · Paseo al río: mi pa…(gasolina + comida) · 19 dic · $300.000\nSe parecen 2 gastos: ID 4 y 5.",
+                "y salen en la pregunta del paseo")
+        await elige(r, "Ya lo pagué")
+        revisar([texto for fila in botones(r) for texto in fila][:2] == ["▫️ Gasolina río · 18 dic · $80.000", "▫️ Almuerzo en el río · 19 dic · $45.000"],
+                "«Ya lo pagué» los trae de primeros")
+
+
+async def prueba_vuelve_a_la_semana():
+    """Si lo que sacó un gasto de su semana deja de estar pendiente, ese gasto vuelve a ella. Lo que no puede pasar es que quede
+    por fuera sin que nadie pregunte."""
+    async def abre(como=None):
+        """Dos gastos de la misma semana. El almuerzo comparte una palabra con el regalo, que está como diga 'como'."""
+        base_nueva()
+        reloj_de_la_base(el(30))
+        db.guardar_plan(ADMIN, [cosa("Mercado (semana)", 120000, el(21), "comida"), cosa("Regalo mamá", 100000, el(24), "regalos")], [])
+        for monto, d, descripcion in ((60000, 21, "Mercado"), (55000, 23, "Almuerzo con mi mamá")):
+            compra(monto, el(d), categoria="comida", descripcion=descripcion)
+        bolso = compra(90000, el(24), categoria="regalos", descripcion="Regalo mamá")
+        if como in ("completo", "abierto"):
+            db.unir(ADMIN, bolso, 2)
+        cierra("Regalo mamá", cierre=como)
+        return await al_dia()
+    los_dos = "1 · Mercado · sem. 21 dic: 2 compras (ID 4 y 5) · $115.000 de $120.000"
+    with dia(2026, 12, 30):
+        for como, dice_ in (("completo", "ya comprado y unido"), ("descartado", "en «No lo haré»")):
+            revisar((await abre(como)).text.endswith(f"\n{los_dos}"), f"con el regalo {dice_}, el almuerzo es de la semana")
+
+        r = await abre("abierto")
+        sin_el = "Almuerzo" not in r.text and "«Mercado» (ID 4)" in r.text
+        r = await responde(r, "Unirla", "Seguir")
+        revisar(sin_el and r.text == "❓ 2 · Regalo mamá · 24 dic\nVan $90.000 de $100.000.\nSe parece «Almuerzo con mi mamá» (ID 5), que costó $55.000.",
+                "si al regalo le faltan compras, el almuerzo sale en su pregunta")
+
+        # El regalo se resuelve en la mitad, cuando su semana ya se unió
+        for contesta in (("Ya lo pagué", "Regalo mamá", "Unirlo", "Ya está completo"), ("No lo haré",)):
+            r = await responde(await abre(), "Unirla", "Seguir")
+            pregunta = r.text == "❓ 2 · Regalo mamá · 24 dic · $100.000\nSe parecen 2 gastos: ID 5 y 6."
+            r = await responde(r, *contesta)
+            revisar(pregunta and r.text == "🔗 Encontré pareja para 1 cosa de tu plan:\n1 · Mercado · sem. 21 dic: «Almuerzo con mi mamá» (ID 5) · "
+                                           "con las de antes, $115.000 de $120.000", f"al contestar «{contesta[-1]}» en el regalo, el almuerzo sale para su semana")
+            ultimo = await responde(r, "Unirla")
+            revisar(unidos()[5] == 1 and ultimo is None and "No queda nada por revisar." in r.text, "y se une con un toque")
+        r = await responde(await abre(), "Unirla", "Seguir")
+        await elige(r, "Después")
+        revisar(r.text == "🔗 Eso era todo por ahora. Queda 1 para después.", "si lo dejas para después, no vuelve a preguntar")
 
 
 async def prueba_gastos_sueltos():
@@ -4236,6 +4422,21 @@ async def prueba_iba_en_otra():
             db.unir(ADMIN, 38, 11)
             db.cerrar(ADMIN, 38, 11, "completo")
 
+    # Si se pagaron con dos gastos y se borra uno, la primera queda a medias. La segunda no: vuelve a estar pendiente
+    base_nueva()
+    reloj_de_la_base(el(30))
+    db.guardar_plan(ADMIN, [cosa(f"Regalo {quien}", 60000, el(21), "regalos") for quien in ("abuelo", "abuela")], [])
+    compra(50000, el(22), categoria="regalos", descripcion="Bufanda")
+    saco = compra(70000, el(23), categoria="regalos", descripcion="Saco")
+    with dia(2026, 12, 30):
+        segunda = await responde(await al_dia(), "Ya lo pagué", "Bufanda", "Saco", "Unir los 2")
+        await responde(segunda, "Ya lo pagué", "Iba en otra compra", "Saco")
+        con_los_dos = await comando(bot.ver_plan, "")
+        db.borrar_movimiento(ADMIN, saco)
+        revisar("2 hechos de 2" in con_los_dos and "vas justo ($120.000 − $120.000)" in con_los_dos
+                and "\n\nEn curso: $50.000 de $60.000\n\n2 pendientes · $70.000\n" in await comando(bot.ver_plan, ""),
+                "si se borra uno de los dos gastos, /plan deja en curso solo la primera")
+
     # Si no hay ninguna, o si cambió mientras decidía
     historia()
     with dia(2026, 12, 30):
@@ -4377,7 +4578,8 @@ async def prueba_deshacer_una():
         db.cerrar(ADMIN, otro, 15, "abierto")
         await elige(r, "Deshacer")
         revisar(42 not in unidos() and unidos()[otro] == 15 and en_plan("Droguería")["cierre"] == "abierto"
-                and r.text == "❓ 15 · Droguería · 28 dic\nVan $5.000 de $60.000.", "si después le uniste otra y faltan compras, suelta solo la de ese mensaje")
+                and r.text == "❓ 15 · Droguería · 28 dic\nVan $5.000 de $60.000.\nSe parece «Droguería» (ID 42), que costó $22.000.",
+                "si después le uniste otra y faltan compras, suelta solo la de ese mensaje")
         db.borrar_movimiento(ADMIN, otro)
         cierra("Droguería", cierre=None)
         r = enviado(*bot.ver_pregunta(ADMIN, en_plan("Droguería")))
@@ -4768,6 +4970,861 @@ async def prueba_grupos_grandes():
     revisar(bien >= 38 and juntas > 150, f"en {bien} planes al azar, unir {juntas} cosas y deshacer deja la base igual")
 
 
+# ---- /tarjeta: la factura de cada mes. Los días, los montos y las tasas son inventados
+
+def mi_tarjeta(corte=20, pago=10, desde="2026-12-05", uid=ADMIN):
+    """Los días de la tarjeta de alguien, y desde cuándo se suman sus compras."""
+    db.fijar_tarjeta(uid, corte, pago, desde)
+    db.fijar_tarjeta_desde(uid, desde)
+
+
+def a_credito(monto, fecha, cuotas=1, plan_id=None, uid=ADMIN, sin_interes=False, descripcion="Compra"):
+    """Registra una compra con crédito. Con cuotas=None es de las que falta confirmar."""
+    mov = compra(monto, fecha, plan_id, uid, "tarjeta", descripcion=descripcion)
+    if cuotas:
+        db.fijar_cuotas(uid, mov, cuotas, sin_interes)
+    return mov
+
+
+def suman(*columnas, uid=ADMIN):
+    """Esas columnas de cada factura, como las lee el dashboard: {'2027-01-10': (350000, 326235), ...}."""
+    return {f["fecha_pago"]: tuple(f[c] for c in columnas) for f in vista("v_tarjeta", uid, "fecha_pago").values()}
+
+
+def ejemplo_de_tarjeta():
+    """El ejemplo del documento. Corta el 20, se paga el 10 y hoy es 30 de diciembre."""
+    base_nueva()
+    db.guardar_plan(ADMIN, [
+        cosa("Regalo abuelo", 60000, el(24), "regalos", "tarjeta"), cosa("Regalo abuela", 60000, el(24), "regalos", "tarjeta"),
+        cosa("Mercado (semana)", 120000, el(28), "comida", "tarjeta"), cosa("Droguería", 60000, el(28), "salud", "tarjeta"),
+        cosa("Cine", 40000, el(29), "salidas", "tarjeta"), cosa("Transporte (semana)", 45000, el(4, 1), "uber"),
+        cosa("Zapatos", 200000, el(15, 1), "compras", "tarjeta"), cosa("Libros", 90000, el(16, 1), "compras", "efectivo"),
+        *(cosa("Mercado (semana)", 120000, el(d, 1), "comida", "tarjeta") for d in (4, 11, 18))], [])
+    mi_tarjeta()
+    db.fijar_tasa(ADMIN, "2026-12", 28)
+    a_credito(500000, el(4), descripcion="Maleta")  # antes del día en que empieza a sumar
+    a_credito(300000, el(12), 3, descripcion="Chaqueta")
+    a_credito(150000, el(8), descripcion="Mercado")
+    a_credito(70000, el(20), descripcion="Cena")
+    abuelo = en_plan("Regalo abuelo")["id"]
+    a_credito(110000, el(23), plan_id=abuelo, descripcion="Regalos")  # cubrió dos cosas del plan
+    cierra("Regalo abuela", va_con=abuelo)
+    a_credito(87000, el(29), None, en_plan("Mercado (semana)", el(28))["id"], descripcion="Mercado")
+    a_credito(15000, el(28), None, en_plan("Droguería")["id"], descripcion="Pastillas")  # falta lo demás
+    cierra("Cine", cierre="descartado")
+    compra(9000, el(22), categoria="uber", descripcion="Taxi")
+    compra(8000, el(26), categoria="salidas", descripcion="Helado")
+    db.fijar_saldo(ADMIN, "2027-01", 350000)
+    db.fijar_saldo(ADMIN, "2027-02", 180000)
+    reloj_de_la_base("2026-12-30")
+
+
+async def prueba_dias_de_la_tarjeta():
+    """En qué factura cae cada compra. Las fechas están calculadas a mano."""
+    base_nueva()
+    casos = {
+        "el día del corte va en la que se paga el mes siguiente, y el otro día, un mes después": [
+            (18, 8, "2026-12-18", "2026-11-19", "2026-12-18", "2027-01-08"), (18, 8, "2026-12-19", "2026-12-19", "2027-01-18", "2027-02-08"),
+            (20, 10, "2026-12-31", "2026-12-21", "2027-01-20", "2027-02-10")],
+        "con corte 5 y pago 25 se paga el mismo mes del corte": [
+            (5, 25, "2027-01-05", "2026-12-06", "2027-01-05", "2027-01-25"), (5, 25, "2027-01-06", "2027-01-06", "2027-02-05", "2027-02-25")],
+        "cortes 29, 30 y 31 en febrero: si el mes no tiene ese día, vale el último": [
+            (29, 15, "2027-02-28", "2027-01-30", "2027-02-28", "2027-03-15"), (30, 15, "2027-02-28", "2027-01-31", "2027-02-28", "2027-03-15"),
+            (31, 15, "2027-02-28", "2027-02-01", "2027-02-28", "2027-03-15"), (31, 15, "2027-03-01", "2027-03-01", "2027-03-31", "2027-04-15"),
+            (30, 15, "2027-03-31", "2027-03-31", "2027-04-30", "2027-05-15")],
+        "en un año bisiesto, el 29 de febrero sí existe": [
+            (30, 15, "2028-02-29", "2028-01-31", "2028-02-29", "2028-03-15"), (28, 15, "2028-02-29", "2028-02-29", "2028-03-28", "2028-04-15")],
+        "un pago el 30 o el 31 también se corre, y puede ser el mismo día del corte": [
+            (15, 31, "2027-02-10", "2027-01-16", "2027-02-15", "2027-02-28"), (31, 30, "2027-01-31", "2027-01-01", "2027-01-31", "2027-02-28"),
+            (15, 15, "2027-01-15", "2026-12-16", "2027-01-15", "2027-02-15")]}
+    for que, filas in casos.items():
+        bien = []
+        for corte, pago, cuando, *debe in filas:
+            mi_tarjeta(corte, pago, "2026-12-01")
+            mov = a_credito(1000, f"{cuando} 23:59:59")
+            dicen = [*db.facturas(ADMIN), db.factura(ADMIN, dia=cuando), db.factura(ADMIN, mes=debe[2][:7])]
+            bien.append([([f["corte_desde"], f["corte_hasta"], f["fecha_pago"]], f["compras"]) for f in dicen] == [(debe, 1000)] * 3)
+            db.borrar_movimiento(ADMIN, mov)
+        revisar(all(bien), que)
+
+    mi_tarjeta(20, 10, "2026-12-01")
+    mi_tarjeta(5, 25, "2026-12-10", ANA)
+    for uid in (ADMIN, ANA, LAURA):
+        for cuando in ("2026-12-09", "2026-12-10", "2026-12-28"):
+            a_credito(1000, cuando, uid=uid)
+    revisar([suman("compras", uid=uid) for uid in (ADMIN, ANA)]
+            == [{"2027-01-10": (2000,), "2027-02-10": (1000,)}, {"2027-01-25": (2000,)}], "cada quien tiene sus días y su primer día de compras")
+    with db.conectar() as con:
+        con.execute("INSERT INTO usuarios (telegram_id, nombre, corte_tarjeta) VALUES (?, 'Laura', 20)", (LAURA,))
+    revisar(db.facturas(LAURA) == [] and db.factura(LAURA, dia="2026-12-28") is None, "quien no ha dicho los dos días no tiene facturas")
+
+
+async def prueba_factura_de_cada_quien():
+    """Dos personas con todo igual, menos los montos: la factura de cada una solo trae lo suyo."""
+    base_nueva()
+    for veces, uid in ((1, ADMIN), (3, ANA)):
+        mi_tarjeta(uid=uid)
+        db.fijar_saldo(uid, "2027-01", 1000 * veces)
+        db.guardar_plan(uid, [cosa("Zapatos", 20000 * veces, el(28), "compras", "tarjeta"), cosa("Botas", 100000 / 3 * veces, el(28), "compras", "tarjeta")], [])
+        a_credito(300000 * veces, el(12), 3, uid=uid)
+        db.fijar_tasa(uid, "2026-12", 28)
+    db.fijar_tasa(ANA, "2026-11", 90)
+    reloj_de_la_base("2026-12-28")
+    columnas = ("tu_saldo", "compras", "cuotas_anteriores", "pendientes_plan", "intereses", "total_estimado")
+    revisar(suman(*columnas) == {"2027-01-10": (1000, 106235, 0, 0, 6235, 107235), "2027-02-10": (None, 0, 104157, 53333, 4157, 157490),
+                                 "2027-03-10": (None, 0, 102078, 0, 2078, 102078)}, "la de una persona")
+    revisar(suman(*columnas, uid=ANA) == {"2027-01-10": (3000, 318706, 0, 0, 18706, 321706), "2027-02-10": (None, 0, 312471, 160000, 12471, 472471),
+                                          "2027-03-10": (None, 0, 306235, 0, 6235, 306235)},
+            "y la de la otra. Van en pesos enteros: el total siempre da lo mismo que sumar lo que se ve")
+    antes = todo_lo_de(ADMIN), db.usuario(ADMIN)
+    db.fijar_tarjeta(ANA, 5, 25, "2026-12-28")
+    db.fijar_tarjeta_desde(ANA, "2026-12-28")
+    db.fijar_saldo(ANA, "2027-01", 7)
+    revisar((todo_lo_de(ADMIN), db.usuario(ADMIN)) == antes and db.usuario(ANA)["tarjeta_desde"] == "2026-12-28"
+            and [f["corte_hasta"] for f in (db.factura(ADMIN, "2027-01"), db.factura(ANA, "2027-01"))] == ["2026-12-20", "2027-01-05"],
+            "cambiar los días o el saldo de una no toca los de la otra")
+
+
+async def prueba_vistas_rapidas():
+    """Con el doble de datos, leer una vista cuesta el doble y no el cuádruple: con años de gastos, eso es esperar en la Pi.
+    Se cuentan los pasos que da SQLite, y no los segundos, para que no dependa de la máquina."""
+    def pasos(leer, cosas):
+        base_nueva()
+        mi_tarjeta()
+        db.guardar_plan(ADMIN, [cosa(f"Cosa {n}", 1000, el(28), "comida", "tarjeta") for n in range(cosas)], [])
+        with db.conectar() as con:  # la mitad queda comprada y la otra mitad, a medias
+            con.execute("""INSERT INTO transacciones (fecha, tipo, subtipo, monto, usuario_id, plan_id, medio_pago, cuotas)
+                           SELECT '2026-12-28', 'gasto', 'comida', CASE id % 2 WHEN 0 THEN 1000 ELSE 10 END, usuario_id, id, 'tarjeta', 1 FROM plan""")
+            cuenta = [0]
+            con.set_progress_handler(lambda: cuenta.__setitem__(0, cuenta[0] + 1), 100)
+            con.execute(f"SELECT * FROM {leer} WHERE usuario_id = ?", (ADMIN,)).fetchall()
+            con.set_progress_handler(None, 0)
+        return cuenta[0]
+    veces = {leer: pasos(leer, 400) / pasos(leer, 200) for leer in ("plan_detalle", "v_plan", "v_plan_mes", "v_tarjeta", "v_movimientos")}
+    revisar(all(1.5 < v < 2.5 for v in veces.values()), f"ninguna vista se vuelve lenta con los años: {veces}")
+
+
+async def prueba_ejemplo_de_tarjeta():
+    """/tarjeta con el ejemplo del documento, y lo que lee el dashboard."""
+    ejemplo_de_tarjeta()
+    enero = {"usuario_id": ADMIN, "fecha_pago": "2027-01-10", "corte_desde": "2026-11-21", "corte_hasta": "2026-12-20", "saldo_previo": 350000,
+             "compras": 326235, "pendientes_plan": 0, "total_estimado": 676235, "intereses": 6235, "tu_saldo": 350000, "cuotas_anteriores": 0}
+    febrero = {"usuario_id": ADMIN, "fecha_pago": "2027-02-10", "corte_desde": "2026-12-21", "corte_hasta": "2027-01-20", "saldo_previo": 284157,
+               "compras": 212000, "pendientes_plan": 638000, "total_estimado": 1134157, "intereses": 4157, "tu_saldo": 180000,
+               "cuotas_anteriores": 104157}
+    marzo = {"usuario_id": ADMIN, "fecha_pago": "2027-03-10", "corte_desde": "2027-01-21", "corte_hasta": "2027-02-20", "saldo_previo": 102078,
+             "compras": 0, "pendientes_plan": 0, "total_estimado": 102078, "intereses": 2078, "tu_saldo": None, "cuotas_anteriores": 102078}
+    revisar(db.facturas(ADMIN) == [enero, febrero, marzo], "v_tarjeta trae una fila por factura, con las cuentas del documento")
+    revisar(list(db.facturas(ADMIN)[0]) == ["usuario_id", "fecha_pago", "corte_desde", "corte_hasta", "saldo_previo", "compras", "pendientes_plan",
+                                            "total_estimado", "intereses", "tu_saldo", "cuotas_anteriores"],
+            "y las columnas que espera el dashboard, con las dos nuevas al final")
+    vacia = dict.fromkeys(enero, 0) | {"usuario_id": ADMIN, "fecha_pago": "2027-07-10", "corte_desde": "2027-05-21", "corte_hasta": "2027-06-20",
+                                       "tu_saldo": None}
+    revisar(db.factura(ADMIN, "2027-07") | {"usuario_id": ADMIN} == vacia, "una que todavía no tiene nada trae lo mismo, en ceros")
+    with dia(2026, 12, 30):
+        r = await orden_a(bot.ver_tarjeta)
+        revisar(r.text == """💳 <b>Se paga el 10 de enero</b> · ya cerró
+Tu saldo: $350.000
+Compras: $326.235
+<b>Total: $676.235</b> · de eso, $6.235 son intereses
+
+💳 <b>Se paga el 10 de febrero</b> · compras del 21 dic al 20 ene
+Tu saldo: $180.000
+Cuotas de compras anteriores: $104.157
+Compras: $212.000
+Pendientes del plan: $638.000
+<b>Total: $1.134.157</b> · de eso, $4.157 son intereses
+
+⚠️ Sin medio de pago, así que no suman: 2 gastos y 1 cosa del plan ($62.000).
+2 compras sin confirmar cuotas cuentan como 1.
+⏰ 1 cosa del plan con crédito ya pasó y sigue pendiente. Si ya la compraste, puede estar contada dos veces.
+
+Otras facturas:""", "/tarjeta dice lo mismo, en dos facturas: la que ya cerró y la de lo que compras hoy")
+        revisar(botones(r) == [{"10 de marzo": "tarjeta:2027-03"}, {"Completarlos (5)": "completar:"}, {"🔗 Ponerse al día": "aldia"}],
+                "las demás salen en botones, y también lo que falta")
+        marzo_, enero_ = [await responde(r, "10 de marzo"), await orden_a(bot.ver_tarjeta, "1")]
+        revisar(marzo_.text == "💳 <b>Se paga el 10 de marzo</b> · compras del 21 ene al 20 feb\nCuotas de compras anteriores: $102.078\n"
+                               "<b>Total: $102.078</b> · de eso, $2.078 son intereses\n\nOtras facturas:"
+                and botones(marzo_) == [{"10 de enero": "tarjeta:2027-01", "10 de febrero": "tarjeta:2027-02"}],
+                "cada botón muestra la suya en un mensaje nuevo, con las demás abajo")
+        revisar(enero_.text.split("\n\n")[0] == r.text.split("\n\n")[0] and len(enero_.text.split("\n\n")) == 2,
+                "/tarjeta 1 muestra solo la de enero, sin los avisos de la otra")
+
+
+async def prueba_atrasado_en_la_factura():
+    """Lo que ya pasó y sigue pendiente se suma en la factura abierta, menos las semanas que ya terminaron."""
+    ejemplo_de_tarjeta()
+    por_dia = {}
+    for hoy in ("2026-12-30", "2027-01-03", "2027-01-04", "2027-01-20", "2027-01-21", "2027-01-24", "2027-01-25"):
+        reloj_de_la_base(hoy)
+        por_dia[hoy] = {fecha: pendiente for fecha, (pendiente,) in suman("pendientes_plan").items() if pendiente}
+    revisar(por_dia["2027-01-20"] == {"2027-02-10": 365000} and por_dia["2027-01-21"] == {"2027-03-10": 365000},
+            "después del corte pasan a la de marzo la droguería, los zapatos y el mercado del 18, que todavía va: $365.000")
+    revisar(por_dia["2027-01-03"] == {"2027-02-10": 638000} and por_dia["2027-01-04"] == {"2027-02-10": 605000},
+            "la semana del 28 suma lo que le falta hasta su último día. Al otro, nada: lo que no compraste ya no va")
+    revisar(por_dia["2027-01-24"] == {"2027-03-10": 365000} and por_dia["2027-01-25"] == {"2027-03-10": 245000},
+            "y una semana sin ninguna compra, igual: cuando terminan sus 7 días no suma en ninguna factura")
+    filas = vista("v_plan", clave="id")
+    revisar({f["concepto"]: f["se_paga_el"] for f in filas.values() if f["fecha"] < "2027-01-04" and not f["hecho"]} == {"Droguería": "2027-03-10"}
+            and [f["se_paga_el"] for f in filas.values() if f["concepto"] == "Mercado (semana)"] == ["2027-02-10", None, None, None],
+            "v_plan dice en cuál se paga cada cosa. Las semanas que terminaron sin compras, en ninguna")
+    with dia(2027, 1, 25):
+        r = await orden_a(bot.ver_tarjeta)
+        revisar("⏰ 5 cosas del plan con crédito ya pasaron y siguen pendientes. Las que ya compraste pueden estar contadas dos veces." in r.text,
+                "esas semanas solo cuentan en el aviso de atrasadas")
+        revisar("⏰" not in (await orden_a(bot.ver_tarjeta, "2")).text and "⏰" in (await orden_a(bot.ver_tarjeta, "3")).text,
+                "el aviso sale donde se suman: en la factura abierta")
+        nuevo = await responde(r, "Ponerse al día")
+        revisar(nuevo is not None and "Mercado" in nuevo.text, "y el botón lleva a revisarlas")
+
+
+async def prueba_cuotas_en_la_factura():
+    """Cómo se reparte cada compra."""
+    base_nueva()
+    reloj_de_la_base("2026-12-30")
+    mi_tarjeta()
+    db.fijar_tasa(ADMIN, "2026-12", 28)
+    mov = a_credito(300000, el(12), 3)
+    reparte = {"2027-01-10": (106235, 0, 6235), "2027-02-10": (0, 104157, 4157), "2027-03-10": (0, 102078, 2078)}
+    revisar(suman("compras", "cuotas_anteriores", "intereses") == reparte, "$300.000 a 3 cuotas al 28 % van en tres facturas: la primera, en «compras»")
+    db.fijar_tasa(ADMIN, "2027-01", 50)
+    revisar(suman("compras", "cuotas_anteriores", "intereses") == reparte, "aunque la tasa cambie después: vale la del mes de la compra")
+    db.fijar_cuotas(ADMIN, mov, 3, True)
+    revisar(suman("compras", "cuotas_anteriores", "intereses") == {"2027-01-10": (100000, 0, 0), "2027-02-10": (0, 100000, 0), "2027-03-10": (0, 100000, 0)},
+            "si es una promoción, no tiene intereses")
+    db.fijar_cuotas(ADMIN, mov, 1, False)
+    revisar(suman("compras", "intereses") == {"2027-01-10": (300000, 0)}, "a 1 cuota tampoco")
+    db.borrar_movimiento(ADMIN, mov)
+    revisar(db.facturas(ADMIN) == [], "si la borras, sale de todas")
+
+    mov = a_credito(1234567, el(20), ia_gemini.CUOTAS_MAXIMAS)
+    debe = [round(valor) for valor in bot.valor_cuotas(1234567, ia_gemini.CUOTAS_MAXIMAS, db.tasa(ADMIN, "2026-12")["tasa_mes"])]
+    dice_ = [compras + anteriores for compras, anteriores in suman("compras", "cuotas_anteriores").values()]
+    revisar(len(debe) == 60 and dice_ == debe, "una compra a las cuotas más largas que recibe el bot llega completa, y cada cuota es la que él te dijo")
+    db.borrar_movimiento(ADMIN, mov)
+
+    a_credito(50000, el(6), None)
+    for medio in ("debito", "efectivo", None):
+        compra(1000, el(6), medio=medio)
+    db.agregar_movimiento(ADMIN, "2026-12-06", "ingreso", "salario", 900000, "Quincena", "tarjeta")
+    revisar(suman("compras") == {"2027-01-10": (50000,)}, "sin confirmar las cuotas cuenta como 1. Lo de otro medio y los ingresos no suman")
+
+    base_nueva()
+    mi_tarjeta(desde="2026-10-01")
+    db.fijar_tasa(ADMIN, "2026-11", 28)
+    a_credito(300000, "2026-12-01", 3)
+    a_credito(300000, "2026-10-15", 6)
+    revisar(suman("intereses") == {"2026-11-10": (0,), "2026-12-10": (0,), "2027-01-10": (6235,), "2027-02-10": (4157,), "2027-03-10": (2078,),
+                                   "2027-04-10": (0,)}, "si ese mes no tiene tasa usa la última anterior. Una que llegó después no sirve")
+
+
+async def prueba_saldo_de_la_tarjeta():
+    """Lo que llega en la factura y no está en el bot. El 0 también es una respuesta."""
+    base_nueva()
+    reloj_de_la_base("2026-12-30")
+
+    def pide(mes, sumas="", ya_cerro=False):
+        """Así pide el saldo que falta. Entre una cosa y la otra va lo que ya tenga."""
+        return (f"Tu saldo: sin escribir{sumas}\n✏️ <code>/tarjeta saldo 350000 {mes}</code> – lo que llega en ella y no está aquí\n"
+                f"<code>/tarjeta saldo 0 {mes}</code> – si no trae nada más" + (", o ya la pagaste" if ya_cerro else ""))
+    with dia(2026, 12, 30):
+        await comando(bot.ver_tarjeta, "corte 20 pago 10")
+        r = await comando(bot.ver_tarjeta)
+        revisar(r == "💳 <b>Se paga el 10 de enero</b> · ya cerró\n" + pide(1, ya_cerro=True)
+                + "\n\n💳 <b>Se paga el 10 de febrero</b> · compras del 21 dic al 20 ene\nTodavía no tiene nada.",
+                "si falta el saldo de la primera factura, lo pide. En la siguiente, no")
+        revisar(db.facturas(ADMIN) == [], "una factura de la que no se sabe nada no sale en la vista: el dashboard no ve un $0")
+        db.fijar_tarjeta_desde(ADMIN, "2026-12-05")
+        mercado = a_credito(150000, el(8))
+        r = await comando(bot.ver_tarjeta)
+        revisar(pide(1, "\nCompras: $150.000\n<b>Total: $150.000</b>", ya_cerro=True) in r
+                and suman("tu_saldo", "total_estimado") == {"2027-01-10": (None, 150000)},
+                "si ya tiene compras, dice que falta escribirlo, para que el total no parezca completo")
+        revisar("sin escribir" in await comando(bot.ver_tarjeta, "1") and "sin escribir" not in await comando(bot.ver_tarjeta, "2"),
+                "también si la miras sola")
+
+        r = await comando(bot.ver_tarjeta, "saldo 0 1")
+        revisar(r.startswith("✅ Listo: la factura del 10 de enero no trae nada más.\n\n💳 <b>Se paga el 10 de enero</b> · ya cerró\nCompras: $150.000\n")
+                and "sin escribir" not in r and suman("tu_saldo") == {"2027-01-10": (0,)}, "con 0 deja de pedirlo, y la factura sigue por sus compras")
+        db.borrar_movimiento(ADMIN, mercado)
+        r = await comando(bot.ver_tarjeta)
+        revisar(r == "💳 <b>Se paga el 10 de febrero</b> · compras del 21 dic al 20 ene\n" + pide(2),
+                "si tampoco tiene compras, no la muestra. La primera ya es la de febrero, y pide el saldo de esa")
+        revisar(await comando(bot.ver_tarjeta, "1") == "💳 <b>Se paga el 10 de enero</b> · ya cerró\nNo tengo nada de esa factura.", "y si la buscas, lo dice")
+
+        r = await comando(bot.ver_tarjeta, "saldo 350.000 1")
+        revisar(r.startswith("✅ Listo: la factura del 10 de enero trae $350.000 que no están aquí.\n\n💳 <b>Se paga el 10 de enero</b> · ya cerró\n"
+                             "Tu saldo: $350.000\n<b>Total: $350.000</b>\n\n💳 <b>Se paga el 10 de febrero") and suman("saldo_previo") == {"2027-01-10": (350000,)},
+                "lo puedes cambiar: vale el último, y la respuesta trae el resumen otra vez")
+        r = await comando(bot.ver_tarjeta, "saldo 80mil 2")
+        revisar(all(f"💳 <b>Se paga el 10 de {mes}</b>" in r for mes in ("enero", "febrero")), "también si el saldo es de la segunda")
+        r = await comando(bot.ver_tarjeta, "SALDO 90000 5")
+        revisar(suman("tu_saldo") == {"2027-01-10": (350000,), "2027-02-10": (80000,), "2027-05-10": (90000,)}
+                and "\n\n💳 <b>Se paga el 10 de mayo</b> · compras del 21 mar al 20 abr\nTu saldo: $90.000\n" in r and "10 de enero</b>" not in r,
+                "hay un saldo por factura. Si es de una que no sale en el resumen, te muestra esa")
+
+        antes = todo_lo_de(ADMIN)
+        r = await comando(bot.ver_tarjeta, "saldo 70000 12")
+        revisar(r == "⚠️ La factura de diciembre de 2026 ya se pagó. Si hablas de otra, escribe también el año: <code>/tarjeta saldo 70000 12 2027</code>"
+                and todo_lo_de(ADMIN) == antes, "si la de ese mes ya se pagó, no adivina de cuál hablas")
+        for mal in ("saldo", "saldo 350000", "saldo mucho 1", "saldo -5 1", "saldo 350000 13", "saldo 350000 1 27 5", "saldo 1 350000"):
+            r = await comando(bot.ver_tarjeta, mal)
+            revisar(r == "⚠️ Escribe el monto y el mes en que se paga: <code>/tarjeta saldo 350000 1</code>" and todo_lo_de(ADMIN) == antes,
+                    f"«{mal}» no guarda nada y muestra cómo se escribe")
+        r = await comando(bot.ver_tarjeta, "saldo 70000 12 2026")
+        revisar("Se pagó el 10 de diciembre</b> · compras del 21 oct al 20 nov\nTu saldo: $70.000" in r, "con el año sí, aunque ya la hayas pagado")
+    reloj_de_la_base("2027-01-11")
+    with dia(2027, 1, 10):
+        r = await comando(bot.ver_tarjeta, "saldo 60000 1")
+        revisar("Se paga el 10 de enero</b> · ya cerró\nTu saldo: $60.000" in r and "Se paga el 10 de febrero" in r,
+                "el día del pago todavía sale, y le puedes escribir el saldo")
+        revisar("10 de enero" in str(botones(await orden_a(bot.ver_tarjeta, "2"))), "y también en los botones")
+    with dia(2027, 1, 11):
+        r = await comando(bot.ver_tarjeta, "saldo 80000 2")
+        revisar("\n\n💳 <b>Se paga el 10 de febrero</b>" in r and "10 de enero" not in r and "sin escribir" not in r, "al otro día sigue la de febrero")
+        revisar("ya se pagó" in await comando(bot.ver_tarjeta, "saldo 60000 1"), "y la de enero ya se pagó")
+    for d, periodo in ((20, "compras del 21 dic al 20 ene"), (21, "ya cerró")):
+        with dia(2027, 1, d):
+            revisar(f"Se paga el 10 de febrero</b> · {periodo}\n" in await comando(bot.ver_tarjeta), f"el {d} de enero dice «{periodo}»: el día del corte todavía cuenta")
+    for mes, sigue in ((2, 3), (10, 11)):
+        with dia(2027, mes, 15):
+            revisar(pide(sigue) in await comando(bot.ver_tarjeta), f"y cada mes pide el de la que sigue: en el {mes}, el de la del {sigue}")
+
+
+async def prueba_desde_cuando_suma():
+    """El primer día de compras que suma la factura."""
+    base_nueva()
+    reloj_de_la_base("2026-12-30")
+    for cuando in ("2026-12-04", "2026-12-05", "2026-12-20", "2026-12-21"):
+        a_credito(1000, cuando)
+    with dia(2026, 12, 30):
+        for orden in ("", "saldo 5000 1", "desde 5/12", "3"):
+            revisar(await comando(bot.ver_tarjeta, orden)
+                    == "💳 Te digo cuánto va tu factura si me cuentas qué día corta tu tarjeta y qué día la pagas:\n"
+                       "<code>/tarjeta corte 20 pago 10</code>\nLos dos salen en el extracto.", f"sin los días de la tarjeta, «/tarjeta {orden}» explica cómo empezar")
+        antes = todo_lo_de(ADMIN), db.usuario(ADMIN)
+        for mal in ("corte 20", "corte 20 pago", "corte 0 pago 10", "corte 20 pago 0", "corte 32 pago 10", "corte 20 pago 32",
+                    "corte 20 pago cinco", "corte 20 pago 10 y 5", "pago 10 10 20"):
+            revisar(await comando(bot.ver_tarjeta, mal) == "⚠️ Escríbelo así: <code>/tarjeta corte 20 pago 10</code>"
+                    and (todo_lo_de(ADMIN), db.usuario(ADMIN)) == antes, f"«{mal}» no guarda nada")
+        r = await comando(bot.ver_tarjeta, "corte 20 pago 10")
+        revisar(r == """✅ Tu tarjeta corta el 20 y se paga el 10.
+Lo que compres hoy llega en la factura del 10 de febrero.
+
+Sumo tus compras desde el 21 de diciembre. Lo de antes lo escribes tú:
+<code>/tarjeta saldo 350000 1</code> – lo que llega en la de enero y no está aquí
+<code>/tarjeta desde 5/12</code> – para sumar desde otro día""" and suman("compras") == {"2027-02-10": (1000,)},
+                "la primera vez suma desde el día después del último corte, y lo dice")
+        r = await comando(bot.ver_tarjeta, "desde 5/12")
+        revisar(r.startswith("✅ Sumo tus compras desde el 5 de diciembre. En tus saldos va solo lo de antes.\n\n💳 <b>Se paga el 10 de enero</b>")
+                and suman("compras") == {"2027-01-10": (2000,), "2027-02-10": (1000,)}, "con «desde» lo cambias. Ese día entra; el anterior, no")
+        for mal in ("desde", "desde ayer", "desde 31/12", "desde 30/2", "desde 5 12", "desde 1/1/2027"):
+            r = await comando(bot.ver_tarjeta, mal)
+            revisar(r == "⚠️ Escribe un día que ya haya pasado, así: <code>/tarjeta desde 5/12</code>\nSi es de otro año, escríbelo también: 5/12/2025"
+                    and db.usuario(ADMIN)["tarjeta_desde"] == "2026-12-05", f"«{mal}» no cambia nada")
+        r = await comando(bot.ver_tarjeta, "PAGO 25 corte 5")
+        revisar("corta el 5 y se paga el 25" in r and "desde el 5 de diciembre" in r and db.usuario(ADMIN)["tarjeta_desde"] == "2026-12-05",
+                "si después cambian los días de la tarjeta, el de empezar a sumar sigue igual")
+        await comando(bot.ver_tarjeta, "desde 30/12")
+        revisar(db.usuario(ADMIN)["tarjeta_desde"] == "2026-12-30" and db.facturas(ADMIN) == [], "también puede ser hoy")
+        for orden, corte, pago in (("corte 31 pago 1", 31, 1), ("corte 1 pago 31", 1, 31)):
+            revisar(f"corta el {corte} y se paga el {pago}." in await comando(bot.ver_tarjeta, orden)
+                    and (db.usuario(ADMIN)["corte_tarjeta"], db.usuario(ADMIN)["pago_tarjeta"]) == (corte, pago), f"«{orden}» sirve")
+        for mal in ("13", "0", "marzo", "3 1999", "algo raro"):
+            revisar(await comando(bot.ver_tarjeta, mal) == "⚠️ Usa el número del mes en que se paga. Ejemplo: /tarjeta 3 o /tarjeta 3 2027",
+                    f"«/tarjeta {mal}» dice cómo se escribe")
+    reloj_de_la_base("2027-11-25")
+    with dia(2027, 11, 25):
+        r = await comando(bot.ver_tarjeta, "corte 20 pago 10")
+    revisar("<code>/tarjeta saldo 350000 12</code> – lo que llega en la de diciembre" in r, "el ejemplo del saldo es de la primera que falta por pagar")
+    revisar(db.usuario(ADMIN)["tarjeta_desde"] == "2026-12-30", "y no se mueve cada mes: si no, saldrían compras de la cuenta")
+
+
+async def prueba_se_paga_el():
+    """v_plan dice en qué factura se paga cada cosa del plan."""
+    base_nueva()
+    db.guardar_plan(ADMIN, [
+        cosa("Hoy", 50000, el(20), "salud", "tarjeta"), cosa("Después del corte", 50000, el(21), "salud", "tarjeta"),
+        cosa("Ya pasó", 50000, el(1), "salud", "tarjeta"), cosa("En efectivo", 50000, el(21), "salud", "efectivo"), cosa("No sé", 50000, el(21), "salud"),
+        cosa("No lo haré", 50000, el(21), "salud", "tarjeta"), cosa("Movido", 50000, el(1), "salud", "tarjeta"),
+        cosa("Comprado", 50000, el(20), "salud", "efectivo"), cosa("Con débito", 50000, el(20), "salud", "tarjeta"),
+        cosa("Regalo abuelo", 50000, el(20), "salud"), cosa("Regalo abuela", 50000, el(20), "salud"),
+        cosa("A medias", 50000, el(28), "salud", "tarjeta"), cosa("Mercado (semana)", 50000, el(14), "comida", "tarjeta"),
+        cosa("Taxi (semana)", 50000, el(13), "uber", "tarjeta")], [])
+    antes = {concepto: f["se_paga_el"] for concepto, f in vista("v_plan", clave="concepto").items()}
+    revisar(set(antes.values()) == {None}, "si no ha dicho los días de su tarjeta, no hay fecha")
+    mi_tarjeta(desde="2026-12-01")
+    reloj_de_la_base("2026-12-20")
+    cierra("No lo haré", cierre="descartado")
+    cierra("Movido", fecha_bot="2027-01-21")
+    for monto, cuando, concepto in ((20000, "2026-12-20", "Comprado"), (30000, "2027-01-21", "Comprado"), (90000, "2026-12-22", "Regalo abuelo"),
+                                    (10000, "2026-11-30", "A medias")):
+        a_credito(monto, cuando, plan_id=en_plan(concepto)["id"])
+    compra(50000, "2026-12-20", en_plan("Con débito")["id"], medio="debito")
+    cierra("Regalo abuela", va_con=en_plan("Regalo abuelo")["id"])
+    dice_ = {concepto: f["se_paga_el"] for concepto, f in vista("v_plan", clave="concepto").items()}
+    debe = {"Hoy": "2027-01-10", "Después del corte": "2027-02-10", "Movido": "2027-03-10", "A medias": "2027-02-10"}
+    revisar({c: dice_[c] for c in debe} == debe, "lo pendiente, en la factura de su fecha. Si va a medias, la de lo que falta")
+    revisar((dice_["Ya pasó"], dice_["Mercado (semana)"], dice_["Taxi (semana)"]) == ("2027-01-10", "2027-01-10", None),
+            "lo que ya pasó y la semana que va, en la de hoy. Una semana que terminó sin compras, en ninguna")
+    revisar((dice_["Comprado"], dice_["Regalo abuelo"], dice_["Regalo abuela"]) == ("2027-03-10", "2027-02-10", "2027-02-10"),
+            "lo que ya está hecho, en la de su última compra, y lo que iba en otra, en la de esa")
+    revisar([dice_[c] for c in ("En efectivo", "No sé", "No lo haré", "Con débito")] == [None] * 4,
+            "si no es con tarjeta, no se sabe con qué, no se va a hacer o se pagó con otra cosa, no hay fecha")
+    for monto, cuando in ((1000, "2026-12-20 23:59:59"), (1000, "2026-12-21 00:00:00")):
+        a_credito(50000 + monto, cuando, plan_id=en_plan("Hoy" if cuando < "2026-12-21" else "Ya pasó")["id"])
+    dice_ = {concepto: f["se_paga_el"] for concepto, f in vista("v_plan", clave="concepto").items()}
+    revisar((dice_["Hoy"], dice_["Ya pasó"]) == ("2027-01-10", "2027-02-10"), "si la compra trae la hora, tampoco importa: el día del corte cuenta completo")
+    por_pagar = collections.Counter()
+    for f in vista("v_plan", clave="concepto").values():
+        if f["se_paga_el"] and not f["hecho"]:
+            por_pagar[f["se_paga_el"]] += f["presupuesto"] - f["van"]
+    revisar(dict(por_pagar) == {fecha: pendiente for fecha, (pendiente,) in suman("pendientes_plan").items() if pendiente},
+            "y sumando lo que le falta a cada cosa da los «pendientes» de cada factura")
+
+
+async def avisa(orden=""):
+    """Los avisos de /tarjeta, sin las facturas ni los botones."""
+    r = await comando(bot.ver_tarjeta, orden)
+    return next((parte for parte in r.split("\n\n") if parte.startswith(("⚠️", "⏰", "💡"))), "")
+
+
+async def prueba_avisos_de_la_factura():
+    """Lo que falta para que la cuenta dé."""
+    base_nueva()
+    reloj_de_la_base("2026-12-30")
+    mi_tarjeta(desde="2026-11-25")
+    db.fijar_saldo(ADMIN, "2027-01", 0)
+    with dia(2026, 12, 30):
+        revisar(await avisa() == "", "si no falta nada, no avisa nada")
+        gasto = compra(8000, el(26))
+        revisar(await avisa() == "⚠️ Sin medio de pago, así que no suma: 1 gasto ($8.000).", "un gasto sin medio de pago")
+        db.fijar_medio(ADMIN, gasto, "tarjeta")
+        revisar(await avisa() == "⚠️ 1 compra sin confirmar cuotas cuenta como 1.", "con crédito, falta decir las cuotas")
+        db.fijar_cuotas(ADMIN, gasto, 1)
+        compra(7000, "2026-11-24")  # antes del día en que empieza a sumar
+        compra(6000, "2026-11-25", medio="efectivo")
+        db.agregar_movimiento(ADMIN, "2026-12-26", "ingreso", "salario", 900000, "Quincena")
+        compra(5000, el(26), uid=ANA)
+        revisar(await avisa() == "", "lo de antes, lo que ya tiene medio, los ingresos y lo de otra persona no cuentan")
+        db.guardar_plan(ADMIN, [
+            cosa("Zapatos", 200000, el(20, 1), "compras"), cosa("Droguería", 60000, el(28), "salud"), cosa("Libros", 90000, el(19, 1), "compras"),
+            cosa("Ya comprado", 5000, el(28), "salud"),
+            cosa("Tarde", 1000, el(21, 1), "compras"), cosa("Mercado (semana)", 1000, el(21), "comida"), cosa("Cine", 1000, el(29), "salidas")], [])
+        compra(15000, "2026-11-20", en_plan("Droguería")["id"], medio="efectivo")
+        db.unir(ADMIN, compra(5000, el(28), medio="debito"), en_plan("Ya comprado")["id"])
+        cierra("Cine", cierre="descartado")
+        cierra("Libros", medio_bot="debito")
+        revisar(await avisa() == "⚠️ Sin medio de pago, así que no suman: 2 cosas del plan ($245.000).",
+                "de lo pendiente del plan, lo que le falta. No cuentan lo hecho, lo del otro corte, las semanas que terminaron ni «No lo haré»")
+        revisar([await avisa(mes) for mes in ("1", "2", "3")]
+                == ["", "⚠️ Sin medio de pago, así que no suman: 2 cosas del plan ($245.000).", "⚠️ Sin medio de pago, así que no suma: 1 cosa del plan ($1.000)."],
+                "si miras una sola factura, solo lo de esa")
+
+
+async def prueba_aviso_de_la_tasa():
+    """Si una compra a cuotas no tiene la tasa de su mes, /tarjeta dice con cuál hizo la cuenta."""
+    base_nueva()
+    reloj_de_la_base("2026-12-30")
+    mi_tarjeta(desde="2026-11-01")
+    db.fijar_saldo(ADMIN, "2027-01", 0)
+    with dia(2026, 12, 30):
+        a_credito(300000, el(26), 3)
+        revisar(await avisa() == "💡 Lo que compraste a cuotas en diciembre de 2026 no suma intereses, porque me falta tu tasa: <code>/tasa 29,1</code>",
+                "si no hay ninguna, dice que faltan los intereses")
+        noviembre = a_credito(300000, "2026-11-20", 2)  # la segunda cuota llega en la de enero, la primera que se ve
+        revisar(await avisa() == "💡 Lo que compraste a cuotas entre noviembre de 2026 y diciembre de 2026 no suma intereses, porque me falta tu "
+                                 "tasa: <code>/tasa 29,1 11 2026</code>", "pide la del primer mes, que sirve también para los que siguen")
+        db.fijar_tasa(ADMIN, "2026-10", 28)
+        revisar(await avisa() == "💡 Lo que compraste a cuotas entre noviembre de 2026 y diciembre de 2026 usa la tasa de octubre de 2026 "
+                                 "(28 % E.A.). Si cambió: <code>/tasa 29,1</code>", "si es de un mes anterior, dice de cuál")
+        a_credito(300000, "2026-10-20", 6)
+        db.fijar_tarjeta_desde(ADMIN, "2026-10-01")
+        db.fijar_tasa(ADMIN, "2026-09", 27)
+        with db.conectar() as con:
+            con.execute("DELETE FROM tasas WHERE mes = '2026-10'")
+        revisar("a cuotas entre octubre de 2026 y diciembre de 2026 usa la tasa de septiembre de 2026 (27 % E.A.)" in await avisa(),
+                "si son tres meses, dice el primero y el último")
+        db.fijar_tarjeta_desde(ADMIN, "2026-11-01")
+        db.fijar_tasa(ADMIN, "2026-10", 28)
+        db.fijar_tasa(ADMIN, "2026-12", 29.1)
+        revisar(await avisa() == "💡 Lo que compraste a cuotas en noviembre de 2026 usa la tasa de octubre de 2026 (28 % E.A.). "
+                                 "Si cambió: <code>/tasa 29,1 11 2026</code>", "cada compra, con la de su mes")
+        for cuando, meses in (("2026-11-20", "1"), ("2026-11-20 23:59:59", "1"), ("2026-11-21 00:00:00", "1 2"), ("2026-11-30", "1 2")):
+            with db.conectar() as con:
+                con.execute("UPDATE transacciones SET fecha = ? WHERE id = ?", (cuando, noviembre))
+            revisar([mes for mes in ("1", "2", "3", "4") if await avisa(mes)] == meses.split(),
+                    f"a 2 cuotas, lo del {cuando} avisa en las facturas de los meses {meses}: solo mientras le queden cuotas")
+        db.fijar_cuotas(ADMIN, noviembre, 2, True)
+        revisar(await avisa() == "", "una promoción no usa la tasa")
+        db.fijar_cuotas(ADMIN, noviembre, 1)
+        revisar(await avisa() == "", "y a 1 cuota tampoco")
+
+        db.fijar_tarjeta_desde(ADMIN, "2026-01-01")
+        for mes in range(1, 10):  # un mes escribió la tasa y al otro no
+            if mes % 2:
+                db.fijar_tasa(ADMIN, f"2026-{mes:02d}", 20 + mes)
+            else:
+                a_credito(300000, f"2026-{mes:02d}-15", 36)
+        avisos_ = [linea[linea.index("cuotas ") + 7:linea.index(" (")] for linea in (await comando(bot.ver_tarjeta)).splitlines() if linea.startswith("💡")]
+        revisar(avisos_ == [f"en {mes} de 2026 usa la tasa de {antes} de 2026" for mes, antes in (("abril", "marzo"), ("junio", "mayo"), ("agosto", "julio"))],
+                "si hay muchos, avisa de los tres más recientes: el mensaje no crece sin fin")
+
+
+async def prueba_botones_de_otras_facturas():
+    """Las demás facturas salen en botones, aunque sean muchas."""
+    base_nueva()
+    reloj_de_la_base("2026-12-30")
+    mi_tarjeta()
+    with dia(2026, 12, 30):
+        for corte, pago, mes in ((20, 10, 13), (28, 5, 40)):
+            db.fijar_tarjeta(ADMIN, corte, pago, "2026-12-30")
+            db.fijar_saldo(ADMIN, "2027-02", mes)
+        for n in range(3, 13):
+            db.fijar_saldo(ADMIN, f"2027-{n:02d}", 1000)
+        for n in range(1, 10):
+            db.fijar_saldo(ADMIN, f"2028-{n:02d}", 1000)
+        db.fijar_saldo(ADMIN, "2026-12", 1000)  # la del 5 de diciembre ya se pagó
+        r = await orden_a(bot.ver_tarjeta)
+        fechas = [texto for fila in botones(r) for texto in fila]
+        revisar(len(fechas) == 12 and [len(fila) for fila in botones(r)] == [2] * 6
+                and fechas[:5] == ["5 de marzo", "5 de abril", "5 de mayo", "5 de junio", "5 de julio de 2027"],
+                "salen de a dos, máximo doce, con el año si quedan lejos y sin las que ya se pagaron")
+        revisar([bot.dia_largo(cuando) for cuando in ("2027-06-28", "2027-06-29", "2026-07-03", "2026-07-02")]
+                == ["28 de junio", "29 de junio de 2027", "3 de julio", "2 de julio de 2026"], "lejos es a más de 180 días, antes o después")
+
+
+async def prueba_botones_de_la_factura():
+    """El botón de otra factura es de quien lo toca, y no se queda cargando si algo falla."""
+    ejemplo_de_tarjeta()
+    with dia(2026, 12, 30):
+        r = await orden_a(bot.ver_tarjeta)
+        c = contexto()
+        await elige(r, "10 de marzo", ANA, c=c)
+        revisar(avisos(c)[0].startswith("💳 Te digo cuánto va tu factura si me cuentas"), "si lo toca otra persona, ve lo suyo")
+        db.cambiar_estado(ANA, "rechazado")
+        c, u = contexto(), escribe("/tarjeta", ANA)
+        await elige(r, "10 de marzo", ANA, c=c)
+        await bot.ver_tarjeta(u, c)
+        revisar(avisos(c) == [] and u.message.enviados == [], "y si no tiene acceso, nada, ni con el botón ni con el comando")
+        revisar("bot privado" in await comando(bot.ver_tarjeta, uid=LAURA), "a quien nunca ha escrito le dice que pida acceso")
+        for datos in ("tarjeta:", "tarjeta:2027", "tarjeta:2027-13", "tarjeta:x:y"):
+            c, b = contexto(), toca(datos)
+            await atiende_boton(b, c)
+            revisar(avisos(c) == [] and b.callback_query.answer.await_count == 1, f"un botón raro ({datos}) no hace nada")
+        with patch.object(db, "facturas", side_effect=sqlite3.OperationalError("database is locked")), TestLog("bot") as log:
+            b = await elige(r, "10 de marzo")
+        revisar(aviso_de(b) == ("No pude calcular esa factura. Intenta de nuevo.", True) and "No pude mostrar la factura" in log.texto
+                and "350" not in log.texto, "si la base falla, lo dice, y en el registro no quedan montos")
+
+
+async def prueba_completarlos():
+    """Lo que falta para que la factura dé, uno por uno."""
+    ejemplo_de_tarjeta()
+    ids = {g["descripcion"]: g["id"] for g in db.ultimos(ADMIN, 99)}
+    del_mercado = next(g["id"] for g in db.ultimos(ADMIN, 99) if g["descripcion"] == "Mercado" and g["fecha"] == "2026-12-29")
+    CUOTAS = [["1", "2", "3", "6"], ["12", "24", "36", "Otro"]]
+
+    def como_quedo(descripcion):
+        g = db.gasto(ADMIN, ids[descripcion])
+        return g["medio_pago"], g["cuotas"]
+
+    def ve(r):
+        return [list(fila) for fila in botones(r)]
+    with dia(2026, 12, 30):
+        resumen = await orden_a(bot.ver_tarjeta)
+        taxi = await responde(resumen, "Completarlos (5)")
+        revisar(taxi.text == f"1 de 5 · 22 dic · Taxi · $9.000 (ID {ids['Taxi']})\n¿Cómo lo pagaste?"
+                and ve(taxi) == [["💳 Crédito", "🏦 Débito", "💵 Efectivo"], ["Después"]], "empieza por el gasto más viejo, en un mensaje nuevo")
+        helado = await responde(taxi, "Efectivo")
+        revisar(taxi.text == f"22 dic · Taxi · $9.000 (ID {ids['Taxi']})\n💳 Medio de pago: Efectivo" and ve(taxi) == [["Cambiar"]]
+                and como_quedo("Taxi") == ("efectivo", None), "la respuesta se guarda y queda en ese mensaje, con «Cambiar»")
+        revisar(helado.text == f"2 de 5 · 26 dic · Helado · $8.000 (ID {ids['Helado']})\n¿Cómo lo pagaste?", "y sale el siguiente")
+        nada = await responde(helado, "Crédito")
+        revisar(nada is None and helado.text == f"2 de 5 · 26 dic · Helado · $8.000 (ID {ids['Helado']})\n💳 Crédito. ¿A cuántas cuotas?"
+                and ve(helado) == [*CUOTAS, ["Después"]], "con «Crédito» pregunta las cuotas en el mismo mensaje")
+        pastillas = await responde(helado, "3")
+        revisar(helado.text == f"26 dic · Helado · $8.000 (ID {ids['Helado']})\n💳 3 cuotas de unos $2.778\nPagarás cerca de $333 de intereses (28 % E.A.)"
+                and ve(helado) == [["Cambiar"]] and como_quedo("Helado") == ("tarjeta", 3), "y ahí sí queda contestada")
+        revisar(pastillas.text == f"3 de 5 · 28 dic · Pastillas · $15.000 (ID {ids['Pastillas']})\n💳 Crédito. ¿A cuántas cuotas?",
+                "si ya se sabía que fue con crédito, pregunta solo las cuotas")
+        antes, nada = todo_lo_de(ADMIN), await responde(pastillas, "Después")
+        revisar(nada is None and pastillas.text == f"4 de 5 · 29 dic · Mercado · $87.000 (ID {del_mercado})\n💳 Crédito. ¿A cuántas cuotas?"
+                and todo_lo_de(ADMIN) == antes, "«Después» no guarda nada, y pone el siguiente en el mismo mensaje")
+        plan = await responde(pastillas, "Otro")
+        revisar(pastillas.text == f"29 dic · Mercado · $87.000 (ID {del_mercado})\n💳 Crédito. Por ejemplo, para 10: /cuotas {del_mercado} 10\n"
+                                  f"Si es una promoción: /cuotas {del_mercado} 10 sin interes" and ve(pastillas) == [["Cambiar"]],
+                "«Otro» dice cómo escribirlas, y sigue")
+        transporte = en_plan("Transporte (semana)")["id"]
+        revisar(plan.text == f"5 de 5 · sem. 4 ene · Transporte · $45.000 ({transporte} de tu plan)\n¿Cómo lo vas a pagar?"
+                and ve(plan) == [["💳 Crédito", "🏦 Débito", "💵 Efectivo"], ["Después"]], "al final va lo del plan")
+        fin = await responde(plan, "Crédito")
+        revisar(plan.text == f"sem. 4 ene · Transporte · $45.000 ({transporte} de tu plan)\n💳 Medio de pago: Crédito" and ve(plan) == [["Cambiar"]]
+                and en_plan("Transporte (semana)")["medio_pago"] == "tarjeta", "de lo planeado pregunta solo el medio")
+        revisar(fin.text == (await orden_a(bot.ver_tarjeta)).text and "Pendientes del plan: $683.000" in fin.text
+                and "2 compras sin confirmar cuotas" in fin.text and "Sin medio" not in fin.text and "Completarlos (2)" in str(botones(fin)),
+                "cuando no hay más, sale la factura con lo que quedó sin contestar")
+
+        for toques, dice_, queda in ((["Cambiar"], "¿Cómo lo pagaste?", ("tarjeta", 3)), (["Crédito"], "💳 Crédito. ¿A cuántas cuotas?", ("tarjeta", 3)),
+                                     (["1"], "💳 Crédito, a 1 cuota: sin intereses", ("tarjeta", 1)),
+                                     (["Cambiar", "Débito"], "💳 Medio de pago: Débito", ("debito", None))):
+            nuevo = await responde(helado, *toques)
+            revisar(nuevo is None and helado.text == f"26 dic · Helado · $8.000 (ID {ids['Helado']})\n{dice_}" and como_quedo("Helado") == queda
+                    and "Después" not in str(botones(helado)), f"«{' → '.join(toques)}» corrige ese, y no repite la que sigue")
+        await responde(plan, "Cambiar", "Efectivo")
+        revisar(en_plan("Transporte (semana)")["medio_pago"] == "efectivo", "también lo del plan")
+        db.guardar_plan(ADMIN, [cosa("Transporte (semana)", 45000, el(4, 1), "uber", "debito")], [])
+        revisar(en_plan("Transporte (semana)")["medio_pago"] == "efectivo", "y si importas el Excel otra vez, manda lo que dijiste aquí")
+
+
+async def prueba_completar_solo_eso():
+    """Qué se pregunta y qué no."""
+    base_nueva()
+    reloj_de_la_base("2026-12-30")
+    mi_tarjeta()
+    db.guardar_plan(ADMIN, [cosa("Zapatos", 200000, el(15, 1), "compras", "tarjeta"), cosa("Viaje", 90000, el(15, 1), "viajes"),
+                            cosa("Regalo", 50000, el(25, 1), "regalos"), cosa("Olvidado", 70000, el(10), "salud")], [])
+    viejo, enero, sin_nombre = compra(1000, "2026-12-04"), compra(2000, "2026-12-05"), compra(3000, "2026-12-21 23:59:59", descripcion="")
+    zapatos = compra(4000, el(21), en_plan("Zapatos")["id"], descripcion="<b>Tenis</b> " + "y medias " * 20)
+    compra(30000, el(22), en_plan("Viaje")["id"], medio="efectivo")
+    compra(5000, el(22), uid=ANA)
+
+    async def recorre(boton):
+        """Todas las preguntas, tocando «Después» en cada una."""
+        r = toca(boton)
+        c = contexto()
+        await atiende_boton(r, c)
+        r, vistas = Enviado(c.bot.send_message.await_args.args[1], c.bot.send_message.await_args.kwargs), []
+        while "Después" in str(botones(r)) and len(vistas) < 20:  # con tope: un error no puede dejar la prueba dando vueltas
+            vistas.append(r.text)
+            await elige(r, "Después")
+        return vistas, r.text
+    with dia(2026, 12, 30):
+        vistas, fin = await recorre("completar:")
+        revisar(vistas == [
+            f"1 de 5 · 5 dic · Compra · $2.000 (ID {enero})\n¿Cómo lo pagaste?",
+            f"2 de 5 · 21 dic · &lt;b&gt;Tenis&lt;/b&gt; y medi…s y medias y medias · $4.000 (ID {zapatos})\n¿Cómo lo pagaste? Lo planeaste con crédito.",
+            f"3 de 5 · 21 dic · Gasto · $3.000 (ID {sin_nombre})\n¿Cómo lo pagaste?",
+            f"4 de 5 · 10 dic · Olvidado · $70.000 ({en_plan('Olvidado')['id']} de tu plan)\n¿Cómo lo vas a pagar?",
+            f"5 de 5 · 15 ene · Viaje · faltan $60.000 ({en_plan('Viaje')['id']} de tu plan)\n¿Cómo lo vas a pagar?"],
+            "recorre primero los gastos y después lo del plan, hasta el próximo corte, y recuerda con qué lo planeaste")
+        revisar(fin == await comando(bot.ver_tarjeta) and viejo not in [m["id"] for m in db.sin_completar(ADMIN, "2026-01-01", "2027-12-31")],
+                "nunca pregunta por lo de antes. Si dejas todo para después, vuelve la factura")
+        for mes, cuantas, boton in (("2027-01", 1, "Completarlo"), ("2027-02", 4, "Completarlos (4)"), ("2027-03", 1, "Completarlo")):
+            r = await orden_a(bot.ver_tarjeta, str(int(mes[5:])))
+            vistas, fin = await recorre(next(datos for fila in botones(r) for texto, datos in fila.items() if texto == boton))
+            revisar(len(vistas) == cuantas and vistas[-1].startswith(f"{cuantas} de {cuantas} ·") and fin == r.text,
+                    f"desde la factura de {bot.nombre_mes(mes)} pregunta solo por lo de esa, y vuelve a la misma")
+        r = await responde(await orden_a(bot.ver_tarjeta, "2"), "Completarlos (4)")
+        for _ in range(4):
+            r = await responde(r, "Débito")
+        revisar(r.text == (await orden_a(bot.ver_tarjeta, "2")).text and r.kw["reply_markup"] is None, "y contestándolas, igual")
+        r = await responde(await orden_a(bot.ver_tarjeta), "Completarlo")
+        fin = await responde(r, "Crédito", "1")
+        revisar(fin.kw["reply_markup"] is None and "⚠️" not in fin.text, "si ya no falta nada, no sale el botón ni el aviso")
+        c = contexto()
+        await atiende_boton(toca("completar:"), c)
+        revisar(avisos(c) == [fin.text], "y uno viejo muestra la factura")
+        letras = [len(b.callback_data) for fila in bot.pregunta_dato(ADMIN, "2027-02", "99999-99999", "gasto", {
+            **db.gasto(ADMIN, enero), "id": 10 ** 18 - 1, "medio_pago": "tarjeta"})[1].inline_keyboard for b in fila]
+        revisar(max(letras) <= bot.MAX_DATOS, "los botones caben en el límite de Telegram, aunque los números sean enormes")
+
+
+async def prueba_completar_y_algo_cambia():
+    """Dobles toques, gastos que ya no están, toques ajenos y fallas."""
+    ejemplo_de_tarjeta()
+    ids = {g["descripcion"]: g["id"] for g in db.ultimos(ADMIN, 99)}
+    with dia(2026, 12, 30):
+        taxi = await responde(await orden_a(bot.ver_tarjeta), "Completarlos (5)")
+        rapido = toca_boton(taxi, boton="💵 Efectivo")
+        helado, c = await responde(taxi, "Efectivo"), contexto()
+        await atiende_boton(rapido, c)
+        revisar(avisos(c) == [] and "Medio de pago: Efectivo" in taxi.text and helado.text.startswith("2 de 5"), "un doble toque no repite la pregunta que sigue")
+        c = contexto()
+        for datos in ("dato:::gasto:1:nada", "dato::1-5:gasto:x:efectivo", f"dato::1-5:gasto:{ids['Helado']}:0", f"dato::1-5:gasto:{ids['Helado']}:61",
+                      "dato::1-5:plan:1:3", "dato::1-5:plan:1:otro", "dato:1:2", "dato"):
+            antes, b = todo_lo_de(ADMIN), toca(datos)
+            await bot.responder_dato(b, c)
+            revisar(todo_lo_de(ADMIN) == antes and avisos(c) == [] and b.callback_query.answer.await_count == 1
+                    and b.callback_query.edit_message_text.await_count == 0, f"un botón raro ({datos}) no hace nada")
+        db.agregar_movimiento(ADMIN, el(20), "gasto", "compras", 60000, "Nevera", "tarjeta")
+        nevera = ultimo("id")[0]
+        await atiende_boton(toca(f"dato:::gasto:{nevera}:60"))
+        revisar(db.gasto(ADMIN, nevera)["cuotas"] == 60, "60 sí: son las cuotas más largas que recibe el bot")
+        antes = todo_lo_de(ADMIN)
+        b = await elige(helado, "Efectivo", ANA)
+        revisar(aviso_de(b) == ("Ya no está entre lo tuyo.", True) and todo_lo_de(ADMIN) == antes, "con el botón de otra persona no se cambia nada")
+        c = contexto()
+        await atiende_boton(toca("completar:", ANA), c)
+        revisar(avisos(c)[0].startswith("💳 Te digo cuánto va tu factura si me cuentas"), "si no ha dicho los días de su tarjeta, le explica cómo empezar")
+        db.cambiar_estado(ANA, "rechazado")
+        b, c = toca("completar:", ANA), contexto()
+        await atiende_boton(b, c)
+        await atiende_boton(toca("completar:", LAURA), c)  # nunca ha escrito
+        helado = await responde(await orden_a(bot.ver_tarjeta), "Completarlos (4)")
+        texto = helado.text
+        await elige(helado, "Efectivo", ANA, c=c)
+        revisar(avisos(c) == [] and helado.text == texto and todo_lo_de(ADMIN) == antes, "y quien no tiene acceso no recibe nada")
+
+        db.borrar_movimiento(ADMIN, ids["Helado"])
+        b = await elige(helado, "Efectivo")
+        revisar(aviso_de(b) == ("Ya no está entre lo tuyo.", True) and helado.text.startswith("1 de 3 · 28 dic · Pastillas"),
+                "si borraste ese gasto, lo dice y sigue con lo que falta")
+        pastillas = helado
+        mercado = await responde(pastillas, "1")
+        db.borrar_movimiento(ADMIN, ids["Pastillas"])
+        texto = pastillas.text
+        b = await elige(pastillas, "Cambiar")
+        revisar(aviso_de(b) == ("Ya no está entre lo tuyo.", True) and pastillas.text == texto, "y si era de los contestados, el mensaje se queda igual")
+
+        antes = todo_lo_de(ADMIN)
+        with patch.object(db, "fijar_cuotas", side_effect=sqlite3.OperationalError("database is locked")), TestLog("bot") as log:
+            b = await elige(mercado, "1")
+        revisar(aviso_de(b) == ("No pude guardarlo. Intenta de nuevo.", True) and "¿A cuántas cuotas?" in mercado.text and todo_lo_de(ADMIN) == antes
+                and "No pude guardar lo que contestó" in log.texto and "87" not in log.texto,
+                "si la base falla al guardar, lo dice, la pregunta sigue ahí, y en el registro no quedan montos")
+        with patch.object(bot, "lo_que_falta", side_effect=sqlite3.OperationalError("database is locked")):
+            with TestLog("bot") as log:
+                nuevo = await responde(mercado, "1")
+            revisar(nuevo is None and "a 1 cuota" in mercado.text and todo_lo_de(ADMIN) != antes and "No pude buscar el dato que sigue" in log.texto,
+                    "si falla buscando la que sigue, la respuesta quedó guardada")
+            b = toca("completar:")
+            with TestLog("bot") as log:
+                await atiende_boton(b)
+            revisar(aviso_de(b) == ("No pude buscar lo que falta. Intenta de nuevo.", True) and "No pude buscar lo que falta" in log.texto,
+                    "y si falla al empezar, también lo dice")
+
+        transporte = en_plan("Transporte (semana)")["id"]
+        compra(60000, el(29), transporte, medio="efectivo")
+        for cuenta, respuesta, queda in (("5-5", "debito", "1 de 1 · 22 dic · Regreso · $4.000"), ("", "cambiar", None)):
+            if queda:
+                compra(4000, el(22), descripcion="Regreso")
+            antes, b = todo_lo_de(ADMIN), toca(f"dato::{cuenta}:plan:{transporte}:{respuesta}")
+            await atiende_boton(b)
+            cambio = b.callback_query.edit_message_text.await_args
+            revisar(aviso_de(b) == ("Eso ya está hecho.", True) and todo_lo_de(ADMIN) == antes
+                    and (cambio.args[0].startswith(queda) if queda else cambio is None),
+                    "si ya compraste eso del plan, no hay nada que preguntar" + (": sigue con lo que falta" if queda else ""))
+
+
+async def prueba_intereses_del_dia_1():
+    """El resumen del día 1 dice cuántos intereses llegan en la próxima factura."""
+    ejemplo_de_tarjeta()
+
+    async def reporte(uid=ADMIN):
+        """Lo que recibe esa persona, una sola vez aunque se intente dos."""
+        c = contexto()
+        await bot.reporte_mensual(c)
+        await bot.reporte_mensual(c)
+        return [a.args[1] for a in c.bot.send_message.await_args_list if a.args[0] == uid]
+    reloj_de_la_base("2027-01-01")
+    with dia(2027, 1, 1, 8):
+        [texto] = await reporte()
+        resumen, _, linea = texto.rpartition("\n\n")
+        revisar(resumen == f"🔔 <b>Tu reporte mensual</b>\n\n{bot.reporte_mes(ADMIN, '2026-12')}"
+                and linea == "💳 En la factura del 10 de enero llegan $6.235 de intereses.", "va al final del resumen")
+        revisar(await comando(bot.probar_reporte) == texto, "/testreporte muestra lo mismo")
+    for hoy, linea in (("2027-02-01", "del 10 de febrero llegan $4.157"), ("2027-03-01", "del 10 de marzo llegan $2.078"), ("2027-04-01", "")):
+        reloj_de_la_base(hoy)
+        with dia(2027, int(hoy[5:7]), 1, 8):
+            [texto] = await reporte()
+            revisar((linea in texto) if linea else "💳" not in texto, f"el {hoy}: {linea or 'ya no llegan intereses, y no dice nada'}")
+    base_nueva()
+    a_credito(300000, el(12), 3)
+    db.fijar_tasa(ADMIN, "2026-12", 28)
+    with dia(2027, 1, 1, 8):
+        [texto] = await reporte()
+        revisar("Diciembre de 2026" in texto and "💳" not in texto, "a quien no ha dicho los días de su tarjeta, solo le llega el resumen")
+        db.fijar_tarjeta(ADMIN, 20, 10, "2027-01-01")
+        db.fijar_tarjeta_desde(ADMIN, "2026-12-01")
+        db.fijar_saldo(ADMIN, "2027-01", 0)
+        with patch.object(db, "factura", side_effect=sqlite3.OperationalError("database is locked")), TestLog("bot") as log:
+            texto = await comando(bot.probar_reporte)
+        revisar(texto == f"🔔 <b>Tu reporte mensual</b>\n\n{bot.reporte_mes(ADMIN, '2026-12')}" and "intereses" in log.texto,
+                "y si no se puede calcular la factura, el resumen llega igual")
+        db.fijar_cuotas(ADMIN, ultimo("id")[0], 1)
+        revisar("💳" not in await comando(bot.probar_reporte), "a 1 cuota no hay intereses, y no dice nada")
+
+
+def factura_aparte(gastos, plan, saldos, tasas, corte, pago, desde, hoy):
+    """Lo que debe decir v_tarjeta de una persona, hecho con otro código: sin SQL, y caminando los días de uno en uno."""
+    un_dia = datetime.timedelta(days=1)
+
+    def cae(fecha, numero):
+        """Si ese día es el del corte (o el del pago). Cuando el mes no lo tiene, es el último."""
+        return fecha.day == numero or (fecha.day < numero and (fecha + un_dia).month != fecha.month)
+
+    def sigue(fecha, numero):
+        while not cae(fecha, numero):
+            fecha += un_dia
+        return fecha
+    facturas = collections.defaultdict(lambda: {"tu_saldo": None, "cuotas_anteriores": 0, "compras": 0, "pendientes_plan": 0, "intereses": 0})
+    for g in gastos:
+        if g["medio_pago"] == "tarjeta" and g["fecha"] >= str(desde):
+            cuotas, cierra_ = g["cuotas"] or 1, sigue(datetime.date.fromisoformat(g["fecha"][:10]), corte)
+            tasa = [t for mes, t in sorted(tasas.items()) if mes <= g["fecha"][:7]][-1:] or [0]
+            valores = bot.valor_cuotas(g["monto"], cuotas, 0 if g["sin_interes"] else tasa[0])
+            for n, valor in enumerate(valores):
+                facturas[cierra_]["cuotas_anteriores" if n else "compras"] += valor
+                facturas[cierra_]["intereses"] += valor - g["monto"] / cuotas
+                cierra_ = sigue(cierra_ + un_dia, corte)
+    for p in plan:
+        fecha, van = datetime.date.fromisoformat(p["fecha"]), sum(g["monto"] for g in gastos if g["plan_id"] == p["id"])
+        termino = fecha + 6 * un_dia < hoy if p["semanal"] else False
+        if p["medio_pago"] == "tarjeta" and van <= p["presupuesto"] - 1 and not termino:
+            facturas[sigue(max(fecha, hoy), corte)]["pendientes_plan"] += p["presupuesto"] - van
+    listas, cierra_ = {}, sigue(datetime.date(2026, 6, 1), corte)
+    while cierra_ < datetime.date(2029, 1, 1):
+        se_paga = sigue(cierra_ if pago > corte and cae(cierra_, pago) else cierra_ + un_dia, pago)
+        facturas[cierra_]["tu_saldo"] = saldos.get(str(se_paga)[:7])
+        listas[str(se_paga)] = facturas[cierra_] | {"corte_hasta": str(cierra_)}
+        cierra_ = sigue(cierra_ + un_dia, corte)
+    return listas
+
+
+async def prueba_factura_aparte():
+    """v_tarjeta dice lo mismo que una cuenta hecha con otro código, con compras, planes y tarjetas al azar."""
+    base_nueva()
+    azar, casos, bien, vistos = random.Random(6), 60, 0, collections.Counter()
+    for _ in range(casos):
+        hoy = datetime.date(2027, 1, 1) + datetime.timedelta(azar.randrange(120))
+
+        def fecha(antes, despues, hoy=hoy):
+            return str(hoy + datetime.timedelta(azar.randint(-antes, despues)))
+        corte, pago = azar.choice(((20, 10), (5, 25), (31, 15), (29, 30), (azar.randint(1, 31), azar.randint(1, 31))))
+        desde, saldos = fecha(60, 0), {azar.choice(("2027-01", "2027-03", "2027-05")): azar.choice((0, 180000)) for _ in range(2)}
+        plan = [{"id": n, "usuario_id": ADMIN, "fecha": fecha(40, 40), "concepto": f"Cosa {n}", "presupuesto": azar.choice((50000.0, 120000.0)),
+                 "categoria": "comida", "semanal": azar.random() < 0.5, "medio_pago": azar.choice(("tarjeta", "tarjeta", "efectivo", None))}
+                for n in range(1, azar.randrange(2, 12))]
+        gastos = [{"id": n, "usuario_id": ADMIN, "fecha": fecha(90, 0) + azar.choice(("", " 23:59:59")), "tipo": "gasto", "subtipo": "comida",
+                   "monto": azar.choice((8000.0, 50000.0, 300000.0)), "medio_pago": azar.choice(("tarjeta", "tarjeta", "tarjeta", "debito", None)),
+                   "cuotas": azar.choice((None, 1, 1, 3, 12, 60)), "sin_interes": azar.random() < 0.2,
+                   "plan_id": azar.choice((None, plan[0]["id"], plan[-1]["id"]))} for n in range(1, azar.randrange(2, 15))]
+        tasas = {mes: 2.0 + n / 10 for n, mes in enumerate(("2026-11", "2027-01", "2027-02")) if azar.random() < 0.6}
+        with db.conectar() as con:
+            con.execute("UPDATE usuarios SET corte_tarjeta = ?, pago_tarjeta = ?, tarjeta_desde = ? WHERE telegram_id = ?", (corte, pago, desde, ADMIN))
+            filas = {"plan": plan, "transacciones": gastos, "saldos_tarjeta": [{"usuario_id": ADMIN, "mes": mes, "saldo": s} for mes, s in saldos.items()],
+                     "tasas": [{"usuario_id": ADMIN, "mes": mes, "tasa_ea": 28, "tasa_mes": tasa} for mes, tasa in tasas.items()]}
+            for tabla, suyas in filas.items():
+                con.execute(f"DELETE FROM {tabla}")
+                for f in suyas:
+                    con.execute(f"INSERT INTO {tabla} ({', '.join(f)}) VALUES ({', '.join(f':{c}' for c in f)})", f)
+        reloj_de_la_base(hoy)
+        debe, dice_, igual = factura_aparte(gastos, plan, saldos, tasas, corte, pago, desde, hoy), vista("v_tarjeta", clave="fecha_pago"), True
+        for se_paga, f in debe.items():
+            suya, partes = dice_.pop(se_paga, None), [f["tu_saldo"] or 0, *(f[c] for c in ("cuotas_anteriores", "compras", "pendientes_plan"))]
+            if suya is None:
+                igual = igual and sum(partes) == 0
+                continue
+            igual = (igual and all(abs((suya[c] or 0) - (f[c] or 0)) < 0.51 for c in f if c != "corte_hasta") and suya["corte_hasta"] == f["corte_hasta"]
+                     and (suya["tu_saldo"] is None) == (f["tu_saldo"] is None) and sum(partes) > 0
+                     and suya["total_estimado"] == (suya["tu_saldo"] or 0) + suya["cuotas_anteriores"] + suya["compras"] + suya["pendientes_plan"])
+            vistos.update(c for c in f if f[c])
+        bien += igual and all(se_paga > "2029" for se_paga in dice_)
+    revisar(bien == casos, f"en {casos} casos al azar, las facturas dan lo mismo que la cuenta aparte ({bien})")
+    revisar(len(vistos) == 6 and min(vistos.values()) > 20, f"y hubo de todo (lo que menos salió, en {min(vistos.values())} facturas)")
+
+
 # ---- /dashboard: el dashboard es otro proyecto, y busca los códigos en la vista v_cuentas
 
 def en_el_dashboard():
@@ -4816,8 +5873,8 @@ async def prueba_dashboard():
             == (ANA, "Ana", "9eb28d78bf031f585fa27cc8a86d417e050cf8a09c933feb73bbfdc756568561"),
             "en v_cuentas queda su SHA-256, en hexadecimal")
 
-    def reloj():  # en UTC
-        return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+    def reloj():  # en UTC. No es time.gmtime(): va hasta 10 milésimas atrás del de SQLite, y al cambiar el segundo no coinciden
+        return datetime.datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
 
     def pasan(segundos):
         """Como si el administrador hubiera pedido su código hace ese tiempo más."""
@@ -5474,11 +6531,11 @@ async def prueba_arranque():
     comandos = [h for h in manejadores if isinstance(h, CommandHandler)]
     revisar("callback_query" in capturado["kwargs"]["allowed_updates"], "le pide a Telegram también los toques de los botones")
     revisar(sorted(h.pattern.pattern for h in manejadores if isinstance(h, CallbackQueryHandler))
-            == ["^(com|fal):", "^acceso:", "^aldia$", "^cierre:", "^cuotas:", "^des:", "^gasto:", "^grupo:", "^medio:", "^otros:",
-                "^plan:", "^rev:", "^tasa:", "^unir:", "^ver:", "^verplan:"], "todos los tipos de botón están conectados")
-    revisar(len(comandos) == 21 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
+            == ["^(com|fal):", "^acceso:", "^aldia$", "^cierre:", "^completar:", "^cuotas:", "^dato:", "^des:", "^gasto:", "^grupo:",
+                "^medio:", "^otros:", "^plan:", "^rev:", "^tarjeta:", "^tasa:", "^unir:", "^ver:", "^verplan:"], "todos los tipos de botón están conectados")
+    revisar(len(comandos) == 22 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
                                         if not isinstance(h, CallbackQueryHandler)),
-            "los 21 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")
+            "los 22 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")
     con, sin = menu
     revisar(menu[con] == [*ayuda[con], "start"] and set(menu[con]) <= {c for h in comandos for c in h.commands},
             "el menú y la ayuda tienen los mismos comandos, y todos existen")
@@ -5508,7 +6565,8 @@ async def prueba_arranque():
             "la primera vez, más de un minuto después de arrancar: antes lee los mensajes pendientes")
 
 
-async def correr():
+async def correr(parte: int) -> None:
+    """Corre los grupos que le tocan a una de las copias: la primera corre el 1, el 4, el 7…"""
     grupos = [("Utilidades", prueba_utilidades), ("Base de datos", prueba_base), ("Acceso y permisos", prueba_acceso),
               ("Hora de Colombia", prueba_hora), ("Registrar", prueba_registrar), ("PISTAS", prueba_pistas),
               ("Solo un número", prueba_solo_un_numero), ("Medio de pago", prueba_medio_de_pago),
@@ -5532,7 +6590,8 @@ async def correr():
               ("Unir, cuando algo falla", prueba_unir_con_fallas), ("/unir", prueba_unir),
               ("Los botones del plan", prueba_botones_del_plan),
               ("El plan, de punta a punta", prueba_plan_de_punta_a_punta),
-              ("Parejas seguras", prueba_parejas), ("Gastos sin unir", prueba_gastos_sueltos),
+              ("Parejas seguras", prueba_parejas), ("Lo semanal y lo demás", prueba_sale_de_la_semana),
+              ("Lo que vuelve a su semana", prueba_vuelve_a_la_semana), ("Gastos sin unir", prueba_gastos_sueltos),
               ("Unir el grupo", prueba_unir_el_grupo),
               ("Quitar del grupo", prueba_quitar_del_grupo), ("Deshacer el grupo", prueba_deshacer_el_grupo),
               ("Un grupo que cambia", prueba_grupo_que_cambia), ("Semanas sin compras", prueba_semanas_sin_compras),
@@ -5544,13 +6603,24 @@ async def correr():
               ("Ponerse al día, de punta a punta", prueba_al_dia_de_punta_a_punta),
               ("Ponerse al día, con la librería de Telegram", prueba_al_dia_con_la_libreria), ("Contestar al azar", prueba_contestar_al_azar),
               ("Grupos grandes", prueba_grupos_grandes),
+              ("Los días de la tarjeta", prueba_dias_de_la_tarjeta), ("La factura de cada quien", prueba_factura_de_cada_quien),
+              ("Las vistas, con muchos datos", prueba_vistas_rapidas),
+              ("/tarjeta, con el ejemplo", prueba_ejemplo_de_tarjeta),
+              ("Lo atrasado, en la factura", prueba_atrasado_en_la_factura), ("Las cuotas, en la factura", prueba_cuotas_en_la_factura),
+              ("El saldo de la factura", prueba_saldo_de_la_tarjeta), ("Desde cuándo suma", prueba_desde_cuando_suma),
+              ("Se paga el…", prueba_se_paga_el), ("Los avisos de la factura", prueba_avisos_de_la_factura),
+              ("El aviso de la tasa", prueba_aviso_de_la_tasa), ("Los botones de otras facturas", prueba_botones_de_otras_facturas),
+              ("Los botones de la factura", prueba_botones_de_la_factura), ("La misma factura, hecha aparte", prueba_factura_aparte),
+              ("Completarlos", prueba_completarlos), ("Qué se completa", prueba_completar_solo_eso),
+              ("Completar, y algo cambia", prueba_completar_y_algo_cambia),
+              ("Los intereses, el día 1", prueba_intereses_del_dia_1),
               ("/dashboard", prueba_dashboard), ("Dos códigos a la vez", prueba_dos_codigos_a_la_vez),
               ("Sin acceso no hay código", prueba_codigo_sin_acceso), ("El código no deja rastro", prueba_codigo_sin_rastro),
               ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar),
               ("Tareas del día 1", prueba_dia_1), ("El día 1, si algo falla", prueba_dia_1_con_fallas),
               ("Gemini (sin llamar a Google)", prueba_gemini),
               ("Turnos", prueba_turnos), ("Cuando algo falla", prueba_fallas), ("Arranque", prueba_arranque)]
-    for titulo, prueba in grupos:
+    for titulo, prueba in grupos[parte::COPIAS]:
         print(titulo)
         try:
             await prueba()
@@ -5559,7 +6629,6 @@ async def correr():
             traceback.print_exc()
 
 
-if __name__ == "__main__":
-    asyncio.run(correr())
-    print("\n" + ("TODO BIEN" if not FALLAS else f"{len(FALLAS)} FALLAS"))
+if __name__ == "__main__":  # esta es una de las copias
+    asyncio.run(correr(int(sys.argv[1])))
     sys.exit(1 if FALLAS else 0)

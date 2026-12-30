@@ -121,34 +121,55 @@ def emparejar(plan: list[dict], gastos: list[dict], hoy: str) -> tuple[dict, dic
     Devuelve dos diccionarios por número del plan. En el primero van las parejas seguras, {número: [gastos]}: se unen en
     grupo y quedan completas, y por eso una equivocada inventaría un ahorro. En el segundo, las dudosas, {número: ([gastos],
     [otras cosas a las que se parecen igual])}: de esas se pregunta una por una."""
-    cosas = [{**p, "palabras": palabras(p["concepto"])} for p in plan]
-    for p in cosas:
-        p["nombre"] = p["palabras"] - SIN_NOMBRE
-    quieren = [(gasto, *_las_mas_parecidas(gasto, cosas)) for gasto in gastos]
+    cosas = [_preparar(p, p["concepto"]) for p in plan]
+    quieren = [(gasto, *_de_que_es(_preparar(gasto, gasto["descripcion"]), cosas)) for gasto in gastos]
     # Escogen primero los que más se parecen: así un «Regalo» a secas no le quita su lugar a «Regalo mamá». Después, los que
     # tienen menos de donde escoger
     quieren.sort(key=lambda q: (-q[1][0], not q[1][1], len(q[2])))
     parejas, sobran = {}, []
-    for gasto, puntos, suyas in quieren:
-        libre = next((p for p in suyas if _espera(p, hoy) and (p["semanal"] or p["id"] not in parejas)), None)
-        if libre and _da_igual(suyas):
+    for gasto, puntos, suyas, segura, semanas in quieren:
+        # En grupo, a lo que no es semanal se le une un solo gasto. Lo que ya va a medias se pregunta
+        libre = next((p for p in suyas if _espera(p, hoy) and (p["semanal"] or not (p["compras"] or p["id"] in parejas))), None)
+        if libre and segura:
             parejas.setdefault(libre["id"], []).append((puntos, gasto))
         else:
-            sobran.append((puntos, gasto, suyas))
+            sobran.append((puntos, gasto, suyas, semanas))
 
     dudosas = {}
     for p in cosas:
         suyos = [gasto for _, gasto in parejas.get(p["id"], [])]
         if suyos and not p["semanal"] and not p["presupuesto"] / 2 <= suyos[0]["monto"] <= 2 * p["presupuesto"]:
             dudosas[p["id"]] = (suyos, [])
-    for puntos, gasto, suyas in sobran:  # los que se quedaron sin pareja: ¿se parecían igual que el que sí la encontró?
+
+    def preguntar(puntos: tuple, gasto: dict, suyas: list[dict], semanas: list[dict]) -> bool:
+        """Pone un gasto que se quedó sin pareja en la pregunta de cada cosa a la que se parece. Devuelve False si ninguna va a
+        preguntar por él."""
+        alguna = False
         for p in suyas:
             pareja = parejas.get(p["id"], [])
-            if not _espera(p, hoy) or (pareja and (p["semanal"] or puntos < pareja[0][0])):
-                continue
-            varios, otras = dudosas.setdefault(p["id"], ([g for _, g in pareja], []))
-            varios.append(gasto)
-            otras += [otra for otra in suyas if otra is not p and otra not in otras and not _da_igual([p, otra])]
+            # El que se parece menos no pone en duda la de otro. Pero si salió de lo semanal solo por esa cosa, se pregunta
+            ocupada = pareja and (p["semanal"] or (puntos < pareja[0][0] and not (semanas and len(suyas) == 1)))
+            if _espera(p, hoy) and not ocupada:
+                varios, otras = dudosas.setdefault(p["id"], ([g for _, g in pareja], []))
+                varios.append(gasto)
+                otras += [otra for otra in suyas if otra is not p and otra not in otras and not _da_igual([p, otra])]
+                alguna = True
+            elif p["fecha"] > hoy:  # se pregunta cuando le llegue la fecha
+                alguna = True
+        return alguna
+
+    callados = []
+    for puntos, gasto, suyas, semanas in sobran:
+        if not preguntar(puntos, gasto, suyas, semanas):
+            callados.append((puntos, gasto, semanas))
+    # Estos salieron de su semana por algo que ya tiene su pareja. Vuelven, como si nunca hubieran salido: si no, se perderían
+    # sin que nadie lo supiera
+    for puntos, gasto, semanas in callados:
+        libre = next((p for p in semanas if _espera(p, hoy)), None)
+        if libre and _da_igual(semanas) and libre["id"] not in dudosas:
+            parejas.setdefault(libre["id"], []).append((puntos, gasto))
+        else:  # su semana ya tiene una pregunta, o cabe en dos distintas
+            preguntar(puntos, gasto, semanas, [])
     seguras = {numero: [gasto for _, gasto in suyos] for numero, suyos in parejas.items() if numero not in dudosas}
     return seguras, dudosas
 
@@ -169,40 +190,80 @@ def ordenar(planeado: dict, gastos: list[dict]) -> list[dict]:
     return sorted(gastos, key=lejos)
 
 
-def _las_mas_parecidas(gasto: dict, cosas: list[dict]) -> tuple[tuple, list[dict]]:
-    """A qué cosas del plan se parece más un gasto, y cuánto: cuántas palabras comparten y si son de la misma categoría.
+def _preparar(algo: dict, texto: str | None) -> dict:
+    """Una cosa del plan, o un gasto, con lo que hace falta para compararlos: todas sus palabras, las de su nombre y su día."""
+    todas = palabras(texto or "")
+    return {**algo, "palabras": todas, "nombre": todas - SIN_NOMBRE, "dia": datetime.date.fromisoformat(algo["fecha"][:10])}
 
-    Primero mira en todo el plan y después la fecha: así «Internet de diciembre», pagado el 8 de enero, no queda como el
-    de enero. Si hay varias, van primero las de fecha más cercana."""
-    dichas = palabras(gasto["descripcion"] or "")
-    nombre, compra = dichas - SIN_NOMBRE, datetime.date.fromisoformat(gasto["fecha"][:10])
-    mejor, suyas = (0, False), []
-    for p in cosas:
-        dias = (compra - datetime.date.fromisoformat(p["fecha"])).days
-        misma = p["categoria"] == gasto["subtipo"]
-        if p["semanal"]:  # todo lo de su categoría en sus 7 días, sin mirar el nombre
-            sirve = misma and 0 <= dias <= 6
-        elif misma:
-            sirve = _casi_igual(p["nombre"], nombre)
-        else:  # quedó en otra categoría: tiene que traer el nombre completo, y que diga algo más que «regalo»
-            sirve = p["nombre"] == nombre if len(p["nombre"]) == 1 else bool(p["nombre"]) and p["nombre"] <= nombre
-        puntos = (len(p["palabras"] & dichas), misma)
-        if not sirve or puntos < mejor:
-            continue
-        if puntos > mejor:
-            mejor, suyas = puntos, []
-        if abs(dias) <= DIAS_CERCA:
-            exacta = puntos[0] / max(len(p["palabras"] | dichas), 1)  # qué parte de las palabras dicen los dos
-            suyas.append((-exacta, abs(dias), p))
-    suyas.sort(key=lambda s: s[:2])
-    # Entre las que comparten lo mismo, la de nombre más exacto: «Droguería» antes que «Droguería mamá»
-    return mejor, [p for exacta, _, p in suyas if exacta == suyas[0][0]]
+
+def _de_que_es(gasto: dict, cosas: list[dict]) -> tuple[tuple, list[dict], bool, list[dict]]:
+    """De qué cosas del plan parece ser un gasto. Devuelve cuánto se parecen, cuáles son, si basta para unirlos en grupo, y de
+    cuáles semanas salió por parecerse más a ellas."""
+    puntos, suyas = _las_mas_parecidas(gasto, [p for p in cosas if not p["semanal"] and _casi_el_mismo(gasto, p)])
+    semanas = [p for p in cosas if p["semanal"] and p["categoria"] == gasto["subtipo"] and _cerca(gasto, p)]
+    if not semanas:
+        return puntos, suyas, _da_igual(suyas), []
+
+    # En lo semanal cabe todo lo de su categoría en sus 7 días, diga lo que diga. Solo lo saca de ahí otra cosa de esos días
+    # con la que comparta más palabras, aunque sea de otra categoría: «Gasolina playa» es del paseo a la playa. Tiene que
+    # seguir pendiente: por lo que ya está hecho no se pregunta, y el gasto quedaría por fuera sin que nadie lo supiera
+    puntos, semanas = _las_mas_parecidas(gasto, semanas)
+    otras = [p for p in cosas if not p["cerrado_por"] and _cerca(gasto, p) and _puntos(gasto, p)[0] > puntos[0]
+             and _dicen_algo(gasto, p)]
+    if not otras:
+        return puntos, semanas, _da_igual(semanas), []
+    puntos, otras = _las_mas_parecidas(gasto, otras)
+    return puntos, otras, otras == suyas and _da_igual(suyas), semanas
+
+
+def _las_mas_parecidas(gasto: dict, cosas: list[dict]) -> tuple[tuple, list[dict]]:
+    """De varias cosas del plan, las que más se parecen a un gasto, primero las de fecha más cercana. Devuelve también cuánto se
+    parecen.
+
+    Primero mira en todas y después la fecha: así «Internet de diciembre», pagado el 8 de enero, no queda como el de enero."""
+    mejor = max((_puntos(gasto, p) for p in cosas), default=(0, False))
+    suyas = sorted((p for p in cosas if _puntos(gasto, p) == mejor and _cerca(gasto, p)),
+                   key=lambda p: abs((gasto["dia"] - p["dia"]).days))
+    if mejor[0]:  # entre las que comparten las mismas palabras, la de nombre más corto: «Droguería» antes que «Droguería mamá»
+        corto = min((len(p["palabras"]) for p in suyas), default=0)
+        suyas = [p for p in suyas if len(p["palabras"]) == corto]
+    return mejor, suyas
+
+
+def _puntos(gasto: dict, p: dict) -> tuple[int, bool]:
+    """Cuánto se parecen: cuántas palabras comparten y, si empatan, si son de la misma categoría."""
+    return len(p["palabras"] & gasto["palabras"]), p["categoria"] == gasto["subtipo"]
+
+
+def _cerca(gasto: dict, p: dict) -> bool:
+    """Si el gasto es de los días de esa cosa: hasta 7 antes o después o, si es semanal, uno de sus 7 días."""
+    dias = (gasto["dia"] - p["dia"]).days
+    return 0 <= dias <= 6 if p["semanal"] else abs(dias) <= DIAS_CERCA
+
+
+def _casi_el_mismo(gasto: dict, p: dict) -> bool:
+    """Si por el nombre pueden ser pareja segura."""
+    if p["categoria"] == gasto["subtipo"]:
+        return _casi_igual(p["nombre"], gasto["nombre"])
+    # Quedó en otra categoría: tiene que traer el nombre completo, y que diga algo más que «regalo»
+    if len(p["nombre"]) == 1:
+        return p["nombre"] == gasto["nombre"]
+    return bool(p["nombre"]) and p["nombre"] <= gasto["nombre"]
+
+
+def _dicen_algo(gasto: dict, p: dict) -> bool:
+    """Si alguna de las palabras que comparten dice de qué es el gasto. El mes no lo dice. Y si son de categorías distintas,
+    tampoco las que solo dicen la del gasto: un «Almuerzo» no es el almuerzo de cumpleaños de la abuela, que es un regalo."""
+    comunes = p["nombre"] & gasto["nombre"]
+    if p["categoria"] != gasto["subtipo"]:
+        comunes -= CON_SU_AYUDA.get(gasto["subtipo"], set())
+    return bool(comunes)
 
 
 def _espera(p: dict, hoy: str) -> bool:
-    """Si a esa cosa del plan ya le llegó la fecha y todavía le cabe un gasto. A lo semanal siempre le caben más."""
-    return (p["fecha"] <= hoy and p["cerrado_por"] not in ("no_lo_hare", "otra_compra")
-            and bool(p["semanal"] or not p["compras"]))
+    """Si a esa cosa del plan ya le llegó la fecha y todavía le cabe un gasto. A lo semanal le caben más, aunque ya tenga
+    compras y esté hecho."""
+    return p["fecha"] <= hoy and (not p["cerrado_por"] or bool(p["semanal"] and p["cerrado_por"] == "compra"))
 
 
 def _casi_igual(uno: set[str], otro: set[str]) -> bool:

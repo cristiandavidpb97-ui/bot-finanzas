@@ -91,6 +91,13 @@ CREATE TABLE IF NOT EXISTS tasas (
     PRIMARY KEY (usuario_id, mes)
 );
 
+CREATE TABLE IF NOT EXISTS saldos_tarjeta (
+    usuario_id INTEGER NOT NULL,
+    mes        TEXT NOT NULL,                        -- en el que se paga esa factura
+    saldo      REAL NOT NULL,                        -- lo que llega en ella y no está en el bot. 0 también es una respuesta
+    PRIMARY KEY (usuario_id, mes)
+);
+
 CREATE TABLE IF NOT EXISTS plan (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     usuario_id  INTEGER NOT NULL,
@@ -121,6 +128,7 @@ COLUMNAS_NUEVAS = [
     ("usuarios", "codigo", "TEXT"),        # el SHA-256 del último código que pidió para entrar al dashboard
     ("usuarios", "codigo_vence", "TEXT"),  # en UTC, como 'creado'
     ("plan", "va_con", "INTEGER"),         # «Iba en otra compra»: el número de lo otro del plan que se pagó en esa compra
+    ("usuarios", "tarjeta_desde", "TEXT"),  # el primer día de compras que suma la factura. Lo de antes va en los saldos
 ]
 
 # Vistas que lee el dashboard (otro proyecto). Todas traen usuario_id: quien las lea debe filtrar
@@ -173,8 +181,8 @@ FROM usuarios
 WHERE estado = 'activo';
 """
 
-# Las tres vistas del plan empiezan con estos mismos pasos. Están escritos una sola vez, para que el bot y el dashboard
-# nunca digan cosas distintas. Y se copian en cada vista, en vez de que una lea otra: si el código vuelve a una versión
+# Las tres vistas del plan y v_tarjeta empiezan con estos mismos pasos. Están escritos una sola vez, para que el bot y el
+# dashboard nunca digan cosas distintas. Y se copian en cada vista, en vez de que una lea otra: si el código vuelve a una versión
 # anterior, que rehace solo las suyas, las demás siguen sirviendo.
 # Si algo está hecho no se guarda, se calcula: al borrar el gasto vuelve a quedar pendiente. El - 1 es para que no falten
 # solo los centavos: una fórmula del Excel puede dar 33.333,33.
@@ -202,30 +210,84 @@ compradas AS (  -- cuáles ya se terminaron de comprar
                                 OR (semanal AND hasta < date('now', '-5 hours')))) AS comprada
     FROM cosas
 ),
-cerradas AS (  -- cómo se cerró cada una. Si tiene compras propias, lo que se dijo antes de ellas ya no vale
+cerradas AS (  -- cómo se cerró cada una. Si tiene compras propias, lo que se dijo antes de ellas ya no vale. Y si iba en
+               -- otra compra, vale cuando esa otra se terminó de comprar: mientras vaya a medias, esta sigue pendiente
     SELECT a.*, COALESCE(a.su_ultima, b.su_ultima) AS ultima,
            CASE WHEN a.comprada THEN 'compra'
                 WHEN a.compras > 0 THEN NULL
                 WHEN a.cierre IS 'descartado' THEN 'no_lo_hare'
                 WHEN b.comprada THEN 'otra_compra' END AS cerrado_por
     FROM compradas a
-    LEFT JOIN compradas b ON b.usuario_id = a.usuario_id AND b.id = a.va_con
+    LEFT JOIN compradas b ON b.usuario_id = a.usuario_id AND b.id = a.va_con AND b.comprada
 ),
-detalle AS (  -- y en qué mes cuenta su plata: el de la última compra o, si no se va a hacer, el que tenía planeado
+detalle AS (  -- y en qué mes cuenta su plata: el de la última compra o, si no se va a hacer, el que tenía planeado. 'dia_compra'
+              -- dice en qué factura va: lo que ya pasó y sigue pendiente se compraría hoy, y no en su fecha. Una semana que
+              -- terminó sin compras ya no se va a comprar, y no tiene día
     SELECT *, (cerrado_por IS NOT NULL)                                         AS hecho,
               (cerrado_por IS NULL AND hasta < date('now', '-5 hours'))         AS sin_revisar,
-              substr(iif(cerrado_por IS 'no_lo_hare', fecha, ultima), 1, 7)     AS cuenta_en
+              substr(iif(cerrado_por IS 'no_lo_hare', fecha, ultima), 1, 7)     AS cuenta_en,
+              CASE WHEN cerrado_por IN ('compra', 'otra_compra') THEN date(ultima)
+                   WHEN cerrado_por IS NULL AND NOT (semanal AND hasta < date('now', '-5 hours'))
+                   THEN max(fecha, date('now', '-5 hours')) END                 AS dia_compra
     FROM cerradas
 )"""
 
-# plan_detalle la usa el bot. Las otras dos son para el dashboard, y v_plan_mes también para /plan.
+
+# En qué factura va cada compra. Estas funciones escriben pedazos de SQL, y son el único lugar con esa regla: la usan
+# v_tarjeta, v_plan y las consultas de /tarjeta, más abajo. En todas, 'p' es el renglón de la persona en el paso «tarjetas»,
+# y una factura se nombra por el día 1 del mes en que cierra ('cierra')
+
+PASO_TARJETAS = """tarjetas AS (  -- los días de cada persona. Con corte 20 y pago 10, se paga al mes siguiente del corte
+    SELECT telegram_id AS usuario_id, corte_tarjeta AS corte, pago_tarjeta AS pago, tarjeta_desde AS desde,
+           (pago_tarjeta <= corte_tarjeta) AS al_otro_mes
+    FROM usuarios
+    WHERE corte_tarjeta IS NOT NULL AND pago_tarjeta IS NOT NULL
+)"""
+
+
+def _dia_del_mes(mes: str, dia: str) -> str:
+    """Ese día de ese mes. Si no existe, el último: el 31 de febrero es el 28."""
+    return f"min(date({mes}, '+' || ({dia} - 1) || ' days'), date({mes}, '+1 month', '-1 day'))"
+
+
+def _cuando_cierra(dia: str) -> str:
+    """La factura de lo que se compra ese día: hasta el corte, la que cierra ese mes. Desde el día después, la siguiente."""
+    mes = f"date({dia}, 'start of month')"
+    return f"iif({dia} <= {_dia_del_mes(mes, 'p.corte')}, {mes}, date({mes}, '+1 month'))"
+
+
+def _la_que_se_paga(mes: str) -> str:
+    """La factura que se paga ese mes, escrito como '2027-01'."""
+    return f"date({mes} || '-01', '-' || p.al_otro_mes || ' months')"
+
+
+def _fecha_pago(cierra: str) -> str:
+    return _dia_del_mes(f"date({cierra}, '+' || p.al_otro_mes || ' months')", "p.pago")
+
+
+DIAS_FACTURA = f"""{_fecha_pago('p.cierra')} AS fecha_pago,
+       date({_dia_del_mes("date(p.cierra, '-1 month')", 'p.corte')}, '+1 day') AS corte_desde,
+       {_dia_del_mes('p.cierra', 'p.corte')} AS corte_hasta"""
+
+# plan_detalle la usa el bot. Las otras son para el dashboard, y el bot también lee v_plan_mes en /plan y v_tarjeta en /tarjeta.
 VISTAS_PLAN = f"""
 DROP VIEW IF EXISTS plan_detalle;
 CREATE VIEW plan_detalle AS {PASOS_PLAN}
 SELECT * FROM detalle;
 
 DROP VIEW IF EXISTS v_plan;
-CREATE VIEW v_plan AS {PASOS_PLAN}
+CREATE VIEW v_plan AS {PASOS_PLAN},
+{PASO_TARJETAS},
+pagadas AS (  -- cómo se paga cada cosa: si ya está comprada, vale con lo que se pagó y no con lo planeado. El + hace que SQLite
+              -- busque por plan_id. Sin él recorre todos los gastos de la persona, y con años de datos tarda 100 veces más
+    SELECT d.*, CASE WHEN d.cerrado_por IN ('compra', 'otra_compra')
+                     THEN (SELECT t.medio_pago FROM transacciones t
+                           WHERE +t.usuario_id = d.usuario_id AND t.tipo = 'gasto'
+                             AND t.plan_id = iif(d.cerrado_por = 'compra', d.id, d.va_con)
+                           ORDER BY t.fecha DESC, t.id DESC LIMIT 1)
+                     ELSE d.medio_pago END AS se_paga_con
+    FROM detalle d
+)
 SELECT d.id,
        d.usuario_id,
        d.fecha,
@@ -234,12 +296,7 @@ SELECT d.id,
        d.categoria,
        COALESCE(c.nombre, d.categoria)      AS categoria_nombre,
        d.presupuesto,
-       CASE WHEN d.cerrado_por IN ('compra', 'otra_compra')  -- ya comprado, vale con lo que se pagó y no con lo planeado
-            THEN (SELECT t.medio_pago FROM transacciones t
-                  WHERE t.usuario_id = d.usuario_id AND t.tipo = 'gasto'
-                    AND t.plan_id = iif(d.cerrado_por = 'compra', d.id, d.va_con)
-                  ORDER BY t.fecha DESC, t.id DESC LIMIT 1)
-            ELSE d.medio_pago END           AS medio_pago,
+       d.se_paga_con                        AS medio_pago,
        d.hecho,
        iif(d.hecho, d.van, NULL)            AS gastado,
        iif(d.hecho, d.presupuesto - d.van, NULL) AS diferencia,
@@ -247,12 +304,16 @@ SELECT d.id,
             WHEN d.presupuesto - d.van >= 1 THEN 'ahorrado'
             WHEN d.presupuesto - d.van > -1 THEN 'justo'
             ELSE 'deficit' END              AS estado,
-       NULL                                 AS se_paga_el,  -- llega con la factura de la tarjeta, en la fase 6
+       iif(d.se_paga_con = 'tarjeta', {_fecha_pago(_cuando_cierra('d.dia_compra'))}, NULL) AS se_paga_el,
        d.nota,
        iif(d.hecho, d.cuenta_en, NULL)      AS cuenta_en,
-       d.cerrado_por
-FROM detalle d
-LEFT JOIN categorias c ON c.clave = d.categoria;
+       d.cerrado_por,
+       d.semanal,
+       d.van,  -- a diferencia de 'gastado', también dice cuánto suma lo que va a medias
+       d.sin_revisar
+FROM pagadas d
+LEFT JOIN categorias c ON c.clave = d.categoria
+LEFT JOIN tarjetas p ON p.usuario_id = d.usuario_id;
 
 DROP VIEW IF EXISTS v_plan_mes;
 CREATE VIEW v_plan_mes AS {PASOS_PLAN},
@@ -303,6 +364,67 @@ SELECT s.usuario_id,
 FROM partes s
 LEFT JOIN contados m ON m.usuario_id = s.usuario_id AND m.mes = s.mes
 GROUP BY s.usuario_id, s.mes;
+
+DROP VIEW IF EXISTS v_tarjeta;
+CREATE VIEW v_tarjeta AS {PASOS_PLAN},
+{PASO_TARJETAS},
+numeros(n) AS (  -- del 0 al 59, para repartir las compras: el bot recibe hasta 60 cuotas
+    SELECT 0 UNION ALL SELECT n + 1 FROM numeros WHERE n < 59
+),
+creditos AS MATERIALIZED (  -- las compras con tarjeta. Sin confirmar las cuotas cuentan como 1, que no tiene intereses. La tasa
+                            -- es la del mes de la compra o, si no hay, la última anterior. MATERIALIZED es para buscarla una
+                            -- vez por compra, y no una por cuota
+    SELECT t.usuario_id, t.monto, COALESCE(t.cuotas, 1) AS cuotas, {_cuando_cierra('date(t.fecha)')} AS cierra,
+           iif(t.sin_interes OR COALESCE(t.cuotas, 1) = 1, 0,
+               COALESCE((SELECT s.tasa_mes FROM tasas s
+                         WHERE s.usuario_id = t.usuario_id AND s.mes <= substr(t.fecha, 1, 7)
+                         ORDER BY s.mes DESC LIMIT 1), 0)) / 100 AS tasa
+    FROM tarjetas p
+    JOIN transacciones t ON t.usuario_id = p.usuario_id AND t.fecha >= p.desde
+    WHERE t.tipo = 'gasto' AND t.medio_pago = 'tarjeta'
+),
+en_cuotas AS (  -- cada cuota, en su factura: siempre el mismo abono, más el interés de lo que falta por pagar
+    SELECT c.usuario_id, date(c.cierra, '+' || k.n || ' months') AS cierra, k.n,
+           c.monto / c.cuotas AS abono, c.monto / c.cuotas * (c.cuotas - k.n) * c.tasa AS interes
+    FROM creditos c
+    JOIN numeros k ON k.n < c.cuotas
+),
+partes AS (  -- lo de cada factura, en renglones que después se suman
+    SELECT usuario_id, cierra, NULL AS saldo, iif(n > 0, abono + interes, 0) AS anteriores, iif(n = 0, abono + interes, 0) AS compras,
+           0 AS pendientes, interes
+    FROM en_cuotas
+    UNION ALL
+    SELECT p.usuario_id, {_la_que_se_paga('s.mes')}, s.saldo, 0, 0, 0, 0
+    FROM tarjetas p
+    JOIN saldos_tarjeta s ON s.usuario_id = p.usuario_id
+    UNION ALL
+    SELECT p.usuario_id, {_cuando_cierra('d.dia_compra')}, NULL, 0, 0, d.presupuesto - d.van, 0
+    FROM tarjetas p
+    JOIN detalle d ON d.usuario_id = p.usuario_id
+    WHERE NOT d.hecho AND d.medio_pago = 'tarjeta' AND d.dia_compra IS NOT NULL
+),
+facturas AS (  -- en pesos, sin centavos: así el total siempre da lo mismo que sumar a mano lo que se ve
+    SELECT p.*, s.cierra,
+           ROUND(SUM(s.saldo))        AS tu_saldo,  -- NULL si no lo ha escrito, que no es lo mismo que 0
+           ROUND(SUM(s.anteriores))   AS cuotas_anteriores,
+           ROUND(SUM(s.compras))      AS compras,
+           ROUND(SUM(s.pendientes))   AS pendientes_plan,
+           ROUND(SUM(s.interes))      AS intereses
+    FROM partes s
+    JOIN tarjetas p ON p.usuario_id = s.usuario_id
+    GROUP BY p.usuario_id, s.cierra
+)
+SELECT p.usuario_id,
+       {DIAS_FACTURA},
+       COALESCE(p.tu_saldo, 0) + p.cuotas_anteriores AS saldo_previo,
+       p.compras,
+       p.pendientes_plan,
+       COALESCE(p.tu_saldo, 0) + p.cuotas_anteriores + p.compras + p.pendientes_plan AS total_estimado,
+       p.intereses,  -- ya están dentro de los otros
+       p.tu_saldo,
+       p.cuotas_anteriores
+FROM facturas p
+WHERE COALESCE(p.tu_saldo, 0) + p.cuotas_anteriores + p.compras + p.pendientes_plan > 0;
 """
 
 
@@ -809,8 +931,9 @@ def unir_grupo(usuario_id: int, parejas: list[tuple[dict, list[dict]]], completa
 
 
 def corregir(usuario_id: int, cosas: list[dict], **nuevo) -> dict:
-    """Cambia esas columnas en unas cosas del plan: cómo se cerró ('cierre'), en qué otra compra iba ('va_con') o su fecha
-    ('fecha_bot'). La que haya cambiado desde que la persona la vio no se toca. Devuelve lo mismo que unir_grupo()."""
+    """Cambia esas columnas en unas cosas del plan: cómo se cerró ('cierre'), en qué otra compra iba ('va_con'), su fecha
+    ('fecha_bot') o cómo se va a pagar ('medio_bot'). La que haya cambiado desde que la persona la vio no se toca. Devuelve lo
+    mismo que unir_grupo()."""
     cambio = {}
     with conectar() as con:
         con.execute("BEGIN IMMEDIATE")
@@ -959,6 +1082,92 @@ def usa_credito(usuario_id: int) -> bool:
                UNION ALL SELECT 1 FROM transacciones
                          WHERE usuario_id = :uid AND medio_pago = 'tarjeta' AND cuotas > 1
                LIMIT 1""", {"uid": usuario_id}).fetchone() is not None
+
+
+# ----------------------------------------------------------------------------- la factura de la tarjeta
+
+def fijar_tarjeta(usuario_id: int, corte: int, pago: int, hoy: str) -> None:
+    """Guarda qué día corta la tarjeta y qué día se paga. La primera vez también guarda desde cuándo se suman las compras: el
+    primer día de la factura que hoy está abierta. Ese día ya no se mueve solo: si no, cada mes saldrían compras de la
+    cuenta."""
+    with conectar() as con:
+        con.execute("UPDATE usuarios SET corte_tarjeta = ?, pago_tarjeta = ? WHERE telegram_id = ?", (corte, pago, usuario_id))
+        con.execute("UPDATE usuarios SET tarjeta_desde = ? WHERE telegram_id = ? AND tarjeta_desde IS NULL",
+                    (_dias_factura(con, usuario_id, dia=hoy)["corte_desde"], usuario_id))
+
+
+def fijar_tarjeta_desde(usuario_id: int, dia: str) -> None:
+    with conectar() as con:
+        con.execute("UPDATE usuarios SET tarjeta_desde = ? WHERE telegram_id = ?", (dia, usuario_id))
+
+
+def fijar_saldo(usuario_id: int, mes: str, saldo: float) -> None:
+    """Lo que llega en la factura que se paga ese mes y no está en el bot. El 0 también se guarda: quiere decir que no trae
+    nada más, y no que falta preguntarlo."""
+    with conectar() as con:
+        con.execute("""INSERT INTO saldos_tarjeta (usuario_id, mes, saldo) VALUES (?, ?, ?)
+                       ON CONFLICT (usuario_id, mes) DO UPDATE SET saldo = excluded.saldo""", (usuario_id, mes, saldo))
+
+
+def facturas(usuario_id: int) -> list[dict]:
+    """Las facturas que tienen algo, por fecha, como las lee el dashboard."""
+    with conectar() as con:
+        filas = con.execute("SELECT * FROM v_tarjeta WHERE usuario_id = ? ORDER BY fecha_pago", (usuario_id,))
+        return [dict(f) for f in filas]
+
+
+def factura(usuario_id: int, mes: str | None = None, dia: str | None = None) -> dict | None:
+    """Una factura, aunque todavía no tenga nada: la que se paga ese mes o, con 'dia', la de lo que se compra ese día. None si la
+    persona no ha dicho cuándo corta su tarjeta. Las sumas son las de v_tarjeta."""
+    with conectar() as con:
+        dias = _dias_factura(con, usuario_id, mes, dia)
+        if dias is None:
+            return None
+        fila = con.execute("SELECT * FROM v_tarjeta WHERE usuario_id = ? AND fecha_pago = ?",
+                           (usuario_id, dias["fecha_pago"])).fetchone()
+        saldo = con.execute("SELECT saldo FROM saldos_tarjeta WHERE usuario_id = ? AND mes = ?",
+                            (usuario_id, mes_de(dias["fecha_pago"]))).fetchone()
+    vacia = dict.fromkeys(("saldo_previo", "compras", "pendientes_plan", "total_estimado", "intereses", "cuotas_anteriores"), 0)
+    return {**dias, **vacia, "tu_saldo": saldo and saldo["saldo"], **dict(fila or {})}
+
+
+def _dias_factura(con: sqlite3.Connection, usuario_id: int, mes: str | None = None, dia: str | None = None) -> dict | None:
+    """Cuándo abre, cuándo cierra y cuándo se paga una factura."""
+    cierra = _cuando_cierra(":dia") if dia else _la_que_se_paga(":mes")
+    fila = con.execute(f"""WITH {PASO_TARJETAS},
+                                una AS (SELECT p.*, {cierra} AS cierra FROM tarjetas p WHERE p.usuario_id = :uid)
+                           SELECT {DIAS_FACTURA} FROM una p""", {"uid": usuario_id, "mes": mes, "dia": dia}).fetchone()
+    return dict(fila) if fila else None
+
+
+def sin_completar(usuario_id: int, desde: str, hasta: str) -> list[dict]:
+    """Los gastos de esos días que no se pueden sumar bien en la factura, por fecha: sin medio de pago, o con crédito y sin
+    decir a cuántas cuotas. Nunca de antes del día en que la persona empezó a sumar."""
+    with conectar() as con:
+        filas = con.execute(
+            """SELECT t.* FROM transacciones t
+               JOIN usuarios u ON u.telegram_id = t.usuario_id
+               WHERE t.usuario_id = ? AND t.tipo = 'gasto' AND date(t.fecha) BETWEEN max(?, u.tarjeta_desde) AND ?
+                 AND (t.medio_pago IS NULL OR (t.medio_pago = 'tarjeta' AND t.cuotas IS NULL))
+               ORDER BY t.fecha, t.id""", (usuario_id, desde, hasta))
+        return [dict(f) for f in filas]
+
+
+def meses_con_intereses(usuario_id: int, primera: dict, ultima: dict) -> list[str]:
+    """En qué meses se hicieron las compras que cobran intereses en esas facturas, de la primera a la última."""
+    cierra = _cuando_cierra("date(t.fecha)")
+    with conectar() as con:
+        filas = con.execute(
+            f"""WITH {PASO_TARJETAS}
+                SELECT DISTINCT substr(t.fecha, 1, 7) AS mes
+                FROM tarjetas p
+                JOIN transacciones t ON t.usuario_id = p.usuario_id AND t.fecha >= p.desde
+                WHERE p.usuario_id = :uid AND t.tipo = 'gasto' AND t.medio_pago = 'tarjeta' AND t.cuotas > 1
+                  AND NOT t.sin_interes AND {cierra} <= :ultima
+                  AND date({cierra}, '+' || (t.cuotas - 1) || ' months') >= date(:primera, 'start of month')
+                ORDER BY mes""",
+            {"uid": usuario_id, "primera": primera["corte_hasta"], "ultima": ultima["corte_hasta"]})
+        return [f["mes"] for f in filas]
 
 
 # ----------------------------------------------------------------------------- tareas hechas
