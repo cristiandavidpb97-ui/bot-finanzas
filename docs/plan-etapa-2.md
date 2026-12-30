@@ -324,7 +324,7 @@ El resumen del día 1 termina con los intereses de la próxima factura, si los t
 - Una factura cerrada; una compra a 3 cuotas repartida en 3 facturas; nada anterior a la fecha se suma.
 - Corregir los días de la tarjeta: qué factura queda a medias, qué días le faltan, y que el comando que ofrece la complete.
 - Lo atrasado pasa a la factura abierta, y una semana que terminó no suma en ninguna.
-- `v_tarjeta` da lo mismo que una cuenta hecha aparte, día por día, con compras, cuotas, tasas y planes al azar de dos personas.
+- `v_tarjeta` da lo mismo que una cuenta hecha aparte, día por día, con días de corte, compras, cuotas, tasas, saldos y planes al azar de dos personas en la misma base. También `se_paga_el` y las consultas que usa `/tarjeta`: si algo de una se mezcla con lo de la otra, se nota.
 - «Completarlos»: el recorrido entero, saltar, cambiar, doble toque, un gasto que borraste a mitad de camino y una falla de la base.
 
 **Riesgos:**

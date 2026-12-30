@@ -1187,6 +1187,8 @@ async def prueba_tasa_de_cada_quien():
     """Cada persona paga con su tasa, y al cambiarla cambian los intereses."""
     base_nueva()
     db.fijar_tasa(ADMIN, "2026-12", 28)
+    db.fijar_tarjeta(ADMIN, 20, 10, "2026-12-30")
+    revisar([db.usa_credito(uid) for uid in (ADMIN, ANA)] == [True, False], "que una persona use su tarjeta de crédito no dice nada de la otra")
     r = await dice("zapatos 300 mil a 3 cuotas", ANA, categoria="compras", monto=300000)
     revisar("más intereses" in r.text and "/tasa" in r.text and "28 %" not in r.text,
             "si Ana no ha escrito su tasa, se la pide: no usa la del administrador")
@@ -1512,6 +1514,8 @@ async def prueba_cada_quien_lo_suyo():
     revisar([(db.total(u, mes), db.gastado(u, mes, "comida"), dict(db.por_categoria(u, mes))["comida"], db.tope(u, mes, "comida"))
              for u in (ADMIN, ANA)] == [(155000, 125000, 125000, 50000), (110000, 110000, 110000, 100000)],
             "los totales y los topes son los de cada quien")
+    revisar([(t["presupuesto"], t["gastado"]) for u in (ADMIN, ANA) for t in db.topes(u, mes) if t["categoria"] == "comida"]
+            == [(50000, 125000), (100000, 110000)], "y en v_presupuesto_mes, que también lee el dashboard, no se mezclan")
 
     antes = todo_lo_de(ADMIN)
     db.fijar_medio(ANA, mio, "efectivo")
@@ -2937,6 +2941,7 @@ async def prueba_unir_lo_ajeno():
     with db.conectar() as con:  # como no debería pasar nunca: un gasto mío, unido con algo de Ana que ya está completo
         con.execute("UPDATE transacciones SET plan_id = ? WHERE id = ?", (de_ana, mio))
         con.execute("UPDATE plan SET cierre = 'completo' WHERE id = ?", (de_ana,))
+    revisar(db.compras_unidas(ADMIN) == [], "un gasto unido con algo de otra persona no es una compra de tu plan")
     antes = todo_lo_de(ANA)
     revisar([db.cerrar(ADMIN, mio, de_ana, "abierto"), db.cerrar(ANA, mio, de_ana, "abierto"), db.soltar(ANA, mio),
              db.soltar(ADMIN, mio)] == [None] * 4 and todo_lo_de(ANA) == antes, "ni aunque estuvieran cruzados")
@@ -5062,6 +5067,8 @@ async def prueba_dias_de_la_tarjeta():
 async def prueba_factura_de_cada_quien():
     """Dos personas con todo igual, menos los montos: la factura de cada una solo trae lo suyo."""
     base_nueva()
+    db.fijar_tarjeta(ADMIN, 20, 10, "2026-12-28")
+    revisar([db.usuario(ANA)[c] for c in ("corte_tarjeta", "pago_tarjeta", "tarjeta_desde")] == [None] * 3, "cada quien escribe los días de su tarjeta")
     for veces, uid in ((1, ADMIN), (3, ANA)):
         mi_tarjeta(uid=uid)
         db.fijar_saldo(uid, "2027-01", 1000 * veces)
@@ -5812,8 +5819,45 @@ async def prueba_intereses_del_dia_1():
         revisar("💳" not in await comando(bot.probar_reporte), "a 1 cuota no hay intereses, y no dice nada")
 
 
-def factura_aparte(gastos, plan, saldos, tasas, corte, pago, desde, hoy):
-    """Lo que debe decir v_tarjeta de una persona, hecho con otro código: sin SQL, y caminando los días de uno en uno."""
+def tarjeta_al_azar(azar, uid, hoy, numero):
+    """Lo de una persona inventada: los días de su tarjeta, su plan, sus compras, sus saldos y sus tasas. 'numero' va dando los
+    ID, que en la base no se repiten entre una persona y otra."""
+    def fecha(antes, despues):
+        return str(hoy + datetime.timedelta(azar.randint(-antes, despues)))
+    corte, pago = azar.choice(((20, 10), (25, 10), (5, 25), (31, 15), (29, 30), (azar.randint(1, 31), azar.randint(1, 31))))
+    plan = [{"id": next(numero), "usuario_id": uid, "fecha": fecha(40, 40), "concepto": f"Cosa {n}", "categoria": "comida",
+             "presupuesto": azar.choice((50000.0, 120000.0)), "semanal": azar.random() < 0.5,
+             "medio_pago": azar.choice(("tarjeta", "tarjeta", "efectivo", None))} for n in range(azar.randint(1, 10))]
+    gastos = [{"id": next(numero), "usuario_id": uid, "fecha": fecha(90, 0) + azar.choice(("", " 23:59:59")), "tipo": "gasto",
+               "subtipo": "comida", "monto": azar.choice((8000.0, 50000.0, 300000.0)),
+               "medio_pago": azar.choice(("tarjeta", "tarjeta", "tarjeta", "debito", None)), "cuotas": azar.choice((None, 1, 1, 3, 12, 60)),
+               "sin_interes": azar.random() < 0.2, "plan_id": azar.choice((None, plan[0]["id"], plan[-1]["id"]))}
+              for _ in range(azar.randint(1, 13))]
+    return SimpleNamespace(
+        uid=uid, corte=corte, pago=pago, desde=fecha(90, 0), plan=plan, gastos=gastos,
+        saldos={azar.choice(("2027-01", "2027-03", "2027-05")): azar.choice((0, 90000, 180000)) for _ in range(2)},
+        tasas={mes: azar.choice((1.5, 2.1, 2.9)) for mes in ("2026-11", "2027-01", "2027-02") if azar.random() < 0.6})
+
+
+def guardar_tarjetas(personas):
+    """Deja en la base lo de esas personas, y nada más."""
+    with db.conectar() as con:
+        for tabla in ("plan", "transacciones", "saldos_tarjeta", "tasas"):
+            con.execute(f"DELETE FROM {tabla}")
+        for p in personas:
+            con.execute("UPDATE usuarios SET corte_tarjeta = ?, pago_tarjeta = ?, tarjeta_desde = ? WHERE telegram_id = ?",
+                        (p.corte, p.pago, p.desde, p.uid))
+            filas = {"plan": p.plan, "transacciones": p.gastos,
+                     "saldos_tarjeta": [{"usuario_id": p.uid, "mes": mes, "saldo": saldo} for mes, saldo in p.saldos.items()],
+                     "tasas": [{"usuario_id": p.uid, "mes": mes, "tasa_ea": 28, "tasa_mes": tasa} for mes, tasa in p.tasas.items()]}
+            for tabla, suyas in filas.items():
+                for f in suyas:
+                    con.execute(f"INSERT INTO {tabla} ({', '.join(f)}) VALUES ({', '.join(f':{c}' for c in f)})", f)
+
+
+def factura_aparte(p, hoy):
+    """Lo que debe decir el bot de la tarjeta de una persona, hecho con otro código: sin SQL, y caminando los días de uno en uno.
+    Devuelve sus facturas, {el día en que se paga: lo que trae}, y en cuál se paga cada cosa de su plan."""
     un_dia = datetime.timedelta(days=1)
 
     def cae(fecha, numero):
@@ -5824,71 +5868,80 @@ def factura_aparte(gastos, plan, saldos, tasas, corte, pago, desde, hoy):
         while not cae(fecha, numero):
             fecha += un_dia
         return fecha
-    facturas = collections.defaultdict(lambda: {"tu_saldo": None, "cuotas_anteriores": 0, "compras": 0, "pendientes_plan": 0, "intereses": 0})
-    for g in gastos:
-        if g["medio_pago"] == "tarjeta" and g["fecha"] >= str(desde):
-            cuotas, cierra_ = g["cuotas"] or 1, sigue(datetime.date.fromisoformat(g["fecha"][:10]), corte)
-            tasa = [t for mes, t in sorted(tasas.items()) if mes <= g["fecha"][:7]][-1:] or [0]
-            valores = bot.valor_cuotas(g["monto"], cuotas, 0 if g["sin_interes"] else tasa[0])
-            for n, valor in enumerate(valores):
+
+    def se_paga(cierra_):
+        return str(sigue(cierra_ if p.pago > p.corte and cae(cierra_, p.pago) else cierra_ + un_dia, p.pago))
+    facturas = collections.defaultdict(lambda: {"cuotas_anteriores": 0, "compras": 0, "pendientes_plan": 0, "intereses": 0, "meses": set()})
+    for g in p.gastos:
+        if g["medio_pago"] == "tarjeta" and g["fecha"] >= p.desde:
+            cuotas, cierra_ = g["cuotas"] or 1, sigue(datetime.date.fromisoformat(g["fecha"][:10]), p.corte)
+            tasa = [t for mes, t in sorted(p.tasas.items()) if mes <= g["fecha"][:7]][-1:] or [0]
+            for n, valor in enumerate(bot.valor_cuotas(g["monto"], cuotas, 0 if g["sin_interes"] else tasa[0])):
                 facturas[cierra_]["cuotas_anteriores" if n else "compras"] += valor
                 facturas[cierra_]["intereses"] += valor - g["monto"] / cuotas
-                cierra_ = sigue(cierra_ + un_dia, corte)
-    for p in plan:
-        fecha, van = datetime.date.fromisoformat(p["fecha"]), sum(g["monto"] for g in gastos if g["plan_id"] == p["id"])
-        termino = fecha + 6 * un_dia < hoy if p["semanal"] else False
-        if p["medio_pago"] == "tarjeta" and van <= p["presupuesto"] - 1 and not termino:
-            facturas[sigue(max(fecha, hoy), corte)]["pendientes_plan"] += p["presupuesto"] - van
-    listas, cierra_ = {}, sigue(datetime.date(2026, 6, 1), corte)
+                if cuotas > 1 and not g["sin_interes"]:
+                    facturas[cierra_]["meses"].add(g["fecha"][:7])
+                cierra_ = sigue(cierra_ + un_dia, p.corte)
+    paga_el = {}
+    for cosa_ in p.plan:
+        suyos = sorted((g for g in p.gastos if g["plan_id"] == cosa_["id"]), key=lambda g: (g["fecha"], g["id"]))
+        van, fecha = sum(g["monto"] for g in suyos), datetime.date.fromisoformat(cosa_["fecha"])
+        termino = cosa_["semanal"] and fecha + 6 * un_dia < hoy
+        medio, cuando = cosa_["medio_pago"], None if termino else max(fecha, hoy)
+        if suyos and (van > cosa_["presupuesto"] - 1 or termino):  # ya está hecha: vale cómo y cuándo se pagó de verdad
+            medio, cuando = suyos[-1]["medio_pago"], datetime.date.fromisoformat(suyos[-1]["fecha"][:10])
+        elif medio == "tarjeta" and cuando:
+            facturas[sigue(cuando, p.corte)]["pendientes_plan"] += cosa_["presupuesto"] - van
+        paga_el[cosa_["id"]] = se_paga(sigue(cuando, p.corte)) if medio == "tarjeta" and cuando else None
+    listas, cierra_ = {}, sigue(datetime.date(2026, 6, 1), p.corte)
     while cierra_ < datetime.date(2029, 1, 1):
-        se_paga = sigue(cierra_ if pago > corte and cae(cierra_, pago) else cierra_ + un_dia, pago)
-        facturas[cierra_]["tu_saldo"] = saldos.get(str(se_paga)[:7])
-        listas[str(se_paga)] = facturas[cierra_] | {"corte_hasta": str(cierra_)}
-        cierra_ = sigue(cierra_ + un_dia, corte)
-    return listas
+        listas[se_paga(cierra_)] = facturas[cierra_] | {"tu_saldo": p.saldos.get(se_paga(cierra_)[:7]), "corte_hasta": str(cierra_)}
+        cierra_ = sigue(cierra_ + un_dia, p.corte)
+    return listas, paga_el
 
 
 async def prueba_factura_aparte():
-    """v_tarjeta dice lo mismo que una cuenta hecha con otro código, con compras, planes y tarjetas al azar."""
+    """La factura dice lo mismo que una cuenta hecha con otro código, con tarjetas, compras y planes al azar. Son dos personas en
+    la misma base, cada una con lo suyo: si algo de una se mezcla con lo de la otra, no da lo mismo."""
     base_nueva()
-    azar, casos, bien, vistos = random.Random(6), 60, 0, collections.Counter()
-    for _ in range(casos):
-        hoy = datetime.date(2027, 1, 1) + datetime.timedelta(azar.randrange(120))
+    azar, casos, bien, vistos = random.Random(6), 40, collections.Counter(), collections.Counter()
+    partes = ("tu_saldo", "cuotas_anteriores", "compras", "pendientes_plan")
 
-        def fecha(antes, despues, hoy=hoy):
-            return str(hoy + datetime.timedelta(azar.randint(-antes, despues)))
-        corte, pago = azar.choice(((20, 10), (5, 25), (31, 15), (29, 30), (azar.randint(1, 31), azar.randint(1, 31))))
-        desde, saldos = fecha(60, 0), {azar.choice(("2027-01", "2027-03", "2027-05")): azar.choice((0, 180000)) for _ in range(2)}
-        plan = [{"id": n, "usuario_id": ADMIN, "fecha": fecha(40, 40), "concepto": f"Cosa {n}", "presupuesto": azar.choice((50000.0, 120000.0)),
-                 "categoria": "comida", "semanal": azar.random() < 0.5, "medio_pago": azar.choice(("tarjeta", "tarjeta", "efectivo", None))}
-                for n in range(1, azar.randrange(2, 12))]
-        gastos = [{"id": n, "usuario_id": ADMIN, "fecha": fecha(90, 0) + azar.choice(("", " 23:59:59")), "tipo": "gasto", "subtipo": "comida",
-                   "monto": azar.choice((8000.0, 50000.0, 300000.0)), "medio_pago": azar.choice(("tarjeta", "tarjeta", "tarjeta", "debito", None)),
-                   "cuotas": azar.choice((None, 1, 1, 3, 12, 60)), "sin_interes": azar.random() < 0.2,
-                   "plan_id": azar.choice((None, plan[0]["id"], plan[-1]["id"]))} for n in range(1, azar.randrange(2, 15))]
-        tasas = {mes: 2.0 + n / 10 for n, mes in enumerate(("2026-11", "2027-01", "2027-02")) if azar.random() < 0.6}
-        with db.conectar() as con:
-            con.execute("UPDATE usuarios SET corte_tarjeta = ?, pago_tarjeta = ?, tarjeta_desde = ? WHERE telegram_id = ?", (corte, pago, desde, ADMIN))
-            filas = {"plan": plan, "transacciones": gastos, "saldos_tarjeta": [{"usuario_id": ADMIN, "mes": mes, "saldo": s} for mes, s in saldos.items()],
-                     "tasas": [{"usuario_id": ADMIN, "mes": mes, "tasa_ea": 28, "tasa_mes": tasa} for mes, tasa in tasas.items()]}
-            for tabla, suyas in filas.items():
-                con.execute(f"DELETE FROM {tabla}")
-                for f in suyas:
-                    con.execute(f"INSERT INTO {tabla} ({', '.join(f)}) VALUES ({', '.join(f':{c}' for c in f)})", f)
+    def coincide(dice_, debe):
+        """El bot redondea cada parte a pesos, y el total es la suma de lo que se ve."""
+        return (all(abs((dice_[c] or 0) - (debe[c] or 0)) < 0.51 for c in (*partes, "intereses")) and dice_["corte_hasta"] == debe["corte_hasta"]
+                and (dice_["tu_saldo"] is None) == (debe["tu_saldo"] is None) and dice_["total_estimado"] == sum(dice_[c] or 0 for c in partes))
+    for _ in range(casos):
+        hoy, numero = datetime.date(2027, 1, 1) + datetime.timedelta(azar.randrange(120)), itertools.count(1)
+        una, otra = tarjeta_al_azar(azar, ADMIN, hoy, numero), tarjeta_al_azar(azar, ANA, hoy, numero)
+        # El bot nunca une un gasto con el plan de otra persona. Pero si llegara a pasar, no cuenta en el plan de nadie
+        una.gastos[0]["plan_id"], otra.gastos[0]["plan_id"] = otra.plan[0]["id"], una.plan[0]["id"]
+        guardar_tarjetas([una, otra])
         reloj_de_la_base(hoy)
-        debe, dice_, igual = factura_aparte(gastos, plan, saldos, tasas, corte, pago, desde, hoy), vista("v_tarjeta", clave="fecha_pago"), True
-        for se_paga, f in debe.items():
-            suya, partes = dice_.pop(se_paga, None), [f["tu_saldo"] or 0, *(f[c] for c in ("cuotas_anteriores", "compras", "pendientes_plan"))]
-            if suya is None:
-                igual = igual and sum(partes) == 0
-                continue
-            igual = (igual and all(abs((suya[c] or 0) - (f[c] or 0)) < 0.51 for c in f if c != "corte_hasta") and suya["corte_hasta"] == f["corte_hasta"]
-                     and (suya["tu_saldo"] is None) == (f["tu_saldo"] is None) and sum(partes) > 0
-                     and suya["total_estimado"] == (suya["tu_saldo"] or 0) + suya["cuotas_anteriores"] + suya["compras"] + suya["pendientes_plan"])
-            vistos.update(c for c in f if f[c])
-        bien += igual and all(se_paga > "2029" for se_paga in dice_)
-    revisar(bien == casos, f"en {casos} casos al azar, las facturas dan lo mismo que la cuenta aparte ({bien})")
-    revisar(len(vistos) == 6 and min(vistos.values()) > 20, f"y hubo de todo (lo que menos salió, en {min(vistos.values())} facturas)")
+        for p in (una, otra):
+            debe, paga_el = factura_aparte(p, hoy)
+            con_algo = {cuando for cuando, f in debe.items() if any(f[c] for c in partes) and cuando < "2029"}
+            dice_ = vista("v_tarjeta", p.uid, "fecha_pago")
+            bien["v_tarjeta"] += {f for f in dice_ if f < "2029"} == con_algo and all(coincide(dice_[f], debe[f]) for f in con_algo)
+            bien["db.factura()"] += all(coincide(db.factura(p.uid, cuando[:7]), debe[cuando]) for cuando in debe if "2026-12" < cuando < "2027-06")
+
+            with db.conectar() as con:
+                filas = con.execute("SELECT id, se_paga_el FROM v_plan WHERE usuario_id = ?", (p.uid,)).fetchall()
+            bien["«se paga el», de v_plan,"] += collections.Counter(map(tuple, filas)) == collections.Counter(paga_el.items())
+
+            desde, hasta = [str(hoy - datetime.timedelta(azar.randint(*dias))) for dias in ((20, 100), (-5, 25))]
+            faltan = [g["id"] for g in sorted(p.gastos, key=lambda g: (g["fecha"], g["id"])) if max(desde, p.desde) <= g["fecha"][:10] <= hasta
+                      and (g["medio_pago"] is None or (g["medio_pago"] == "tarjeta" and g["cuotas"] is None))]
+            bien["db.sin_completar()"] += [g["id"] for g in db.sin_completar(p.uid, desde, hasta)] == faltan
+
+            primera, ultima = sorted(azar.sample(sorted(debe)[4:16], 2))
+            meses = sorted(set().union(*(f["meses"] for cuando, f in debe.items() if primera <= cuando <= ultima)))
+            bien["db.meses_con_intereses()"] += db.meses_con_intereses(p.uid, debe[primera], debe[ultima]) == meses
+            vistos.update(c for f in debe.values() for c in (*partes, "intereses") if f[c])
+            vistos.update({"se_paga_el": sum(map(bool, paga_el.values())), "faltan": bool(faltan), "meses": bool(meses)})
+    for que, cuantas in bien.items():
+        revisar(cuantas == casos * 2, f"{que} dice lo mismo que la cuenta aparte, en {casos} casos al azar de dos personas ({cuantas} de {casos * 2})")
+    revisar(len(vistos) == 8 and min(vistos.values()) > 20, f"y hubo de todo (lo que menos salió, {min(vistos.values())} veces)")
 
 
 # ---- /dashboard: el dashboard es otro proyecto, y busca los códigos en la vista v_cuentas
