@@ -12,6 +12,7 @@
 #     Al registrar un gasto, te pregunta si es alguno de los que tenías planeados (parecidos.py).
 #   * El día 1 manda el reporte del mes que terminó y trae los topes del mes anterior. Si el bot
 #     estaba apagado o sin internet, lo intenta otra vez más tarde.
+#   * /dashboard da un código para entrar al dashboard, que es otro proyecto. Él lo busca en la base (db.py).
 #   * Los turnos de trabajo van a una hoja de Google Sheets (solo el administrador).
 #
 # "Hoy" es siempre la fecha en Colombia en que se mandó el mensaje, aunque el bot lo lea después.
@@ -55,6 +56,7 @@ TOKEN = os.getenv("TELEGRAM_TOKEN")
 ADMIN_ID = int(os.getenv("MI_TELEGRAM_ID", "0") or 0)
 NOMBRE_HOJA = os.getenv("HOJA_NOMINA", "").strip() or "Nomina"   # tu archivo de nómina en Google Drive
 PESTANA_NOMINA = "Registro_Bot"
+DASHBOARD_URL = os.getenv("DASHBOARD_URL", "").strip()   # vacía: el dashboard todavía no está listo
 ZONA = ZoneInfo("America/Bogota")
 HTML = ParseMode.HTML
 PREGUNTA_PLAN = "🔗 ¿Es de tu plan?"
@@ -274,6 +276,8 @@ def texto_ayuda(fila: dict) -> str:
         "/exportar – todos tus movimientos en Excel\n"
         "/gasto 15000 comida Almuerzo – registrar sin IA"
     )
+    if DASHBOARD_URL:
+        texto += "\n/dashboard – un código para entrar al dashboard"
     if es_admin(fila):
         texto += ("\n\n<b>Solo tú</b>\n/turno HED 2 – horas a la nómina\n/usuarios – cuentas y solicitudes\n"
                   "/aprobar ID y /rechazar ID – responder una solicitud")
@@ -1553,6 +1557,28 @@ async def exportar_excel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.warning("No pude borrar el «Generando…»: %s", e)
 
 
+# ============================================================================ dashboard
+
+async def dar_codigo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/dashboard: un código para entrar al dashboard. El código no se escribe en el registro del servidor."""
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    if not DASHBOARD_URL:
+        await update.message.reply_text("El dashboard todavía no está listo.")
+        return
+    codigo = db.nuevo_codigo(fila["telegram_id"])
+    if codigo is None:  # le quitaron el acceso en este mismo instante
+        return
+    await enviar(context, fila["telegram_id"],
+                 "🔑 Tu código para entrar al dashboard. Tócalo para copiarlo:\n\n"
+                 f"<code>{codigo}</code>\n\n"
+                 f"{esc(DASHBOARD_URL)}\n\n"
+                 f"Dura {db.MINUTOS_CODIGO} minutos y sirve una sola vez. Si pides otro, este deja de servir.\n"
+                 "⚠️ No lo compartas: quien lo tenga ve tus gastos.",
+                 disable_web_page_preview=True)
+
+
 # ============================================================================ nómina (solo admin)
 
 _sheets = None
@@ -1741,7 +1767,7 @@ async def manejar_error(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def al_iniciar(app):
-    await app.bot.set_my_commands([
+    comandos = [
         BotCommand("mes", "Cómo vas este mes"),
         BotCommand("tope", "Tus topes del mes"),
         BotCommand("plan", "Lo que tienes planeado"),
@@ -1754,7 +1780,10 @@ async def al_iniciar(app):
         BotCommand("exportar", "Tus movimientos en Excel"),
         BotCommand("gasto", "Registrar un gasto sin IA"),
         BotCommand("start", "Ayuda"),
-    ])
+    ]
+    if DASHBOARD_URL:
+        comandos.insert(-1, BotCommand("dashboard", "Un código para entrar al dashboard"))  # antes de «Ayuda»
+    await app.bot.set_my_commands(comandos)
     try:
         ARCHIVO_LISTO.write_text(str(os.getpid()))  # para actualizar.sh: "arranqué y hablé con Telegram"
     except OSError:
@@ -1813,6 +1842,7 @@ def main():
     app.add_handler(CommandHandler("unir", unir_gasto, filters=solo_nuevos))
     app.add_handler(CommandHandler("categorias", ver_categorias, filters=solo_nuevos))
     app.add_handler(CommandHandler("exportar", exportar_excel, filters=solo_nuevos))
+    app.add_handler(CommandHandler("dashboard", dar_codigo, filters=solo_nuevos))
     app.add_handler(CommandHandler("turno", registrar_turno, filters=solo_nuevos))
     app.add_handler(CommandHandler("usuarios", ver_usuarios, filters=solo_nuevos))
     app.add_handler(CommandHandler("aprobar", aprobar, filters=solo_nuevos))

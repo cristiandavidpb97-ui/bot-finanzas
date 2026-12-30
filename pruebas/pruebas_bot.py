@@ -9,6 +9,7 @@ import asyncio
 import atexit
 import contextlib
 import datetime
+import hashlib
 import html
 import io
 import itertools
@@ -26,6 +27,8 @@ import threading
 import time
 import traceback
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -37,13 +40,18 @@ atexit.register(shutil.rmtree, TMP, True)
 # prueba puede llamar a Gemini de verdad.
 os.environ.update(DB_PATH=os.path.join(TMP, "inicial.db"), TELEGRAM_TOKEN="123:ABC", MI_TELEGRAM_ID="111111111",
                   MI_NOMBRE="Admin", HOJA_NOMINA="Nomina de prueba", PISTAS="mascota: Luna; inventada: x",
-                  GEMINI_API_KEY="", GOOGLE_API_KEY="", GEMINI_MODEL="", GEMINI_THINKING="auto")
+                  GEMINI_API_KEY="", GOOGLE_API_KEY="", GEMINI_MODEL="", GEMINI_THINKING="auto",
+                  DASHBOARD_URL=" http://mi-pi.local:8000 ",
+                  TZ="Asia/Tokyo")  # ni UTC ni Colombia: así se nota si algo usa la hora del equipo
+if hasattr(time, "tzset"):  # en Windows no existe
+    time.tzset()
 os.chdir(TMP)
 sys.path.insert(0, RAIZ)
 
 import gspread  # noqa: E402
 import httpx  # noqa: E402
 import openpyxl  # noqa: E402
+from dotenv import dotenv_values  # noqa: E402
 from google.genai import errors, types  # noqa: E402
 from openpyxl.worksheet.worksheet import Worksheet  # noqa: E402
 from telegram import CallbackQuery, Chat, InaccessibleMessage, Update, User  # noqa: E402
@@ -1242,6 +1250,14 @@ CREATE TABLE transacciones (
     tipo TEXT CHECK (tipo IN ('ingreso', 'gasto')), subtipo TEXT, monto REAL, descripcion TEXT, usuario_id INTEGER,
     medio_pago TEXT, plan_id INTEGER, creado TEXT)
 """
+USUARIOS_1_3 = """
+CREATE TABLE usuarios (
+    telegram_id INTEGER PRIMARY KEY, nombre TEXT NOT NULL,
+    rol TEXT NOT NULL DEFAULT 'usuario' CHECK (rol IN ('admin', 'usuario')),
+    estado TEXT NOT NULL DEFAULT 'pendiente' CHECK (estado IN ('pendiente', 'activo', 'rechazado')),
+    creado TEXT NOT NULL DEFAULT (datetime('now')), reportes INTEGER NOT NULL DEFAULT 1, corte_tarjeta INTEGER,
+    pago_tarjeta INTEGER, hoja_nomina TEXT)
+"""
 VISTAS_1_3 = """
 DROP VIEW IF EXISTS v_movimientos;
 CREATE VIEW v_movimientos AS
@@ -1272,6 +1288,9 @@ async def prueba_cambio_de_version():
     gasto = ("2026-12-05", "gasto", "comida", 50000, "Mercado", ADMIN, "tarjeta")
     with db.conectar() as con:
         con.execute(TABLA_1_3)
+        con.execute(USUARIOS_1_3)
+        con.executemany("INSERT INTO usuarios (telegram_id, nombre, rol, estado) VALUES (?, ?, ?, 'activo')",
+                        [(ADMIN, "Admin", "admin"), (ANA, "Ana", "usuario")])
         con.execute(GUARDAR_1_3, gasto)
         con.execute("PRAGMA user_version = 2")
     db.preparar(ADMIN, "Admin")
@@ -1280,25 +1299,31 @@ async def prueba_cambio_de_version():
     revisar([(x["monto"], x["medio_pago"], x["cuotas"], x["sin_interes"]) for x in m] == [(50000, "tarjeta", None, 0)],
             "una base de la 1.3 recibe las columnas nuevas y conserva sus gastos")
     revisar("3 cuotas" in await comando(bot.fijar_cuotas, f"{m[0]['id']} 3"), "y se les pueden poner cuotas")
+    codigo = db.nuevo_codigo(ANA)
+    revisar({uid: c for uid, (c, _) in en_el_dashboard().items()} == {ADMIN: None, ANA: sha256(codigo)},
+            "sus cuentas siguen aprobadas y pueden pedir un código para el dashboard")
 
     vieja = db.ruta_base()
     base_nueva()
     with db.conectar() as una, db.conectar(vieja) as otra:
-        columnas = [[tuple(c) for c in con.execute("PRAGMA table_info(transacciones)")] for con in (una, otra)]
+        columnas = [[tuple(c) for t in ("transacciones", "usuarios") for c in con.execute(f"PRAGMA table_info({t})")]
+                    for con in (una, otra)]
         nombres = [{f["name"] for f in con.execute("SELECT name FROM sqlite_master")} for con in (una, otra)]
-    revisar(columnas[0] == columnas[1] and nombres[0] == nombres[1] and {"plan", "plan_detalle", "idx_mov_plan"} <= nombres[0],
+    revisar(columnas[0] == columnas[1] and nombres[0] == nombres[1]
+            and {"plan", "plan_detalle", "idx_mov_plan", "v_cuentas"} <= nombres[0],
             "una base nueva y una actualizada quedan con las mismas tablas, vistas y columnas")
     revisar("v_plan" not in nombres[0], "v_plan no existe todavía: el dashboard la lee apenas aparezca")
 
     db.fijar_tasa(ADMIN, "2026-12", 28)
     compra = db.agregar_movimiento(ADMIN, "2026-12-18", "gasto", "salidas", 300000, "Concierto", "tarjeta", 3)
     db.guardar_plan(ADMIN, [planeado("Concierto", 300000)], [])
+    db.nuevo_codigo(ADMIN)
     with db.conectar() as con:
         con.execute("UPDATE transacciones SET plan_id = (SELECT id FROM plan) WHERE id = ?", (compra,))
 
     def vistas(con):
         return [[tuple(f) for f in con.execute(f"SELECT * FROM {v} ORDER BY 1, 2, 3")]
-                for v in ("v_movimientos", "v_presupuesto_mes", "plan_detalle")]
+                for v in ("v_movimientos", "v_presupuesto_mes", "plan_detalle", "v_cuentas")]
     with db.conectar() as con:  # aquí trabaja la 1.3
         antes = vistas(con)
         db.ejecutar_sql(con, VISTAS_1_3)
@@ -2658,8 +2683,8 @@ async def prueba_botones_del_plan():
 class TelegramFalso:
     """Un Telegram de mentira para la librería de verdad: contesta cada llamada y anota lo que mandó el bot."""
 
-    def __init__(self, archivo):
-        self.archivo, self.enviado = archivo, []
+    def __init__(self, archivo=b""):
+        self.archivo, self.enviado, self.datos, self.a_medias = archivo, [], {}, False
 
     async def do_request(self, url, method, request_data=None, *args, **kwargs):
         if "/file/bot" in url:
@@ -2671,9 +2696,11 @@ class TelegramFalso:
         elif metodo == "getFile":
             resultado = {"file_id": "abc", "file_unique_id": "abc", "file_path": "documents/plan.xlsx"}
         elif metodo in ("sendMessage", "editMessageText"):
+            self.datos = datos
             self.enviado.append((datos["chat_id"], datos["text"]))
             resultado = self.mensaje(datos["chat_id"], datos.get("message_id", next(_numero)), text=datos["text"])
-        return 200, json.dumps({"ok": True, "result": resultado}).encode()
+        respuesta = json.dumps({"ok": True, "result": resultado}).encode()
+        return 200, respuesta[:-1] if self.a_medias else respuesta
 
     @staticmethod
     def mensaje(uid, numero, **contenido):
@@ -2681,15 +2708,32 @@ class TelegramFalso:
                 "from": {"id": uid, "is_bot": False, "first_name": "Alguien"}, **contenido}
 
 
-async def prueba_plan_de_punta_a_punta():
-    """Con la librería de Telegram de verdad: llega el Excel y, mientras se lee, el bot les contesta a los demás."""
-    aplicaciones, contenido = [], excel(planeo(el(28), "Droguería"))
+@contextlib.asynccontextmanager
+async def bot_prendido(telegram):
+    """El bot completo, con una base nueva y la librería de Telegram de verdad, el 18 de diciembre. Entrega una función para
+    que le llegue algo: un mensaje o el toque de un botón."""
+    aplicaciones = []
     os.environ["DB_PATH"] = os.path.join(TMP, f"base_{next(_numero)}.db")
     with patch("telegram.ext.Application.run_polling", lambda app, **_: aplicaciones.append(app)), patch("logging.basicConfig"):
         bot.main()
     db.registrar_pendiente(ANA, "Ana")
     db.cambiar_estado(ANA, "activo")
-    app, telegram = aplicaciones[0], TelegramFalso(contenido)
+    app = aplicaciones[0]
+
+    async def llega(**que):
+        await app.process_update(Update.de_json({"update_id": next(_numero), **que}, app.bot))
+    with patch.object(HTTPXRequest, "do_request", lambda self, *a, **kw: telegram.do_request(*a, **kw)), dia(2026, 12, 18):
+        await app.initialize()
+        await app.start()
+        yield llega
+        await app.stop()
+        await app.shutdown()
+
+
+async def prueba_plan_de_punta_a_punta():
+    """Con la librería de Telegram de verdad: llega el Excel y, mientras se lee, el bot les contesta a los demás."""
+    contenido = excel(planeo(el(28), "Droguería"))
+    telegram = TelegramFalso(contenido)
     leyendo, siga, leer = threading.Event(), threading.Event(), plan_excel.leer
 
     def leer_despacio(datos):
@@ -2697,18 +2741,13 @@ async def prueba_plan_de_punta_a_punta():
         siga.wait(20)
         return leer(datos)
 
-    async def llega(**que):
-        await app.process_update(Update.de_json({"update_id": next(_numero), **que}, app.bot))
-
     async def hasta(que_pase):
         async with asyncio.timeout(30):  # si nunca pasa, la prueba falla en vez de quedarse esperando
             while not que_pase():
                 await asyncio.sleep(0.01)
     documento = {"file_id": "abc", "file_unique_id": "abc", "file_name": "plan.xlsx", "file_size": len(contenido)}
     orden = {"text": "/plan", "entities": [{"type": "bot_command", "offset": 0, "length": 5}]}
-    with patch.object(HTTPXRequest, "do_request", lambda self, *a, **kw: telegram.do_request(*a, **kw)), dia(2026, 12, 18):
-        await app.initialize()
-        await app.start()
+    async with bot_prendido(telegram) as llega:
         with patch.object(plan_excel, "leer", leer_despacio):
             await llega(message=telegram.mensaje(ADMIN, 77, document=documento))
             await hasta(leyendo.is_set)
@@ -2741,8 +2780,190 @@ async def prueba_plan_de_punta_a_punta():
             f"📝 Droguería &amp; &lt;3\n\n🔗 {numero} · Droguería: van $35.000 de $50.000, faltan compras\n💳 Medio de pago: Débito")
                 and pregunta.endswith("\n\n🔗 ¿Es de tu plan?") and ultimo("plan_id", "medio_pago") == (numero, "debito"),
                 "después registra un gasto, lo une con el plan y dice cómo lo pagó, todo en el mismo mensaje")
-        await app.stop()
-        await app.shutdown()
+
+
+# ---- /dashboard: el dashboard es otro proyecto, y busca los códigos en la vista v_cuentas
+
+def en_el_dashboard():
+    """{persona: (código, cuándo vence)} en v_cuentas. El dashboard abre la base solo para leer."""
+    with contextlib.closing(sqlite3.connect(Path(db.ruta_base()).as_uri() + "?mode=ro", uri=True)) as con:
+        return {uid: (codigo, vence) for uid, codigo, vence in con.execute("SELECT usuario_id, codigo, codigo_vence FROM v_cuentas")}
+
+
+def sha256(codigo):
+    return hashlib.sha256(codigo.encode()).hexdigest()
+
+
+def codigo_en(texto):
+    """El código que trae un mensaje de /dashboard."""
+    return re.search(r"<code>(\d{8})</code>", texto)[1]
+
+
+async def pide_codigo(uid=ADMIN, c=None):
+    """Alguien aprobado escribe /dashboard. Devuelve el código que le llegó."""
+    c = c or contexto()
+    await bot.dar_codigo(escribe("/dashboard", uid), c)
+    return codigo_en(avisos(c)[-1])
+
+
+async def prueba_dashboard():
+    base_nueva()
+    revisar(bot.DASHBOARD_URL == "http://mi-pi.local:8000", "la dirección sale de DASHBOARD_URL")
+    revisar(en_el_dashboard() == {ADMIN: (None, None), ANA: (None, None)}, "v_cuentas trae una fila por cuenta aprobada, y sin código va vacía")
+    u, c = escribe("/dashboard", ANA), contexto()
+    dos = "En la casa: http://mi-pi.local:8000/?a=1&b=2 · Afuera: https://gastos.example.com"
+    with patch.object(bot, "DASHBOARD_URL", dos), patch.object(db.secrets, "randbelow", side_effect=[42]) as azar:
+        await bot.dar_codigo(u, c)
+    enviado = c.bot.send_message.await_args
+    revisar(enviado.args == (ANA, (
+        "🔑 Tu código para entrar al dashboard. Tócalo para copiarlo:\n\n<code>00000042</code>\n\n"
+        "En la casa: http://mi-pi.local:8000/?a=1&amp;b=2 · Afuera: https://gastos.example.com\n\n"
+        "Dura 10 minutos y sirve una sola vez. Si pides otro, este deja de servir.\n"
+        "⚠️ No lo compartas: quien lo tenga ve tus gastos.")) and enviado.kwargs["parse_mode"] == "HTML"
+            and c.bot.send_message.await_count == 1 and not u.message.enviados,
+            "/dashboard manda un código que se copia con un toque, y la dirección tal como está en el .env")
+    revisar(azar.call_args.args == (100_000_000,), "el código sale de secrets, entre cien millones")
+    with db.conectar() as con:
+        fila = con.execute("SELECT * FROM v_cuentas WHERE usuario_id = ?", (ANA,)).fetchone()
+    # El SHA-256 de 00000042 sale de sha256sum, y no del código que se prueba
+    revisar(fila.keys() == ["usuario_id", "nombre", "codigo", "codigo_vence"] and tuple(fila)[:3]
+            == (ANA, "Ana", "9eb28d78bf031f585fa27cc8a86d417e050cf8a09c933feb73bbfdc756568561"),
+            "en v_cuentas queda su SHA-256, en hexadecimal")
+
+    def reloj():  # en UTC
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+
+    def pasan(segundos):
+        """Como si el administrador hubiera pedido su código hace ese tiempo más."""
+        with db.conectar() as con:
+            con.execute("UPDATE usuarios SET codigo_vence = datetime(codigo_vence, ?) WHERE telegram_id = ?", (f"-{segundos} seconds", ADMIN))
+    antes, codigo, despues = reloj(), await pide_codigo(), reloj()
+    suyo, vence = en_el_dashboard()[ADMIN]
+    pedido = datetime.datetime.strptime(vence, "%Y-%m-%d %H:%M:%S") - datetime.timedelta(minutes=10)
+    revisar(antes <= str(pedido) <= despues, "vence 10 minutos exactos después de pedirlo, en hora UTC")
+    pasan(9 * 60)
+    a_los_9 = en_el_dashboard()[ADMIN]
+    pasan(60)
+    revisar(suyo == a_los_9[0] == sha256(codigo) and en_el_dashboard()[ADMIN] == (None, None),
+            "a los 9 minutos todavía aparece, y a los 10 ya no")
+
+    primero, segundo = [await pide_codigo() for _ in range(2)]
+    revisar(primero != segundo and en_el_dashboard()[ADMIN][0] == sha256(segundo), "pedir otro cancela el anterior")
+    revisar(en_el_dashboard()[ANA][0] == sha256("00000042"), "y no toca el de los demás")
+    with patch.object(db.secrets, "randbelow", side_effect=[7, 7, 8, 7, 8, 9]):
+        codigos = [await pide_codigo(uid) for uid in (ADMIN, ANA, ADMIN)]
+    revisar(codigos == ["00000007", "00000008", "00000009"], "si al azar sale uno vigente, suyo o de otra persona, saca otro")
+
+    u, c = escribe("/dashboard"), contexto()
+    antes = en_el_dashboard()
+    with patch.object(bot, "DASHBOARD_URL", ""):
+        await bot.dar_codigo(u, c)
+    revisar([e.text for e in u.message.enviados] == ["El dashboard todavía no está listo."] and not avisos(c)
+            and en_el_dashboard() == antes, "sin DASHBOARD_URL en el .env dice que todavía no está listo, y no da un código")
+    ejemplo = re.search(r"(?m)^# (DASHBOARD_URL=(.+))$", Path(RAIZ, ".env.ejemplo").read_text(encoding="utf-8"))
+    revisar(dotenv_values(stream=io.StringIO(ejemplo[1])) == {"DASHBOARD_URL": ejemplo[2]}, "el ejemplo de .env.ejemplo se lee completo")
+
+
+async def prueba_dos_codigos_a_la_vez():
+    base_nueva()
+    c = contexto()
+
+    async def despacio(*_, **__):
+        await asyncio.sleep(0.01)
+    c.bot.send_message.side_effect = despacio
+    await asyncio.gather(*(bot.dar_codigo(escribe("/dashboard", uid), c) for uid in (ADMIN, ANA)))
+    recibio = {a.args[0]: codigo_en(a.args[1]) for a in c.bot.send_message.await_args_list}
+    revisar({uid: codigo for uid, (codigo, _) in en_el_dashboard().items()} == {uid: sha256(recibio[uid]) for uid in (ADMIN, ANA)}
+            and recibio[ADMIN] != recibio[ANA], "si dos piden a la vez, cada uno recibe el suyo y en v_cuentas queda con su cuenta")
+
+    # Dos programas al mismo tiempo, a los que el azar les da el mismo número
+    los_dos, veces = threading.Barrier(2), threading.local()
+
+    def mismo_numero(_):
+        veces.n = getattr(veces, "n", 0) + 1
+        if veces.n == 1:
+            with contextlib.suppress(threading.BrokenBarrierError):
+                los_dos.wait(0.5)  # le da tiempo al otro de entrar. Si van de a uno, como debe ser, no llega
+        return veces.n
+    with patch.object(db.secrets, "randbelow", mismo_numero), ThreadPoolExecutor(2) as hilos:
+        codigos = dict(zip((ADMIN, ANA), hilos.map(db.nuevo_codigo, (ADMIN, ANA)), strict=True))
+    revisar(sorted(codigos.values()) == ["00000001", "00000002"]
+            and {uid: codigo for uid, (codigo, _) in en_el_dashboard().items()} == {uid: sha256(x) for uid, x in codigos.items()},
+            "nunca hay dos iguales, aunque los pidan en el mismo instante")
+
+
+async def prueba_codigo_sin_acceso():
+    base_nueva()
+    db.registrar_pendiente(LAURA, "Laura")
+    for estado, responde in (("pendiente", 1), ("rechazado", 0)):
+        db.cambiar_estado(LAURA, estado)
+        u, c = escribe("/dashboard", LAURA), contexto()
+        await bot.dar_codigo(u, c)
+        revisar(len(u.message.enviados) == responde and all("pendiente" in e.text for e in u.message.enviados) and not avisos(c)
+                and db.nuevo_codigo(LAURA) is None and db.usuario(LAURA)["codigo"] is None and LAURA not in en_el_dashboard(),
+                f"una cuenta en «{estado}» no recibe código ni aparece en v_cuentas")
+    revisar(db.nuevo_codigo(999) is None and set(en_el_dashboard()) == {ADMIN, ANA}, "ni alguien que nunca ha escrito")
+
+    def de_ana():
+        return [db.usuario(ANA)[columna] for columna in ("codigo", "codigo_vence")]
+    suyo = sha256(await pide_codigo(ADMIN))
+    await pide_codigo(ANA)
+    tenia = de_ana()
+    await comando(bot.rechazar, str(ANA))
+    revisar(all(tenia) and de_ana() == [None, None] and ANA not in en_el_dashboard(), "si rechazas a alguien, sale de la vista y se borra su código")
+    await comando(bot.aprobar, str(ANA))
+    revisar(en_el_dashboard()[ANA] == (None, None), "si lo vuelves a aprobar, el código viejo no revive")
+    await pide_codigo(ANA)
+    with db.conectar() as con:  # así rechaza una versión anterior del bot, que no sabe de códigos
+        con.execute("UPDATE usuarios SET estado = 'rechazado' WHERE telegram_id = ?", (ANA,))
+    revisar(ANA not in en_el_dashboard() and all(de_ana()), "si lo rechaza una versión anterior del bot, también sale de la vista")
+    await comando(bot.aprobar, str(ANA))
+    revisar(en_el_dashboard() == {ADMIN: (suyo, db.usuario(ADMIN)["codigo_vence"]), ANA: (None, None)},
+            "y al aprobarlo tampoco revive. El de los demás sigue igual")
+
+    nuevo_codigo = db.nuevo_codigo
+
+    def justo_antes(uid):
+        db.cambiar_estado(uid, "rechazado")
+        return nuevo_codigo(uid)
+    u, c = escribe("/dashboard", ANA), contexto()
+    with patch.object(db, "nuevo_codigo", justo_antes):
+        await bot.dar_codigo(u, c)
+    revisar(not u.message.enviados and not avisos(c) and de_ana() == [None, None], "si lo rechazas justo cuando lo pide, no le llega nada")
+
+
+async def prueba_codigo_sin_rastro():
+    """En la base queda solo el SHA-256 y en el registro del servidor no queda nada."""
+    base_nueva()
+    with contextlib.closing(sqlite3.connect(db.ruta_base())) as lector:
+        lector.execute("SELECT COUNT(*) FROM usuarios").fetchone()  # mientras alguien la lea, lo último queda en el archivo -wal
+        pantalla = io.StringIO()  # lo que el bot escriba en la pantalla también va al registro del servidor
+        with (patch.object(db.secrets, "randbelow", side_effect=[90817263]), TestLog("") as log,
+              contextlib.redirect_stdout(pantalla), contextlib.redirect_stderr(pantalla)):
+            codigo = await pide_codigo()
+        archivos = sorted(Path(TMP).glob(Path(db.ruta_base()).name + "*"))
+        en_disco, en_tablas = b"".join(a.read_bytes() for a in archivos), "\n".join(lector.iterdump())
+    revisar(len(archivos) == 3 and all(sha256(codigo) in x for x in (en_disco.decode("latin-1"), en_tablas))
+            and not any(codigo in x for x in (en_disco.decode("latin-1"), en_tablas)), "en la base queda su SHA-256, y el código no está en ninguna parte")
+    revisar(log.texto + pantalla.getvalue() == "", "en el registro no queda nada")
+    with TestLog("") as log:
+        codigo = await pide_codigo(c=contexto(falla=TimedOut("lento")))
+    revisar("No pude enviarle un mensaje" in log.texto and codigo not in log.texto, "si Telegram falla queda la falla, sin el código")
+
+    telegram = TelegramFalso()
+    async with bot_prendido(telegram) as llega:  # con la librería de verdad
+        pide = {"text": "/dashboard", "entities": [{"type": "bot_command", "offset": 0, "length": 10}]}
+        with TestLog("") as log:
+            await llega(message=telegram.mensaje(ANA, 90, **pide))
+        a_quien, texto = telegram.enviado[-1]
+        revisar(a_quien == ANA and en_el_dashboard()[ANA][0] == sha256(codigo_en(texto)) and not log.texto
+                and telegram.datos["link_preview_options"] == {"is_disabled": True}, "a cada quien le llega el suyo, sin una vista previa de la página")
+        telegram.a_medias = True
+        with TestLog("") as log:
+            await llega(message=telegram.mensaje(ANA, 91, **pide))
+        codigo = codigo_en(telegram.enviado[-1][1])
+        revisar(len(telegram.enviado) == 2 and "Invalid server response" in log.texto and codigo not in log.texto,
+                "si la respuesta de Telegram, que repite el mensaje, llega cortada, el código tampoco queda en el registro")
 
 
 async def prueba_consultas():
@@ -3192,8 +3413,12 @@ async def prueba_arranque():
     pendiente = escribe("cena 45 mil")  # lo escribió el 31 por la noche, con el bot apagado
     pendiente.message.date = datetime.datetime(2026, 12, 31, 22, tzinfo=bot.ZONA)
     with dia(2027, 1, 1, 10):
-        await bot.al_iniciar(app)
-        menu = {c.command for c in app.bot.set_my_commands.await_args.args[0]}
+        menu, ayuda = {}, {}
+        for direccion in ("http://mi-pi.local:8000", ""):
+            with patch.object(bot, "DASHBOARD_URL", direccion):
+                await bot.al_iniciar(app)
+                menu[direccion] = [c.command for c in app.bot.set_my_commands.await_args.args[0]]
+                ayuda[direccion] = re.findall(r"(?m)^/(\w+)", bot.texto_ayuda({"nombre": "Ana", "rol": "usuario"}))
         antes = app.bot.send_message.await_count
         with patch.object(ia_gemini, "interpretar_texto", entiende(monto=45000.0, fecha="2026-12-31")):
             await bot.procesar_texto(pendiente, contexto())
@@ -3265,12 +3490,17 @@ async def prueba_arranque():
     revisar(sorted(h.pattern.pattern for h in manejadores if isinstance(h, CallbackQueryHandler))
             == ["^acceso:", "^cierre:", "^cuotas:", "^gasto:", "^medio:", "^otros:", "^plan:", "^tasa:", "^unir:", "^verplan:"],
             "los diez tipos de botón están conectados")
-    revisar(len(comandos) == 19 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
+    revisar(len(comandos) == 20 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
                                         if not isinstance(h, CallbackQueryHandler)),
-            "los 19 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")
-    ayuda = set(re.findall(r"(?m)^/(\w+)", bot.texto_ayuda({"nombre": "Ana", "rol": "usuario"})))
-    revisar(menu - {"start"} == ayuda and menu <= {c for h in comandos for c in h.commands},
+            "los 20 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")
+    con, sin = menu
+    revisar(menu[con] == [*ayuda[con], "start"] and set(menu[con]) <= {c for h in comandos for c in h.commands},
             "el menú y la ayuda tienen los mismos comandos, y todos existen")
+    revisar(menu[sin] == [*ayuda[sin], "start"] and set(menu[con]) - set(menu[sin]) == {"dashboard"},
+            "sin DASHBOARD_URL, /dashboard no sale en el menú ni en la ayuda")
+    ayudas = [bot.texto_ayuda({"nombre": "Ana", "rol": rol}) for rol in ("usuario", "admin")]
+    revisar([sum(f"/{c} " in texto for c in ("turno", "usuarios", "aprobar", "rechazar")) for texto in ayudas] == [0, 4],
+            "los comandos del administrador solo salen en su ayuda")
     db.registrar_pendiente(LAURA, "Laura")
     respuestas = {}
     for estado in ("pendiente", "rechazado"):
@@ -3314,6 +3544,8 @@ async def correr():
               ("Unir, cuando algo falla", prueba_unir_con_fallas), ("/unir", prueba_unir),
               ("Los botones del plan", prueba_botones_del_plan),
               ("El plan, de punta a punta", prueba_plan_de_punta_a_punta),
+              ("/dashboard", prueba_dashboard), ("Dos códigos a la vez", prueba_dos_codigos_a_la_vez),
+              ("Sin acceso no hay código", prueba_codigo_sin_acceso), ("El código no deja rastro", prueba_codigo_sin_rastro),
               ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar),
               ("Tareas del día 1", prueba_dia_1), ("El día 1, si algo falla", prueba_dia_1_con_fallas),
               ("Gemini (sin llamar a Google)", prueba_gemini),
