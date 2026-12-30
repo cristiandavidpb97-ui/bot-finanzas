@@ -392,11 +392,12 @@ El dashboard abre la base solo para leer, y debe correr con el mismo usuario del
   - `ahorro`: presupuesto − gastado − fuera. Negativo es déficit.
   - `en_curso_gastado` y `en_curso_presupuesto`: lo que va a medias.
 - **`v_tarjeta`**, una fila por factura, también las que ya se pagaron. Va en pesos enteros: el total da lo mismo que sumar lo que se ve.
-  - Salen las que tienen algo y, aunque vayan en $0, las dos que muestra `/tarjeta`: la abierta y, hasta el día en que se paga, la que ya cerró sin saldo escrito.
+  - Salen las que tienen algo que sumar y, aunque vayan en $0, las dos que muestra `/tarjeta`: la abierta y, hasta el día en que se paga, la que ya cerró sin saldo escrito.
   - `fecha_pago`, `corte_desde` y `corte_hasta`: cuándo se paga, y las compras de qué días trae.
   - `saldo_previo`: tu saldo más las cuotas siguientes de compras ya registradas. Las dos partes también van solas, en `tu_saldo` y `cuotas_anteriores`. Si `tu_saldo` es NULL, falta escribirlo; si es 0, no trae nada más.
   - `compras`: la primera cuota de lo comprado en ese corte. `pendientes_plan`: lo que falta por comprar del plan (0 si ya cerró).
   - `total_estimado`: la suma de los tres. Los `intereses` ya están dentro de esa suma.
+  - `sin_medio`, `sin_medio_monto` y `sin_cuotas`: lo que avisa `/tarjeta`, en la factura de cada compra. Cuántos gastos y cosas del plan no tienen medio de pago, cuánto suman (eso no está en el total) y cuántas compras sin confirmar cuotas se contaron como 1. Sin mes, `/tarjeta` junta lo de todas, desde tu primer día.
 - **`v_fechas_clave`:** id, fecha, tipo (ingreso, pago_tarjeta), descripcion, esperado, real (NULL mientras no pase), hecho (1 o 0).
 - **`v_cuentas`**, una fila por cuenta aprobada: usuario_id, nombre, codigo (SHA-256 del código vigente, en hexadecimal), codigo_vence (`YYYY-MM-DD HH:MM:SS`, en UTC). Los dos últimos van en NULL si no hay código o si ya venció.
   - El SHA-256 es el de los 8 números como texto, con sus ceros a la izquierda, y va en minúsculas. El de `00000042` empieza por `9eb28d78`.

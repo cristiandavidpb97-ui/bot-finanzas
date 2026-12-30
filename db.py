@@ -265,6 +265,21 @@ def _fecha_pago(cierra: str) -> str:
     return _dia_del_mes(f"date({cierra}, '+' || p.al_otro_mes || ' months')", "p.pago")
 
 
+PASO_FALTAN = f"""faltan AS (  -- lo que una factura no puede sumar bien: los gastos y lo pendiente del plan sin medio de pago, y las
+              -- compras con tarjeta sin confirmar las cuotas. v_tarjeta los cuenta y /tarjeta los pregunta, con esta misma regla
+    SELECT t.usuario_id, 'gasto' AS que, t.id, {_cuando_cierra('date(t.fecha)')} AS cierra,
+           (t.medio_pago IS NULL) AS sin_medio, t.monto AS cuanto
+    FROM tarjetas p
+    JOIN transacciones t ON t.usuario_id = p.usuario_id AND t.fecha >= p.desde
+    WHERE t.tipo = 'gasto' AND (t.medio_pago IS NULL OR (t.medio_pago = 'tarjeta' AND t.cuotas IS NULL))
+    UNION ALL
+    SELECT d.usuario_id, 'plan', d.id, {_cuando_cierra('d.dia_compra')}, 1, d.presupuesto - d.van
+    FROM tarjetas p
+    JOIN detalle d ON d.usuario_id = p.usuario_id
+    WHERE NOT d.hecho AND d.medio_pago IS NULL AND d.dia_compra IS NOT NULL
+)"""
+
+
 DIAS_FACTURA = f"""{_fecha_pago('p.cierra')} AS fecha_pago,
        date({_dia_del_mes("date(p.cierra, '-1 month')", 'p.corte')}, '+1 day') AS corte_desde,
        {_dia_del_mes('p.cierra', 'p.corte')} AS corte_hasta"""
@@ -393,31 +408,38 @@ en_cuotas AS (  -- cada cuota, en su factura: siempre el mismo abono, más el in
     FROM creditos c
     JOIN numeros k ON k.n < c.cuotas
 ),
+{PASO_FALTAN},
 partes AS (  -- lo de cada factura, en renglones que después se suman
     SELECT usuario_id, cierra, NULL AS saldo, iif(n > 0, abono + interes, 0) AS anteriores, iif(n = 0, abono + interes, 0) AS compras,
-           0 AS pendientes, interes
+           0 AS pendientes, interes, 0 AS sin_medio, 0 AS sin_medio_monto, 0 AS sin_cuotas
     FROM en_cuotas
     UNION ALL
-    SELECT p.usuario_id, {_la_que_se_paga('s.mes')}, s.saldo, 0, 0, 0, 0
+    SELECT p.usuario_id, {_la_que_se_paga('s.mes')}, s.saldo, 0, 0, 0, 0, 0, 0, 0
     FROM tarjetas p
     JOIN saldos_tarjeta s ON s.usuario_id = p.usuario_id
     UNION ALL
-    SELECT p.usuario_id, {_cuando_cierra('d.dia_compra')}, NULL, 0, 0, d.presupuesto - d.van, 0
+    SELECT p.usuario_id, {_cuando_cierra('d.dia_compra')}, NULL, 0, 0, d.presupuesto - d.van, 0, 0, 0, 0
     FROM tarjetas p
     JOIN detalle d ON d.usuario_id = p.usuario_id
     WHERE NOT d.hecho AND d.medio_pago = 'tarjeta' AND d.dia_compra IS NOT NULL
+    UNION ALL
+    SELECT usuario_id, cierra, NULL, 0, 0, 0, 0, sin_medio, iif(sin_medio, cuanto, 0), NOT sin_medio
+    FROM faltan
     UNION ALL  -- la abierta y la anterior, por si no traen nada: el WHERE del final dice cuándo salen así
-    SELECT p.usuario_id, date(p.abierta, '-' || k.n || ' months'), NULL, 0, 0, 0, 0
+    SELECT p.usuario_id, date(p.abierta, '-' || k.n || ' months'), NULL, 0, 0, 0, 0, 0, 0, 0
     FROM abiertas p
     JOIN numeros k ON k.n < 2
 ),
 facturas AS (  -- en pesos, sin centavos: así el total siempre da lo mismo que sumar a mano lo que se ve
     SELECT p.*, s.cierra,
-           ROUND(SUM(s.saldo))        AS tu_saldo,  -- NULL si no lo ha escrito, que no es lo mismo que 0
-           ROUND(SUM(s.anteriores))   AS cuotas_anteriores,
-           ROUND(SUM(s.compras))      AS compras,
-           ROUND(SUM(s.pendientes))   AS pendientes_plan,
-           ROUND(SUM(s.interes))      AS intereses
+           ROUND(SUM(s.saldo))            AS tu_saldo,  -- NULL si no lo ha escrito, que no es lo mismo que 0
+           ROUND(SUM(s.anteriores))       AS cuotas_anteriores,
+           ROUND(SUM(s.compras))          AS compras,
+           ROUND(SUM(s.pendientes))       AS pendientes_plan,
+           ROUND(SUM(s.interes))          AS intereses,
+           SUM(s.sin_medio)               AS sin_medio,
+           ROUND(SUM(s.sin_medio_monto))  AS sin_medio_monto,
+           SUM(s.sin_cuotas)              AS sin_cuotas
     FROM partes s
     JOIN abiertas p ON p.usuario_id = s.usuario_id
     GROUP BY p.usuario_id, s.cierra
@@ -430,7 +452,10 @@ SELECT p.usuario_id,
        COALESCE(p.tu_saldo, 0) + p.cuotas_anteriores + p.compras + p.pendientes_plan AS total_estimado,
        p.intereses,  -- ya están dentro de los otros
        p.tu_saldo,
-       p.cuotas_anteriores
+       p.cuotas_anteriores,
+       p.sin_medio,  -- cuántas cosas no tienen medio de pago y, al lado, cuánto suman. No están en el total
+       p.sin_medio_monto,
+       p.sin_cuotas  -- estas sí están en el total, como si fueran a 1 cuota
 FROM facturas p
 -- Salen las que tienen algo y la abierta. También la que ya cerró, hasta el día en que se paga, si falta escribir su saldo:
 -- con 0 no, porque la persona ya dijo que no trae nada más
@@ -1130,7 +1155,8 @@ def facturas(usuario_id: int) -> list[dict]:
 
 def factura(usuario_id: int, mes: str | None = None, dia: str | None = None) -> dict | None:
     """Una factura, aunque todavía no tenga nada: la que se paga ese mes o, con 'dia', la de lo que se compra ese día. None si la
-    persona no ha dicho cuándo corta su tarjeta. Las sumas son las de v_tarjeta."""
+    persona no ha dicho cuándo corta su tarjeta. Las sumas son las de v_tarjeta. Lo que no puede sumar bien está en
+    lo_que_falta(), que sirve también para las que no salen en la vista."""
     with conectar() as con:
         dias = _dias_factura(con, usuario_id, mes, dia)
         if dias is None:
@@ -1139,8 +1165,8 @@ def factura(usuario_id: int, mes: str | None = None, dia: str | None = None) -> 
                            (usuario_id, dias["fecha_pago"])).fetchone()
         saldo = con.execute("SELECT saldo FROM saldos_tarjeta WHERE usuario_id = ? AND mes = ?",
                             (usuario_id, mes_de(dias["fecha_pago"]))).fetchone()
-    vacia = dict.fromkeys(("saldo_previo", "compras", "pendientes_plan", "total_estimado", "intereses", "cuotas_anteriores"), 0)
-    return {**dias, **vacia, "tu_saldo": saldo and saldo["saldo"], **dict(fila or {})}
+    sumas = ("saldo_previo", "compras", "pendientes_plan", "total_estimado", "intereses", "cuotas_anteriores")
+    return {**dias, "tu_saldo": saldo and saldo["saldo"], **{suma: fila[suma] if fila else 0 for suma in sumas}}
 
 
 def _dias_factura(con: sqlite3.Connection, usuario_id: int, mes: str | None = None, dia: str | None = None) -> dict | None:
@@ -1152,17 +1178,23 @@ def _dias_factura(con: sqlite3.Connection, usuario_id: int, mes: str | None = No
     return dict(fila) if fila else None
 
 
-def sin_completar(usuario_id: int, desde: str, hasta: str) -> list[dict]:
-    """Los gastos de esos días que no se pueden sumar bien en la factura, por fecha: sin medio de pago, o con crédito y sin
-    decir a cuántas cuotas. Nunca de antes del día en que la persona empezó a sumar."""
+def lo_que_falta(usuario_id: int, hoy: str, mes: str | None = None) -> list[tuple[str, dict]]:
+    """Lo que no se puede sumar bien, en el orden en que se pregunta: los gastos sin medio de pago o sin cuotas y, después, lo
+    pendiente del plan sin medio de pago. Va desde el día en que la persona empezó a sumar hasta el corte que viene o, con
+    'mes', solo lo de la factura que se paga ese mes. En cada cosa, 'cuanto' es lo que vale y 'sin_medio' dice qué le falta."""
+    cuales = f"= {_la_que_se_paga(':mes')}" if mes else f"<= {_cuando_cierra(':hoy')}"
+    faltan = []
     with conectar() as con:
-        filas = con.execute(
-            """SELECT t.* FROM transacciones t
-               JOIN usuarios u ON u.telegram_id = t.usuario_id
-               WHERE t.usuario_id = ? AND t.tipo = 'gasto' AND date(t.fecha) BETWEEN max(?, u.tarjeta_desde) AND ?
-                 AND (t.medio_pago IS NULL OR (t.medio_pago = 'tarjeta' AND t.cuotas IS NULL))
-               ORDER BY t.fecha, t.id""", (usuario_id, desde, hasta))
-        return [dict(f) for f in filas]
+        for que, tabla in (("gasto", "transacciones"), ("plan", "detalle")):
+            filas = con.execute(f"""WITH detalle AS (SELECT * FROM plan_detalle), {PASO_TARJETAS}, {PASO_FALTAN}
+                                    SELECT t.*, f.sin_medio, f.cuanto
+                                    FROM faltan f
+                                    JOIN tarjetas p ON p.usuario_id = f.usuario_id
+                                    JOIN {tabla} t ON t.id = f.id
+                                    WHERE f.usuario_id = :uid AND f.que = :que AND f.cierra {cuales}
+                                    ORDER BY t.fecha, t.id""", {"uid": usuario_id, "que": que, "hoy": hoy, "mes": mes})
+            faltan += [(que, dict(fila)) for fila in filas]
+    return faltan
 
 
 def meses_con_intereses(usuario_id: int, primera: dict, ultima: dict) -> list[str]:

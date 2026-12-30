@@ -2201,35 +2201,18 @@ def lineas_factura(f: dict, pide_saldo: bool, desde: str) -> list[str]:
     return lineas
 
 
-def lo_que_falta(uid: int, mes: str | None = None) -> list[tuple[str, dict]]:
-    """Lo que no se puede sumar bien, en el orden en que se pregunta: los gastos sin medio de pago o sin cuotas y, después, lo
-    pendiente del plan sin medio de pago. Va desde el día en que la persona empezó a sumar hasta el corte que viene o, con
-    'mes', solo lo de la factura que se paga ese mes."""
-    factura = db.factura(uid, mes=mes) if mes else db.factura(uid, dia=str(hoy()))
-    if factura is None:  # no ha dicho los días de su tarjeta
-        return []
-    desde, hasta = factura["corte_desde"], factura["corte_hasta"]
-    if not mes:
-        desde = db.usuario(uid)["tarjeta_desde"]
-    gastos = db.sin_completar(uid, desde, hasta)
-    planeado = [p for p in db.plan(uid)
-                if not p["hecho"] and not p["medio_pago"] and p["dia_compra"] and desde <= p["dia_compra"] <= hasta]
-    return [("gasto", g) for g in gastos] + [("plan", p) for p in planeado]
-
-
 def avisos_factura(uid: int, faltan: list[tuple[str, dict]], atrasadas: int, facturas: list[dict]) -> list[str]:
     """Por qué la cuenta de esas facturas puede no ser exacta."""
     lineas = []
-    gastos = [g for que, g in faltan if que == "gasto" and not g["medio_pago"]]
-    planeado = [p for que, p in faltan if que == "plan"]
-    if gastos or planeado:
-        cuales = [cuantos(len(gastos), "gasto", "gastos")] if gastos else []
-        if planeado:
-            cuales.append(cuantos(len(planeado), "cosa del plan", "cosas del plan"))
-        total = sum(g["monto"] for g in gastos) + sum(p["presupuesto"] - p["van"] for p in planeado)
-        suman = "suma" if len(gastos) + len(planeado) == 1 else "suman"
+    sin_medio = [que for que, cosa in faltan if cosa["sin_medio"]]
+    if sin_medio:
+        cuales = [cuantos(sin_medio.count("gasto"), "gasto", "gastos")] if "gasto" in sin_medio else []
+        if "plan" in sin_medio:
+            cuales.append(cuantos(sin_medio.count("plan"), "cosa del plan", "cosas del plan"))
+        total = sum(cosa["cuanto"] for _, cosa in faltan if cosa["sin_medio"])
+        suman = "suma" if len(sin_medio) == 1 else "suman"
         lineas.append(f"Sin medio de pago, así que no {suman}: {con_y(cuales)} ({pesos(total)}).")
-    sin_cuotas = len(faltan) - len(gastos) - len(planeado)
+    sin_cuotas = len(faltan) - len(sin_medio)
     if sin_cuotas:
         lineas.append(cuantos(sin_cuotas, "compra sin confirmar cuotas cuenta como 1.",
                               "compras sin confirmar cuotas cuentan como 1."))
@@ -2277,7 +2260,7 @@ def mensaje_tarjeta(uid: int, mes: str | None = None) -> tuple[str, InlineKeyboa
     fechas = [f["fecha_pago"] for f in facturas]
     desde = db.usuario(uid)["tarjeta_desde"]
     partes = [lineas_factura(f, f["fecha_pago"] == primera, desde) for f in facturas]
-    faltan, atrasadas = lo_que_falta(uid, mes), 0
+    faltan, atrasadas = db.lo_que_falta(uid, str(hoy()), mes), 0
     if abierta in fechas:  # lo del plan que ya pasó y sigue pendiente se suma en ella
         atrasadas = sum(p["sin_revisar"] and p["medio_pago"] == "tarjeta" for p in db.plan(uid))
     partes.append(avisos_factura(uid, faltan, atrasadas, facturas))
@@ -2446,7 +2429,7 @@ def siguiente_dato(uid: int, mes: str, cuenta: str = "0-0", anterior: tuple[str,
     """La pregunta que sigue después de 'anterior' o, si ya no hay más, la factura con lo que quedó."""
     def puesto(que, cosa):
         return que == "plan", cosa["fecha"], cosa["id"]
-    faltan = [falta for falta in lo_que_falta(uid, mes) if anterior is None or puesto(*falta) > puesto(*anterior)]
+    faltan = [falta for falta in db.lo_que_falta(uid, str(hoy()), mes) if anterior is None or puesto(*falta) > puesto(*anterior)]
     if not faltan:
         return mensaje_tarjeta(uid, mes)
     van = int(cuenta.split("-")[0])
