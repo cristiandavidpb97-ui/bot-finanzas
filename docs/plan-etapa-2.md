@@ -1,8 +1,8 @@
 # Plan de la etapa 2
 
-**Estado:** aprobado. Fases 1 a 4 hechas, y también la entrada al dashboard; sigue la 5. Al terminar cada una se anota aquí.
+**Estado:** aprobado. Fases 1 a 5 hechas, y también la entrada al dashboard; sigue la 6. Al terminar cada una se anota aquí.
 
-El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcular la factura de la tarjeta. El dashboard, que es otro proyecto, lee el resultado en tres vistas. Los montos, fechas, días de corte y tasas de los ejemplos son inventados.
+El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcular la factura de la tarjeta. El dashboard, que es otro proyecto, lee el resultado en cuatro vistas. Los montos, fechas, días de corte y tasas de los ejemplos son inventados.
 
 ## Reglas para todas las fases
 
@@ -188,8 +188,27 @@ Si algo del plan ya pasó y sigue pendiente, `/plan` trae el botón «Ponerse al
 - Entra solo lo que ya llegó a su fecha, y queda completo, para no preguntarte uno por uno. Una semana que no ha terminado sigue abierta.
 - Cada renglón empieza por el número del plan y trae el ID del gasto. Con esos dos, `/unir` corrige lo que haya quedado mal.
 - **«Deshacer»** deja todo como estaba, menos lo que hayas cambiado después. Sirve hasta que el bot se reinicie, porque la lista está solo en su memoria: si ya no sirve, no cambia nada y te dice cómo corregir.
-- Los que sobran salen de a uno: `[Ya lo pagué] [Moverlo] [No lo haré]`. Nada se cierra solo.
-- «No lo haré» cuenta como gastado $0 y ahorrado, en una línea aparte.
+
+**Los que sobran** van después. Las semanas que pasaron sin compras salen juntas en una sola pregunta, y lo demás de a uno, por fecha:
+
+```
+📅 Estas semanas pasaron sin compras:
+2 · Transporte · sem. 14 dic · $45.000
+4 · Transporte · sem. 21 dic · $45.000
+[No gasté en ninguna]
+[Quitar alguna] [Ahora no]
+
+❓ 15 · Droguería · 28 dic · $60.000
+Se parece «Droguería» (ID 42), pero costó $22.000: menos de la mitad.
+[Ya lo pagué] [Moverlo]
+[No lo haré] [Después]
+```
+
+- **«Ya lo pagué»** muestra los gastos sin unir desde el primer día del plan: primero los más parecidos, y «Ver otros» para los que siguen. Puedes escoger varios. Si costaron menos de lo planeado, pregunta `[Ya está completo] [Faltan compras]`. Si no está registrado, te muestra cómo escribirlo con su fecha.
+- **«Iba en otra compra»** está ahí mismo, para cuando una sola compra cubrió dos cosas del plan. Escoges cuál era, y la segunda queda hecha con $0 gastados, en el mes de esa compra. Si después borras esa compra, las dos vuelven a pendientes.
+- **«Moverlo»** ofrece en una semana, en dos o en un mes. Con `/mover 15 20/1` va a cualquier fecha. `/mover` también vuelve a abrir lo que cerraste sin compras, aunque le pongas la misma fecha.
+- **«No lo haré»** cuenta como gastado $0 y ahorrado, en una línea aparte. Las semanas que cierras sin compras cuentan igual.
+- Cada respuesta queda en su mensaje, y la pregunta que sigue sale en otro. Debajo queda «Deshacer», que sirve aunque el bot se reinicie: el botón lleva por dentro lo que cambió. Si después cambiaste algo de eso, no lo toca.
 
 Desde aquí `/plan` dice si vas ahorrando o en déficit:
 
@@ -218,11 +237,21 @@ Al importar otro Excel, lo que ya está cerrado se queda aunque no venga: si sal
 
 **Antes de instalarla:** el dashboard hoy hace otra cuenta. Se corrige en su repositorio, no aquí.
 
-**Base:** columna `va_con` en `plan`, y aparecen `v_plan` y `v_plan_mes`.
+**Base:** columna `va_con` en `plan`, y aparecen `v_plan` y `v_plan_mes`. En `plan` empieza a usar `fecha_bot`, y en `cierre` guarda también lo que no vas a hacer.
 
-**Pruebas:** dos candidatos iguales quedan como dudosos; un gasto no se une dos veces; tocar dos veces no repite nada; los cuatro estados de `v_plan`; algo planeado para diciembre y comprado en enero cuenta solo en enero; «No lo haré» cuenta en su mes; lo que va a medias no cambia el total.
+**Pruebas:**
 
-**Riesgo:** el dashboard lee `v_plan` apenas instalas esta fase, así que une los atrasados ese mismo día.
+- `/plan` y `v_plan_mes` dan lo mismo que una cuenta hecha aparte, con planes y gastos al azar de dos personas.
+- Un plan que empieza o termina a mitad de mes, y otro con 20 cosas en un mes y una sola en el siguiente.
+- Los cuatro estados de `v_plan`; algo planeado para diciembre y comprado en enero cuenta solo en enero; «No lo haré» cuenta en su mes; lo que va a medias no cambia el total.
+- Dos candidatos iguales quedan como dudosos; un gasto no se une dos veces; tocar dos veces no repite nada.
+- Una cosa pagada con tres gastos, uno de ellos 11 días después; una compra que cubre dos cosas.
+- Deshacer deja la base igual que antes, y un «Deshacer» viejo no cambia nada. También contestando y deshaciendo al azar.
+
+**Riesgos:**
+
+- El dashboard lee `v_plan` apenas instalas esta fase, así que ponte al día ese mismo día.
+- Una semana cerrada sin compras ya no sale al registrar un gasto. Si después aparece uno de esos días, únelo con `/unir`.
 
 ## Fase 6. `/tarjeta`
 
@@ -289,11 +318,12 @@ y 2 sin confirmar cuotas cuentan como 1.
 |---|---|---|
 | a. Varias compras para un planeado | Los semanales se cierran solos; en los demás, el bot pregunta si está completo | 4 |
 | b. No lo vas a hacer, o ya pasó | Queda atrasado hasta que decidas: pagado, moverlo o no hacerlo | 5 |
-| c. Atrasados ya registrados | Se unen en grupo, y ves la lista antes | 5 |
+| c. Atrasados ya registrados | Lo seguro se une en grupo, y ves la lista antes; lo dudoso se pregunta de a uno | 5 |
 | d. Sin medio de pago | «Completarlos», uno por uno, desde tu fecha | 6 |
 | e. Pagaste con otro medio | Manda el real y la factura se recalcula sola | 4 y 6 |
-| f. Te equivocas al unir, o borras | `/unir` corrige; al borrar, vuelve a pendiente | 4 |
+| f. Te equivocas al unir, o borras | «Deshacer» o `/unir` lo corrigen; al borrar, vuelve a pendiente | 4 y 5 |
 | g. Alguien sin plan ni tarjeta | Solo ve la pregunta de cuotas, si paga con crédito. `/plan`, `/tarjeta` y `/fechas` explican cómo empezar | Todas |
+| h. Una compra cubre dos cosas del plan | «Iba en otra compra»: la segunda queda hecha con $0 | 5 |
 
 ## Lo que lee el dashboard
 

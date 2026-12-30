@@ -51,6 +51,17 @@ if hasattr(time, "tzset"):  # en Windows no existe
 os.chdir(TMP)
 sys.path.insert(0, RAIZ)
 
+
+def sin_esperar_al_disco(*args, conectar=sqlite3.connect, **kwargs):
+    """Las bases de las pruebas se borran al terminar: no hace falta esperar a que cada cambio llegue al disco. En la tarjeta
+    de la Pi son miles de esperas, y actualizar.sh solo les da 5 minutos a las pruebas."""
+    con = conectar(*args, **kwargs)
+    con.execute("PRAGMA synchronous = OFF")
+    return con
+
+
+sqlite3.connect = sin_esperar_al_disco
+
 import gspread  # noqa: E402
 import httpx  # noqa: E402
 import openpyxl  # noqa: E402
@@ -107,8 +118,15 @@ def reloj_de_la_base(hoy):
             con.execute(re.sub(r"date\('[^']+', '-5 hours'\)", f"date('{hoy} 12:00:00', '-5 hours')", sql))
 
 
+def reinicia():
+    """El bot se reinicia: olvida lo que solo tenía en la memoria."""
+    for memoria in (bot.LISTAS, bot.QUITADAS, bot.ESCOGIDOS, bot.ULTIMA):
+        memoria.clear()
+
+
 def base_nueva():
     """Base limpia con el administrador y Ana, unos topes y unos gastos de noviembre y diciembre."""
+    reinicia()
     os.environ["DB_PATH"] = os.path.join(TMP, f"base_{next(_numero)}.db")
     db.preparar(ADMIN, "Admin")
     db.registrar_pendiente(ANA, "Ana Prueba")
@@ -248,9 +266,10 @@ async def nota_de_voz(transcripcion, uid=ADMIN, **gemini):
 
 async def orden_a(funcion, orden="", uid=ADMIN):
     """Alguien escribe un comando con esos argumentos. Devuelve el mensaje que respondió el bot."""
-    u = escribe("/comando", uid)
-    await funcion(u, contexto(*orden.split()))
-    return u.message.enviados[-1]
+    u, c = escribe("/comando", uid), contexto(*orden.split())
+    await funcion(u, c)
+    aparte = c.bot.send_message.await_args  # así responden los que ya guardaron algo
+    return u.message.enviados[-1] if u.message.enviados else Enviado(aparte.args[1], aparte.kwargs)
 
 
 async def comando(funcion, orden="", uid=ADMIN):
@@ -2047,6 +2066,8 @@ async def prueba_ver_plan():
         c = contexto()
         await bot.responder_mes_plan(toca_boton(u.message.enviados[-1], ANA), c)
         revisar(not avisos(c), "a quien ya no tiene acceso no se le muestra nada")
+        revisar([(await comando(orden, uid=LAURA))[:33] for orden in (bot.ver_plan, bot.unir_gasto, bot.mover)] == ["Hola 👋 Este es un bot privado. Es"] * 3,
+                "y a quien no se ha registrado, /plan, /unir y /mover le dicen cómo pedirlo")
     with dia(2026, 12, 31, 23, 58):
         tarde = escribe("/plan")
     with dia(2027, 1, 1, 0, 5):
@@ -2267,11 +2288,18 @@ async def prueba_ver_el_ahorro():
             cierra("Internet hogar", presupuesto=casi)
             revisar("En lo planeado: vas justo ($171.400 − $171.400)\n📈 <b>Total: vas justo</b>\n" in await comando(bot.ver_plan),
                     f"y si la diferencia son centavos, vas justo ({casi})")
-    revisar([bot.como_va(v) for v in (1, -1)] == ["ahorras $1", "déficit de $1"], "un peso sí es diferencia")
+        db.unir(ADMIN, compra(70000, "2027-01-03"), n["Regalo papá"])
+        cierra("Regalo papá", cierre="completo")
+        revisar((await comando(bot.ver_plan, "1")).startswith("📋 <b>Enero de 2027</b>\nEn lo planeado: ahorras $60.000 ($130.000 − $70.000)\n"),
+                "lo planeado para diciembre y comprado en enero cuenta en enero, que no tenía nada planeado")
+    cuenta = {"presupuesto": 100, "descartado": 0, "fuera_cuantos": 0, "sin_revisar": 0, "en_curso_presupuesto": 0}
+    revisar([bot.lineas_ahorro({**cuenta, "gastado": 100 - v, "ahorro": v})[-1] for v in (1, -1)]
+            == ["📈 <b>Total: ahorras $1</b>", "📉 <b>Total: déficit de $1</b>"], "un peso sí es diferencia")
     dias = {("2026-12-01", "2026-12-31"): "", ("2026-12-14", "2026-12-31"): " desde el 14 dic", ("2027-02-01", "2027-02-28"): "",
             ("2026-12-01", "2026-12-30"): " hasta el 30 dic", ("2026-12-14", "2026-12-19"): " del 14 al 19 dic", ("2026-12-01", "2026-12-01"): " hasta el 1 dic",
             ("2026-12-02", "2026-12-02"): " del 2 al 2 dic"}
-    revisar({d: bot.dias_contados(*d) for d in dias} == dias, "solo dice los días si no son todos los del mes")
+    with dia(2026, 12, 18):  # con otro año diría «14 dic 2026»
+        revisar({d: bot.dias_contados(*d) for d in dias} == dias, "solo dice los días si no son todos los del mes")
 
 
 async def prueba_fuera_del_mes():
@@ -2641,17 +2669,38 @@ async def atiende_boton(b, c=None):
     """El bot atiende un toque con la función que le corresponde a ese botón."""
     atiende = {"unir": bot.responder_unir, "otros": bot.responder_otros, "cierre": bot.responder_cierre,
                "medio": bot.responder_medio, "cuotas": bot.responder_cuotas, "gasto": bot.responder_gasto_normal,
-               "aldia": bot.responder_al_dia, "grupo": bot.responder_grupo}
+               "aldia": bot.responder_al_dia, "grupo": bot.responder_grupo, "ver": bot.responder_ver, "rev": bot.responder_revision,
+               "com": bot.responder_completo, "fal": bot.responder_completo, "des": bot.responder_deshacer,
+               "verplan": bot.responder_mes_plan}
     await atiende[b.callback_query.data.split(":")[0]](b, c or contexto())
 
 
-async def elige(enviado, dice_, uid=ADMIN, contesta=None):
+async def elige(enviado, dice_, uid=ADMIN, contesta=None, c=None):
     """Alguien toca, en un mensaje del bot, el botón que tenga ese texto."""
     b = toca_boton(enviado, uid, contesta, next(t for fila in botones(enviado) for t in fila if dice_ in t))
-    await atiende_boton(b)
+    await atiende_boton(b, c)
     if b.callback_query.answer.await_count != 1:
         revisar(False, f"el toque de «{dice_}» se contesta una vez: si no, el botón se queda cargando")
     return b
+
+
+async def responde(enviado, *toques, uid=ADMIN):
+    """Alguien toca esos botones de un mensaje, uno tras otro. Devuelve el mensaje nuevo que le llegó, si le llegó alguno."""
+    c = contexto()
+    for dice_ in toques:
+        await elige(enviado, dice_, uid, c=c)
+    nuevo = c.bot.send_message.await_args
+    return Enviado(nuevo.args[1], nuevo.kwargs) if nuevo else None
+
+
+def enviado(texto, teclado):
+    """Un mensaje del bot con ese texto y esos botones: enviado(*bot.ver_pregunta(...))."""
+    return Enviado(texto, {"reply_markup": teclado})
+
+
+def aviso_de(b):
+    """Lo que se le contestó a un toque, y si salió en una ventana (True) o solo unos segundos."""
+    return b.callback_query.answer.await_args.args[0], b.callback_query.answer.await_args.kwargs["show_alert"]
 
 
 async def prueba_es_de_tu_plan():
@@ -2815,8 +2864,22 @@ async def prueba_unir_lo_ajeno():
     revisar([db.unir(ANA, mio, cine_de_ana), db.unir(ANA, suyo, cine), db.cerrar(ANA, mio, drogueria, "completo"),
              db.cerrar(ANA, suyo, drogueria, "completo")] == [None] * 4 and (todo_lo_de(ADMIN), todo_lo_de(ANA)) == antes,
             "con el ID de otro no pasa nada, sea del gasto o del plan")
+    suelto, de_ana_suelto = (db.agregar_movimiento(uid, "2026-12-28", "gasto", "salidas", 38000, "Cine") for uid in (ADMIN, ANA))
+    mi_cine, el_de_ana = en_plan("Cine"), en_plan("Cine", uid=ANA)
+    antes, nada = (todo_lo_de(ADMIN), todo_lo_de(ANA)), {"cierre": None, "va_con": None}
+    revisar([db.unir_grupo(ADMIN, [(mi_cine, [db.gasto(ANA, de_ana_suelto)])]), db.unir_grupo(ADMIN, [(el_de_ana, [db.gasto(ADMIN, suelto)])]),
+             db.corregir(ADMIN, [el_de_ana], cierre="descartado"), db.deshacer(ADMIN, {de_ana: ([suyo], nada, nada), cine_de_ana: ([], nada, nada)})]
+            == [{}, {}, {}, set()] and (todo_lo_de(ADMIN), todo_lo_de(ANA)) == antes, "ni al unir en grupo, corregir o deshacer")
+    db.cerrar(ADMIN, mio, drogueria, "completo")
+    db.cerrar(ANA, suyo, de_ana, "completo")
+    revisar([[m["id"] for m in db.gastos_sueltos(uid)] + [m["id"] for m in db.compras_unidas(uid)] for uid in (ADMIN, ANA)]
+            == [[suelto, mio], [de_ana_suelto, suyo]], "a cada quien se le ofrecen solo sus gastos")
     sueldo = db.agregar_movimiento(ADMIN, "2026-12-28", "ingreso", "salario", 60000, "Sueldo")
     revisar(db.unir(ADMIN, sueldo, drogueria) is None and ultimo("plan_id") == (None,), "un ingreso no se une con el plan")
+    with db.conectar() as con:
+        con.execute("UPDATE transacciones SET plan_id = ? WHERE id = ?", (drogueria, sueldo))
+    revisar([m["id"] for m in db.compras_unidas(ADMIN)] == [mio], "y si quedara unido, no cuenta como una compra")
+    db.borrar_movimiento(ADMIN, sueldo)
     with db.conectar() as con:  # como no debería pasar nunca: un gasto mío, unido con algo de Ana que ya está completo
         con.execute("UPDATE transacciones SET plan_id = ? WHERE id = ?", (de_ana, mio))
         con.execute("UPDATE plan SET cierre = 'completo' WHERE id = ?", (de_ana,))
@@ -3380,7 +3443,7 @@ async def prueba_unir_el_grupo():
                 and "Unirla" in botones(r)[0], "si a una semana le sale otra compra, la cuenta incluye las de antes")
         await elige(r, "Unirla")
         revisar(r.text.startswith("✅ Uní 1 cosa de tu plan. Quedan 6 por revisar.\n\n5 · Mercado") and unidos()[45] == 5, "y también se une")
-        revisar("No encontré más parejas" in (await al_dia()).text, "cuando no hay más, lo dice")
+        revisar((await al_dia()).text.startswith("📅 Estas semanas"), "cuando no hay más parejas, sigue con las semanas")
         with db.conectar() as con:
             con.execute("UPDATE plan SET cierre = 'descartado' WHERE id IN (2, 4, 8, 10, 12)")
         compra(500, el(30), categoria="comida", descripcion="")
@@ -3406,7 +3469,8 @@ async def prueba_quitar_del_grupo():
         nombres = ["1 · Mercado · sem. 14 dic", "7 · Internet hogar · 16 dic", "3 · Mercado · sem. 21 dic", "9 · Regalo mamá · 24 dic",
                    "11 · Regalo abuelo · 24 dic", "13 · Regalo sobrino 1 · 24 dic", "14 · Regalo sobrino 2 · 24 dic", "5 · Mercado · sem. 28 dic"]
         revisar([list(f) for f in botones(r)] == [[f"✅ {n}"] for n in nombres] + [["Unir las 8", "Ahora no"]]
-                and GRUPO in r.text and r.text.endswith("\n\nToca las que quieras quitar."), "sale un botón por cada una")
+                and GRUPO in r.text and r.text.endswith("\n\nToca las que quieras quitar. Después te las pregunto de a una."),
+                "sale un botón por cada una")
         for quita in ("11 · ", "9 · Regalo", "✅ 1 · "):
             await elige(r, quita)
         tachadas = [linea for linea in r.text.split("\n") if linea.startswith("<s>") and linea.endswith("</s>")]
@@ -3418,9 +3482,9 @@ async def prueba_quitar_del_grupo():
         await elige(r, "Unir las 6")
         revisar(set(unidos().values()) == {7, 3, 9, 13, 14, 5} and "Uní 6 cosas de tu plan. Quedan 8 por revisar." in r.text
                 and "\n1 · " not in r.text and "\n11 · " not in r.text and "⚠️" not in r.text, "une solo las que quedaron")
-        revisar("No encontré más parejas" in (await al_dia()).text, "y las que quitaste no las vuelve a proponer en grupo")
+        revisar((await al_dia()).text.startswith("📅 Estas semanas"), "y las que quitaste no las vuelve a proponer en grupo")
         antes = todo_lo_de(ADMIN)
-        bot.QUITADAS.clear()  # el bot se reinició
+        reinicia()
         r = await al_dia()
         await elige(r, "Quitar alguna")
         for quita in ("✅ 1 · ", "✅ 11 · "):
@@ -3428,7 +3492,7 @@ async def prueba_quitar_del_grupo():
         await elige(r, "No unir ninguna")
         revisar(r.text == "🔗 No uní ninguna. Quedan 8 por revisar." and [list(f) for f in botones(r)] == [["Seguir"]]
                 and todo_lo_de(ADMIN) == antes, "si las quitas todas, no une ninguna")
-        bot.QUITADAS.clear()
+        reinicia()
         r = await al_dia()
         await elige(r, "Ahora no")
         revisar(r.text == "👌 No cambié nada. Cuando quieras seguir, está en /plan." and not r.kw["reply_markup"] and todo_lo_de(ADMIN) == antes
@@ -3476,7 +3540,7 @@ async def prueba_deshacer_el_grupo():
     with dia(2026, 12, 30):
         abierta, r = await al_dia(), await al_dia()
         await elige(r, "Unir las 8")
-        bot.LISTAS.clear()
+        reinicia()
         antes, texto = todo_lo_de(ADMIN), r.text
         viejo = await elige(r, "Deshacer")
         revisar(todo_lo_de(ADMIN) == antes, "un «Deshacer» viejo no cambia nada")
@@ -3539,6 +3603,11 @@ async def prueba_grupo_que_cambia():
             await elige(r, "Unir las 7")
         revisar(intentos == [True] * 7 and "✅ Uní 6" in r.text, "mientras revisa y une, ningún otro programa puede cambiar los gastos")
         revisar("⚠️ No toqué 1, porque cambió mientras decidías.\n\n1 · " in r.text, "si es una sola, lo dice en singular")
+        r = await al_dia()
+        intentos.clear()
+        with patch.object(db, "_siguen_igual", alguien_mas_escribe):
+            await elige(r, "No gasté en ninguna")
+        revisar(intentos == [True] * r.text.count("sem.") and len(intentos) > 1, "ni mientras cierra las semanas")
 
     historia()
     with dia(2026, 12, 30):
@@ -3557,7 +3626,7 @@ async def prueba_grupo_que_cambia():
         await atiende_boton(b)
         revisar("ya no sirve" in b.callback_query.answer.await_args.args[0] and (todo_lo_de(ADMIN), todo_lo_de(ANA)) == antes,
                 "la lista de una persona no le sirve a otra")
-        revisar("No encontré más parejas" in (await al_dia(ANA)).text, "y a cada quien le busca solo en su plan")
+        revisar((await al_dia(ANA)).text == "✅ Ya estás al día con tu plan.", "y a cada quien le busca solo en su plan")
         db.guardar_plan(ANA, [cosa("Cine", 40000, el(19), "salidas")], [])
         compra(38000, el(19), uid=ANA, categoria="salidas", descripcion="Cine")
         de_ana = await al_dia(ANA)
@@ -3601,6 +3670,1035 @@ async def prueba_grupo_que_cambia():
         revisar(unidos() == {} and avisos(c) == ["↩️ Listo: 8 cosas quedaron como antes."], "si no puede cambiar el mensaje, manda uno nuevo")
 
 
+async def prueba_semanas_sin_compras():
+    """Las semanas que pasaron sin compras van juntas en una sola pregunta."""
+    historia()
+    with dia(2026, 12, 30):
+        await elige(await al_dia(), "Unir las 8")
+        antes, r = todo_lo_de(ADMIN), await al_dia()
+        lista = "2 · Transporte · sem. 14 dic · $45.000\n4 · Transporte · sem. 21 dic · $45.000"
+        revisar(r.text == f"📅 Estas semanas pasaron sin compras:\n{lista}"
+                and [list(f) for f in botones(r)] == [["No gasté en ninguna"], ["Quitar alguna", "Ahora no"]] and todo_lo_de(ADMIN) == antes,
+                "salen juntas las que ya terminaron, con su número del plan. La que va en curso, no")
+        otra_vez = toca_boton(r)
+        await elige(r, "No gasté en ninguna")
+        revisar(r.text == f"👌 Cerré 2 semanas sin compras. Quedan 4 por revisar.\n\n{lista}" and [list(f) for f in botones(r)] == [["Seguir", "↩️ Deshacer"]]
+                and [p["id"] for p in db.plan(ADMIN) if p["cerrado_por"] == "no_lo_hare"] == [2, 4]
+                and vista("v_plan_mes")["2026-12"]["descartado"] == 90000, "con un toque se cierran todas, y cuentan como «No lo haré»")
+        guardado, texto = todo_lo_de(ADMIN), r.text
+        await atiende_boton(otra_vez)
+        revisar(todo_lo_de(ADMIN) == guardado and r.text == texto, "un doble toque no cambia nada")
+        otra_vez = toca_boton(r, boton="↩️ Deshacer")
+        await elige(r, "Deshacer")
+        revisar(todo_lo_de(ADMIN) == antes and r.text == "↩️ Listo: 2 cosas quedaron como antes.", "«Deshacer» las deja como estaban")
+        await atiende_boton(otra_vez)
+        revisar(todo_lo_de(ADMIN) == antes, "y un doble toque ahí tampoco cambia nada")
+
+        r = await al_dia()
+        db.unir(ADMIN, 36, 4)
+        await elige(r, "No gasté en ninguna")
+        revisar("👌 Cerré 1 semana sin compras." in r.text and "⚠️ No toqué 1, porque cambió mientras decidías." in r.text
+                and [en_plan("Transporte (semana)", el(d))["cerrado_por"] for d in (14, 21)] == ["no_lo_hare", "compra"],
+                "si mientras tanto le uniste algo a una, esa no la cierra")
+        db.unir(ADMIN, 42, 2)
+        await elige(r, "Deshacer")
+        revisar(r.text == "↩️ Deshice 0 de 1. Lo demás ya lo habías cambiado, y no lo toqué." and unidos()[42] == 2 and unidos()[36] == 4,
+                "y «Deshacer» no toca la que cambiaste después")
+
+    # Quitar alguna
+    historia()
+    reloj_de_la_base(el(10, 1))
+    with dia(2027, 1, 10):
+        await elige(await al_dia(), "Unir las 8")
+        r = await al_dia()
+        revisar("6 · Transporte · sem. 28 dic" in r.text, "cuando pasa la semana, entra en la lista")
+        await elige(r, "Quitar alguna")
+        revisar([list(f) for f in botones(r)] == [["✅ 2 · Transporte · sem. 14 dic"], ["✅ 4 · Transporte · sem. 21 dic"],
+                                                  ["✅ 6 · Transporte · sem. 28 dic"], ["No gasté en ninguna", "Ahora no"]],
+                "«Quitar alguna» muestra un botón por semana")
+        dicen = []
+        for quita in ("✅ 4 · ", "✅ 2 · ", "✅ 6 · "):
+            await elige(r, quita)
+            dicen.append(next(iter(botones(r)[-1])))
+        revisar(dicen == ["No gasté en las otras 2", "No gasté en la otra", "No cerrar ninguna"], "y el botón dice cuántas van")
+        antes = todo_lo_de(ADMIN)
+        await elige(r, "No cerrar ninguna")
+        revisar(r.text == "📅 No cerré ninguna. Quedan 8 por revisar." and [list(f) for f in botones(r)] == [["Seguir"]] and todo_lo_de(ADMIN) == antes,
+                "si las quitas todas, no cierra ninguna")
+        revisar((await al_dia()).text.startswith("❓ 2 · Transporte · sem. 14 dic · $45.000\nNo encontré un gasto parecido."),
+                "y después las pregunta de a una")
+        reinicia()
+        r = await al_dia()
+        for quita in ("Quitar alguna", "✅ 4 · ", "No gasté en las otras 2"):
+            await elige(r, quita)
+        revisar("Cerré 2 semanas" in r.text and "\n4 · " not in r.text and en_plan("Transporte (semana)", el(21))["sin_revisar"],
+                "si quitas una, cierra las otras")
+        reinicia()
+        r = await al_dia()
+        await elige(r, "Después")
+        revisar(r.text.startswith("❓ 4 · Transporte · sem. 21 dic"), "y si falta una sola semana, va de a una con lo demás")
+
+    # Un «Deshacer» de antes de que el bot se reiniciara
+    historia()
+    with dia(2026, 12, 30):
+        await elige(await al_dia(), "Unir las 8")
+        r = await al_dia()
+        await elige(r, "No gasté en ninguna")
+        reinicia()
+        antes, texto = todo_lo_de(ADMIN), r.text
+        await elige(r, "Deshacer")
+        revisar(todo_lo_de(ADMIN) == antes and r.text.startswith(texto) and "ya no sirve, porque el bot se reinició. No cambié nada" in r.text
+                and "<code>/mover 2 14/12</code>" in r.text and "/unir" not in r.text, "un «Deshacer» viejo no cambia nada, y dice cómo corregirlo")
+        await comando(bot.mover, "2 14/12")
+        revisar((en_plan("Transporte (semana)", el(14))["sin_revisar"], en_plan("Transporte (semana)", el(21))["cerrado_por"]) == (1, "no_lo_hare"),
+                "y así la semana vuelve a quedar pendiente")
+
+    # Si en la semana hubo algo que quizá es de ahí, no se cierra con las demás
+    base_nueva()
+    reloj_de_la_base(el(30))
+    db.guardar_plan(ADMIN, [cosa(c, 45000, el(d), "comida") for c in ("Mercado (semana)", "Almuerzos (semana)") for d in (7, 14, 21)], [])
+    compra(18000, el(15), categoria="comida", descripcion="Corrientazo")
+    with dia(2026, 12, 30):
+        r = await al_dia()
+        revisar(r.text.count("sem. 7 dic") == r.text.count("sem. 21 dic") == 2 and "14 dic" not in r.text, "la que tiene un gasto dudoso no va en la lista")
+        siguiente = await responde(r, "No gasté en ninguna", "Seguir")
+        revisar(siguiente.text == "❓ 2 · Mercado · sem. 14 dic · $45.000\nSe parece «Corrientazo» (ID 4), pero también puede ser "
+                "5 · Almuerzos · sem. 14 dic.", "sino de a una, con lo que se parece")
+
+
+async def prueba_de_a_una():
+    """Lo demás se pregunta de a una, por fecha, y cada pregunta dice por qué."""
+    historia()
+    with dia(2026, 12, 30):
+        r = enviado(*bot.ver_pregunta(ADMIN, en_plan("Cine")))
+        await elige(r, "Después")
+        revisar(r.text.startswith("❓ 3 · Mercado · sem. 21 dic · "), "si ya va de a una, no se devuelve a las listas aunque haya parejas seguras")
+        await elige(await al_dia(), "Unir las 8")
+        await elige(await al_dia(), "No gasté en ninguna")
+        antes, r = todo_lo_de(ADMIN), await al_dia()
+        revisar([list(f) for f in botones(r)] == [["Ya lo pagué", "Moverlo"], ["No lo haré", "Después"]], "cada pregunta trae cuatro botones")
+        vistas = [r.text]
+        for _ in range(4):
+            await elige(r, "Después")
+            vistas.append(r.text)
+        revisar(vistas == ["❓ 8 · Cine · 19 dic · $40.000\nNo encontré un gasto parecido.",
+                           "❓ 10 · Regalo papá · 24 dic · $100.000\nNo encontré un gasto parecido.",
+                           "❓ 12 · Regalo abuela · 24 dic · $60.000\nNo encontré un gasto parecido.",
+                           "❓ 15 · Droguería · 28 dic · $60.000\nSe parece «Droguería» (ID 42), pero costó $22.000: menos de la mitad.",
+                           "🔗 Eso era todo por ahora. Quedan 4 para después."],
+                "«Después» pasa a la siguiente, por fecha, en el mismo mensaje. Lo que no ha llegado a su fecha no se pregunta")
+        revisar(todo_lo_de(ADMIN) == antes and [list(f) for f in botones(r)] == [["Empezar otra vez"]], "y no cambia nada")
+        r = await responde(r, "Empezar otra vez")
+        revisar(r.text == vistas[0], "«Empezar otra vez» vuelve a la primera")
+
+        # Contestar: la respuesta queda en ese mensaje, y la que sigue sale en otro
+        otra_vez, papa = toca_boton(r, boton="No lo haré"), await responde(r, "No lo haré")
+        revisar(r.text == "👌 8 · Cine · 19 dic: no lo harás. Ahorras $40.000." and [list(f) for f in botones(r)] == [["↩️ Deshacer"]]
+                and en_plan("Cine")["cerrado_por"] == "no_lo_hare", "«No lo haré» lo cierra, y dice cuánto ahorras")
+        revisar(papa.text == vistas[1], "y enseguida llega la siguiente")
+        antes, c = todo_lo_de(ADMIN), contexto()
+        await atiende_boton(otra_vez, c)
+        revisar(aviso_de(otra_vez) == ("Eso ya quedó guardado.", False) and todo_lo_de(ADMIN) == antes and not avisos(c) and "Ahorras" in r.text,
+                "un doble toque no cambia nada ni repite la siguiente")
+        await elige(papa, "Moverlo")
+        revisar(papa.text == "📅 10 · Regalo papá · 24 dic · $100.000\n¿Para cuándo lo pasas? Otra fecha se escribe así: <code>/mover 10 20/1</code>"
+                and [list(f) for f in botones(papa)] == [["6 ene", "13 ene", "30 ene"], ["Volver"]],
+                "«Moverlo» ofrece en una semana, en dos o en un mes, y dice cómo escribir otra fecha")
+        await elige(papa, "Volver")
+        revisar(papa.text == vistas[1] and todo_lo_de(ADMIN) == antes, "«Volver» muestra otra vez la pregunta")
+        abuela = await responde(papa, "Moverlo", "13 ene")
+        p = en_plan("Regalo papá")
+        revisar(papa.text == "📅 10 · Regalo papá · 13 ene\nAntes era para el 24 dic." and (p["fecha"], p["hecho"], p["sin_revisar"]) == ("2027-01-13", 0, 0)
+                and abuela.text == vistas[2], "al moverlo queda pendiente para ese día, y sigue la que iba después")
+        await responde(papa, "Deshacer")
+        revisar(papa.text == vistas[1] and todo_lo_de(ADMIN) == antes, "«Deshacer» lo deja como estaba y vuelve a preguntar")
+        await elige(abuela, "Moverlo")
+        revisar(await responde(papa, "No lo haré") is None, "si la que sigue ya está en el chat, no la manda otra vez")
+        await elige(papa, "Deshacer")
+        await responde(abuela, "Volver", "Después")
+        otra = await responde(papa, "No lo haré")
+        revisar(abuela.text == vistas[3] and otra.text == vistas[2], "pero si con «Después» ya la cambiaste por otra, sí")
+        await elige(papa, "Deshacer")
+
+        # Las últimas
+        db.unir(ADMIN, compra(60000, el(24)), 12)
+        db.unir(ADMIN, compra(60000, el(28)), 15)
+        r = await responde(papa, "Moverlo", "6 ene")
+        revisar(r.text == "✅ Ya estás al día con tu plan." and botones(r) == [{"📋 Ver mi plan": "verplan:2026-12"}], "cuando no queda nada, lo dice")
+        mi_plan = await responde(r, "Ver mi plan")
+        revisar("pendientes" in mi_plan.text and "sin revisar" not in mi_plan.text, "y ese botón muestra el plan")
+        await comando(bot.mover, "10 24/12")
+        r = await al_dia()
+        await elige(r, "Después")
+        revisar(r.text == "🔗 Eso era todo por ahora. Queda 1 para después.", "si falta una sola, lo dice en singular")
+
+        # Una pregunta vieja, de algo que ya se resolvió en otro mensaje
+        viejas = [await al_dia() for _ in range(2)]
+        await elige(viejas[0], "No lo haré")
+        texto, antes = viejas[1].text, todo_lo_de(ADMIN)
+        for boton, dice_ in (("Ya lo pagué", "Eso ya quedó hecho."), ("Moverlo", "Eso ya quedó hecho."), ("No lo haré", "Eso ya quedó guardado.")):
+            b = await elige(viejas[1], boton)
+            revisar(aviso_de(b) == (dice_, False) and viejas[1].text == texto and todo_lo_de(ADMIN) == antes, f"en una pregunta vieja, «{boton}» avisa que ya está")
+        otra = enviado(*bot.ver_pregunta(ADMIN, en_plan("Regalo papá")))
+        await elige(otra, "Después")
+        revisar(otra.text == "✅ Ya estás al día con tu plan.", "y «Después» sigue con lo que falte")
+        with db.conectar() as con:
+            con.execute("DELETE FROM plan WHERE id = 10")
+        for boton in ("Ya lo pagué", "No lo haré", "Después"):
+            b = await elige(viejas[1], boton)
+            revisar(aviso_de(b) == ("Eso ya no está en tu plan.", True) and viejas[1].text == texto, f"y si ya no está en tu plan, «{boton}» lo dice")
+
+
+async def prueba_por_que_pregunta():
+    """El renglón que explica cada duda."""
+    def dudas(cosas, gastos):
+        """Lo que dice cada pregunta, sin su primer renglón."""
+        base_nueva()
+        reloj_de_la_base(el(30))
+        db.guardar_plan(ADMIN, [cosa(c, cuanto, el(d), "regalos") for c, cuanto, d in cosas], [])
+        for descripcion, monto, d in gastos:
+            compra(monto, el(d), categoria="regalos", descripcion=descripcion)
+        with dia(2026, 12, 30):
+            return [bot.ver_pregunta(ADMIN, p)[0].split("\n", 1)[1] for p in db.plan(ADMIN)]
+    revisar(dudas([("Regalo tía", 40000, 24)], [("Regalo tía", 80001, 24)]) == ["Se parece «Regalo tía» (ID 4), pero costó $80.001: más del doble."],
+            "costó más del doble")
+    revisar(dudas([("Regalo tía", 40000, 24)], [("Regalo tía", 19999, 24)]) == ["Se parece «Regalo tía» (ID 4), pero costó $19.999: menos de la mitad."],
+            "costó menos de la mitad")
+    revisar(dudas([("Regalo tía", 40000, 24)], [("Regalo tía", 30000, 24), ("Regalo tía", 50000, 25)]) == ["Se parecen 2 gastos: ID 4 y 5."],
+            "se parecen varios")
+    revisar(dudas([("Regalo tía", 40000, 24), ("Regalo tía", 90000, 25)], [("Regalo tía", 50000, 24)])
+            == ["Se parece «Regalo tía» (ID 4), pero también puede ser 2 · Regalo tía · 25 dic.",
+                "Se parece «Regalo tía» (ID 4), pero también puede ser 1 · Regalo tía · 24 dic."], "se parece igual a otra cosa del plan")
+    revisar(dudas([("Regalo tía", n * 40000, 21 + n) for n in range(1, 6)], [("Regalo tía", 50000, 24)])[0].count(" · Regalo tía · ") == 3,
+            "si son muchas, dice tres")
+    revisar([dudas([("Regalo tía", 40000, 24)], [("Regalo tía", monto, 24)]) for monto in (40000, 20000, 80000)]
+            == [[f"Se parece «Regalo tía» (ID 4), que costó ${monto}.000."] for monto in (40, 20, 80)],
+            "y si era segura, pero la quitaste del grupo, dice cuánto costó. Justo la mitad o el doble todavía es segura")
+
+
+async def prueba_orden_de_los_gastos():
+    """En «Ya lo pagué» salen primero los más parecidos. Cada caso trae dos gastos, y el primero de los dos debe ganar."""
+    def gana(primero, segundo, semanal=False):
+        plan = {"concepto": "Regalo tía Rosa", "categoria": "regalos", "presupuesto": 60000.0, "fecha": str(el(14)), "hasta": str(el(20 if semanal else 14))}
+        gastos = [{"id": 5, "descripcion": "Flores", "subtipo": "regalos", "fecha": str(el(14)), "monto": 60000.0, **cambios} for cambios in (segundo, primero)]
+        return parecidos.ordenar(plan, gastos) == gastos[::-1]
+    revisar(gana({"descripcion": "Rosa", "subtipo": "otros", "fecha": str(el(30))}, {}), "1. las palabras que comparten")
+    revisar(gana({"fecha": str(el(30)), "monto": 1.0}, {"subtipo": "comida", "sobra": 60000.0}), "2. que sea de la misma categoría")
+    revisar(gana({"fecha": str(el(18)), "sobra": 30000.0}, {"sobra": 29999.0}), "3. si es de otra cosa, que alcance para las dos: que sobre la mitad o más")
+    revisar(gana({"fecha": str(el(13)), "monto": 1.0}, {"fecha": str(el(16))}) and gana({"fecha": str(el(15)), "monto": 1.0}, {"fecha": str(el(12))}),
+            "4. la fecha más cercana, antes o después")
+    revisar(gana({"id": 9, "monto": 61000.0}, {"id": 2, "monto": 55000.0}), "5. el monto más parecido")
+    revisar(gana({"id": 2, "descripcion": None}, {"id": 9}), "6. y si todo es igual, el que registraste primero")
+    revisar(gana({"fecha": str(el(20))}, {"fecha": str(el(17)), "monto": 50000.0}, semanal=True) and gana({"fecha": str(el(17)), "monto": 1.0}, {"fecha": str(el(21))}, semanal=True)
+            and gana({"fecha": str(el(17)), "monto": 1.0}, {"fecha": str(el(13))}, semanal=True), "en lo semanal da igual el día, si es uno de los siete")
+
+
+def viaje():
+    """Un plan con un paseo del 20 de diciembre, y las compras de esos días hasta el 31."""
+    base_nueva()
+    reloj_de_la_base(el(31))
+    db.guardar_plan(ADMIN, [cosa("Cine", 40000, el(14), "salidas"), cosa("Paseo a la playa", 900000, el(20), "viajes")], [])
+    for descripcion, monto, d, categoria in (
+            ("Almuerzo", 30000, 13, "comida"), ("Crispetas", 25000, 14, "salidas"), ("Hotel", 500000, 20, "viajes"),
+            ("Gasolina", 120000, 21, "gasolina"), ("Almuerzo", 60000, 21, "comida"), ("Peajes", 45000, 22, "moto"),
+            ("Recuerdos", 80000, 31, "compras"), ("Protector solar", 38000, 19, "salud"), ("Fotos de la playa", 20000, 30, "otros")):
+        compra(monto, el(d), categoria=categoria, descripcion=descripcion)
+    return en_plan("Paseo a la playa")["id"]
+
+
+async def prueba_ya_lo_pague():
+    """«Ya lo pagué»: se escogen uno o varios gastos sin unir, de todo el plan y no solo de esos días."""
+    paseo = viaje()
+    with dia(2026, 12, 31):
+        await elige(await al_dia(), "No lo haré")  # el cine
+        antes, r = todo_lo_de(ADMIN), await al_dia()
+        await elige(r, "Ya lo pagué")
+        revisar(r.text == "❓ 2 · Paseo a la playa · 20 dic · $900.000\n¿Con qué lo pagaste? Puedes escoger varios."
+                and [list(f) for f in botones(r)] == [
+                    ["▫️ Fotos de la playa · 30 dic · $20.000"], ["▫️ Hotel · 20 dic · $500.000"], ["▫️ Gasolina · 21 dic · $120.000"],
+                    ["▫️ Almuerzo · 21 dic · $60.000"], ["▫️ Protector solar · 19 dic · $38.000"],
+                    ["Ver otros"], ["Iba en otra compra", "No está registrado"], ["Volver"]],
+                "primero los más parecidos: las palabras, la categoría, la fecha y el monto")
+        await elige(r, "Ver otros")
+        revisar([list(f) for f in botones(r)][:4] == [["▫️ Peajes · 22 dic · $45.000"], ["▫️ Crispetas · 14 dic · $25.000"],
+                                                      ["▫️ Recuerdos · 31 dic · $80.000"], ["Ver otros"]],
+                "«Ver otros» muestra los que siguen, hasta los de 11 días después. Los de antes del plan no salen")
+        await elige(r, "Recuerdos")
+        revisar(r.text.endswith("\nVan $80.000 de $900.000.") and botones(r)[2:4] == [
+            {"✅ Recuerdos · 31 dic · $80.000": f"ver:marcar:{paseo}:5:{en_gastos('Recuerdos')}"},
+            {"Unirlo": f"rev:unir:{paseo}:{en_gastos('Recuerdos')}", "Ver otros": f"ver:gastos:{paseo}:0"}], "al escoger uno queda marcado, y dice cuánto va")
+        await elige(r, "Ver otros")
+        revisar([list(f)[0] for f in botones(r)][:3] == ["✅ Recuerdos · 31 dic · $80.000", "▫️ Fotos de la playa · 30 dic · $20.000",
+                                                         "▫️ Hotel · 20 dic · $500.000"], "al volver a los primeros, el escogido sigue a la vista")
+        for gasto in ("Hotel", "Gasolina", "Almuerzo", "Gasolina"):
+            await elige(r, gasto)
+        revisar(r.text.endswith("\nVan $640.000 de $900.000.") and "Unir los 3" in str(botones(r)) and "▫️ Gasolina" in str(botones(r)),
+                "se pueden escoger varios, y tocar otra vez uno lo quita")
+        revisar(todo_lo_de(ADMIN) == antes, "y mientras tanto no guarda nada")
+        otra_vez = toca_boton(r, boton="Unir los 3")
+        revisar(await responde(r, "Unir los 3") is None, "si costó menos de lo planeado, la siguiente espera")
+        tres = {en_gastos("Hotel"): paseo, en_gastos("Almuerzo"): paseo, en_gastos("Recuerdos"): paseo}
+        revisar(r.text == "🔗 2 · Paseo a la playa · 20 dic: 3 compras (ID 6, 8 y 10) · $640.000 de $900.000\n¿Ya está completo?"
+                and [list(f) for f in botones(r)] == [["Ya está completo", "Faltan compras"], ["↩️ Deshacer"]]
+                and unidos() == tres and not en_plan("Paseo a la playa")["hecho"], "porque pregunta si ya está completo")
+        texto, guardado = r.text, todo_lo_de(ADMIN)
+        await atiende_boton(otra_vez)
+        revisar(aviso_de(otra_vez) == ("Eso ya quedó guardado.", False) and (r.text, todo_lo_de(ADMIN)) == (texto, guardado), "un doble toque no cambia nada")
+        otra_vez, fin = toca_boton(r, boton="Ya está completo"), await responde(r, "Ya está completo")
+        p = en_plan("Paseo a la playa")
+        revisar(r.text == "✅ 2 · Paseo a la playa · 20 dic: 3 compras (ID 6, 8 y 10) · $640.000 de $900.000\nYa está completo."
+                and [list(f) for f in botones(r)] == [["↩️ Deshacer"]] and (p["hecho"], p["van"], p["cierre"]) == (1, 640000, "completo")
+                and fin.text == "✅ Ya estás al día con tu plan.", "queda hecho con los tres gastos, uno de ellos 11 días después de su fecha")
+        c, texto = contexto(), r.text
+        await atiende_boton(otra_vez, c)
+        revisar(r.text == texto and not avisos(c) and en_plan("Paseo a la playa")["cierre"] == "completo", "y otro doble toque tampoco cambia nada")
+        reinicia()
+        await elige(r, "Deshacer")
+        revisar(todo_lo_de(ADMIN) == antes and r.text == "❓ 2 · Paseo a la playa · 20 dic · $900.000\nNo encontré un gasto parecido.",
+                "«Deshacer» suelta los tres y vuelve a preguntar, aunque el bot se haya reiniciado")
+
+        # Faltan compras
+        fin = await responde(r, "Ya lo pagué", "Hotel", "Unirlo", "Faltan compras")
+        revisar(r.text == "🔗 2 · Paseo a la playa · 20 dic: «Hotel» (ID 6) · $500.000 de $900.000\nFaltan compras."
+                and en_plan("Paseo a la playa")["cierre"] == "abierto" and "Queda 1 para después" in fin.text, "con «Faltan compras» queda para después")
+        primero, r = r, await al_dia()
+        revisar(r.text == "❓ 2 · Paseo a la playa · 20 dic\nVan $500.000 de $900.000."
+                and [list(f) for f in botones(r)] == [["Ya está completo", "Unir otro gasto"], ["Moverlo", "Después"]],
+                "y cuando vuelve a salir, dice cuánto va")
+        await elige(r, "Unir otro gasto")
+        revisar("Hotel" not in str(botones(r)) and [list(f) for f in botones(r)][-2:] == [["No está registrado"], ["Volver"]],
+                "a lo que ya tiene compras no le ofrece «Iba en otra compra»")
+        await elige(r, "Fotos")
+        revisar("Van $520.000 de" in r.text, "y la cuenta incluye las de antes")
+        for gasto in ("Gasolina", "Almuerzo", "Protector", "Peajes", "Ver otros", "Recuerdos", "Crispetas"):
+            await elige(r, gasto)
+        db.agregar_movimiento(ADMIN, "2026-12-22", "gasto", "viajes", 60000, "Lancha")
+        await elige(r, "Ver otros")
+        antes = todo_lo_de(ADMIN)
+        fin = await responde(r, "Lancha", "Unir los 8")
+        revisar(r.text == "✅ 2 · Paseo a la playa · 20 dic: 8 compras (ID 5, 7, 8, 9, 10, 11, 12 y 13) · con las de antes, $948.000 de $900.000"
+                and en_plan("Paseo a la playa")["hecho"] and [list(f) for f in botones(r)] == [["↩️ Deshacer"]] and "al día" in fin.text,
+                "si llega a lo planeado queda hecho sin preguntar, y pasa a la siguiente")
+        await elige(r, "Deshacer")
+        revisar(todo_lo_de(ADMIN) == antes and "Van $500.000 de $900.000." in r.text, "y «Deshacer» suelta solo esos")
+        fin = await responde(r, "Ya está completo")
+        revisar(r.text == "✅ 2 · Paseo a la playa · 20 dic: $500.000 de $900.000\nYa está completo." and en_plan("Paseo a la playa")["hecho"]
+                and fin is None, "«Ya está completo» lo cierra con lo que lleva. El «Ya estás al día» no se repite: ya está en el chat")
+        await elige(r, "Deshacer")
+        revisar(todo_lo_de(ADMIN) == antes, "y también se puede deshacer")
+        await elige(primero, "Deshacer")
+        revisar(unidos() == {} and en_plan("Paseo a la playa")["cierre"] is None, "y el de la primera respuesta también sigue sirviendo")
+
+        # A lo planeado le puede faltar menos de un peso, por los decimales del Excel
+        for falta, pregunta in ((1.5, True), (1, True), (0.5, False), (0, False)):
+            db.guardar_plan(ADMIN, [cosa("Paseo a la playa", 900000, el(20), "viajes"), cosa(f"Cena {falta}", 60000, el(21), "comida")], [])
+            compra(60000 - falta, el(21), categoria="comida", descripcion=f"Cena {falta}")
+            r = enviado(*bot.ver_pregunta(ADMIN, en_plan(f"Cena {falta}")))
+            await responde(r, "Ya lo pagué", "Cena", "Unirlo")
+            revisar(("¿Ya está completo?" in r.text) == pregunta and en_plan(f"Cena {falta}")["hecho"] == (not pregunta),
+                    f"si faltan ${falta}, {'pregunta' if pregunta else 'queda hecho'}")
+
+        # Algo de una semana no pregunta si ya está completo: se cierra solo
+        db.guardar_plan(ADMIN, [cosa("Paseo a la playa", 900000, el(20), "viajes"), cosa("Mercado (semana)", 90000, el(20), "salidas")], [])
+        reinicia()
+        r = await al_dia()
+        await responde(r, "Después", "Ya lo pagué", "Almuerzo", "Unirlo")
+        revisar(" · Mercado · sem. 20 dic: «Almuerzo» (ID 8) · $60.000 de $90.000" in r.text and "¿" not in r.text and en_plan("Mercado (semana)")["hecho"],
+                "a una semana que ya pasó no le pregunta si está completa: se cierra sola")
+
+
+async def prueba_escoger_y_algo_cambia():
+    """Mientras se escogen los gastos pueden pasar cosas, y el bot no puede decir que guardó algo que no guardó."""
+    paseo = viaje()
+    with dia(2026, 12, 31):
+        def abre():
+            """La lista de gastos del paseo, como la ve quien acaba de tocar «Ya lo pagué»."""
+            return enviado(*bot.ver_gastos_sueltos(ADMIN, en_plan("Paseo a la playa")))
+        async def otro_mensaje():
+            otro = abre()
+            await elige(otro, "Almuerzo")
+        for que_pasa, dice_ in ((reinicia, "el bot se reinicia"), (otro_mensaje, "abres esa lista en otro mensaje y escoges otra cosa")):
+            r = abre()
+            await elige(r, "Hotel")
+            await elige(r, "Gasolina")
+            if (espera := que_pasa()):
+                await espera
+            await elige(r, "Unir los 2")
+            revisar(set(unidos()) == {en_gastos("Hotel"), en_gastos("Gasolina")}, f"si {dice_}, «Unir los 2» une justo los dos que muestra")
+            await elige(r, "Deshacer")
+        for que_pasa, dice_ in ((lambda mov: db.borrar_movimiento(ADMIN, mov), "borras"), (lambda mov: db.soltar(ADMIN, mov), "dices que no está en el plan"),
+                                (lambda mov: db.unir(ADMIN, mov, 1), "unes con otra cosa")):
+            uno = compra(10000, el(20), categoria="viajes", descripcion="Lancha")
+            r = abre()
+            await elige(r, "Lancha")
+            await elige(r, "Gasolina")
+            que_pasa(uno)
+            antes = todo_lo_de(ADMIN)
+            b = await elige(r, "Unir los 2")
+            revisar(aviso_de(b) == ("Algo cambió mientras decidías, y no guardé nada. Contesta otra vez.", True) and todo_lo_de(ADMIN) == antes
+                    and r.text.startswith("❓ 2 · Paseo") and "Ya lo pagué" in str(botones(r)), f"si {dice_} uno, no une ninguno y vuelve a preguntar")
+        r = abre()
+        await elige(r, "Hotel")
+        db.borrar_movimiento(ADMIN, en_gastos("Hotel"))
+        await elige(r, "Gasolina")
+        revisar("Van $120.000 de" in r.text and "Unirlo" in str(botones(r)), "si borras uno que habías escogido, deja de contarlo")
+        db.unir(ADMIN, en_gastos("Gasolina"), 1)
+        await elige(r, "Ver otros")
+        revisar("Van" not in r.text and "Gasolina" not in str(botones(r)), "y si lo unes con otra cosa, también")
+        db.unir(ADMIN, en_gastos("Peajes"), paseo)
+        db.cerrar(ADMIN, en_gastos("Peajes"), paseo, "completo")
+        texto = r.text
+        b = await elige(r, "Recuerdos")
+        revisar(aviso_de(b) == ("Eso ya quedó hecho.", False) and r.text == texto, "si ya lo resolviste en otro mensaje, lo dice")
+
+        # Entre mirar los gastos y unirlos
+        viaje()
+        r, unir_grupo = abre(), db.unir_grupo
+
+        def llega_tarde(uid, parejas, **otros):
+            db.soltar(uid, en_gastos("Hotel"))
+            return unir_grupo(uid, parejas, **otros)
+        await elige(r, "Hotel")
+        with patch.object(db, "unir_grupo", llega_tarde):
+            b = await elige(r, "Unirlo")
+        revisar(aviso_de(b)[0].startswith("Algo cambió") and unidos() == {}, "si el gasto cambia justo en ese momento, tampoco lo une")
+
+        # Entre unir y contestar si ya está completo
+        for se_va in (db.borrar_movimiento, db.soltar, lambda uid, mov: db.unir(uid, mov, 1)):
+            viaje()
+            r = abre()
+            await responde(r, "Hotel", "Almuerzo", "Unir los 2")
+            hotel, almuerzo = en_gastos("Hotel"), en_gastos("Almuerzo")
+            se_va(ADMIN, hotel)
+            await elige(r, "Ya está completo")
+            solo = r.text == f"✅ 2 · Paseo a la playa · 20 dic: «Almuerzo» (ID {almuerzo}) · $60.000 de $900.000\nYa está completo."
+            await elige(r, "Deshacer")
+            solo = solo and almuerzo not in unidos()
+            await responde(r, "Ya lo pagué", "Almuerzo", "Unirlo")
+            se_va(ADMIN, almuerzo)
+            texto, antes = r.text, todo_lo_de(ADMIN)
+            for boton in ("Ya está completo", "Faltan compras"):
+                b = await elige(r, boton)
+                solo = solo and aviso_de(b) == ("Esos gastos ya no están unidos con eso.", True) and (r.text, todo_lo_de(ADMIN)) == (texto, antes)
+            revisar(solo, "si uno de los gastos se va antes de contestar, solo cuenta los que quedan; y si se van todos, lo dice")
+        viaje()
+        r = abre()
+        await responde(r, "Hotel", "Unirlo")
+        with db.conectar() as con:
+            con.execute("DELETE FROM plan WHERE id = 2")
+        revisar(aviso_de(await elige(r, "Ya está completo"))[1], "si eso ya no está en el plan, también lo dice")
+        db.guardar_plan(ADMIN, [cosa("Paseo a la playa", 900000, el(20), "viajes")], [])
+        r = enviado(*bot.ver_pregunta(ADMIN, en_plan("Paseo a la playa")))
+        db.unir(ADMIN, en_gastos("Gasolina"), en_plan("Paseo a la playa")["id"])
+        antes, b = todo_lo_de(ADMIN), await elige(r, "No lo haré")
+        revisar(aviso_de(b)[0].startswith("Algo cambió") and todo_lo_de(ADMIN) == antes and "Van $120.000 de $900.000." in r.text,
+                "si ya le uniste una compra, «No lo haré» no lo cierra: muestra cómo va")
+        db.soltar(ADMIN, en_gastos("Gasolina"))
+        antes, b = todo_lo_de(ADMIN), await elige(r, "Ya está completo")
+        revisar(aviso_de(b)[0].startswith("Algo cambió") and todo_lo_de(ADMIN) == antes and "No lo haré" in str(botones(r)),
+                "y si ya no tiene compras, «Ya está completo» tampoco")
+
+        # Las páginas
+        viaje()
+        for sobra in ("Hotel", "Peajes"):
+            db.borrar_movimiento(ADMIN, en_gastos(sobra))
+        r = abre()
+        await elige(r, "Ver otros")
+        revisar(len(botones(r)) == 4 and "Ver otros" in str(botones(r)), "con seis gastos, el sexto va en otra página")
+        db.borrar_movimiento(ADMIN, int(next(iter(botones(r)[0].values())).split(":")[-1]))
+        await elige(r, "▫️")
+        revisar(len(botones(r)) == 7 and "Ver otros" not in str(botones(r)) and "✅" not in str(botones(r)),
+                "si el de la última página ya no está, muestra la primera; y con cinco no hay más páginas")
+
+    # Los que caben en un «Deshacer»
+    paseo = viaje()
+    muchas_compras([(ADMIN, el(20), "viajes", 1000, "Helado") for _ in range(30)])
+    with dia(2026, 12, 31):
+        r, b = enviado(*bot.ver_gastos_sueltos(ADMIN, en_plan("Paseo a la playa"))), None
+        for gasto in db.gastos_sueltos(ADMIN)[-30:]:
+            b = toca(f"ver:marcar:{paseo}:0:{gasto['id']}")
+            b.callback_query.edit_message_text = r.edit_text
+            await atiende_boton(b)
+            if aviso_de(b)[0]:
+                break
+        cuantos = len(bot.ESCOGIDOS[ADMIN, paseo])
+        revisar(20 <= cuantos < 30 and aviso_de(b)[0].startswith("No me caben más de una vez. Primero une estos.") and aviso_de(b)[1]
+                and len(aviso_de(b)[0]) <= 200 and f"Unir los {cuantos}" in str(botones(r)), f"si son muchos lo dice, y deja los {cuantos} que caben")
+        antes = todo_lo_de(ADMIN)
+        await elige(r, f"Unir los {cuantos}")
+        await elige(r, "Ya está completo")
+        revisar(len(unidos()) == cuantos and len(botones(r)[0]["↩️ Deshacer"]) <= 64, "esos se unen de una vez")
+        await elige(r, "Deshacer")
+        revisar(todo_lo_de(ADMIN) == antes, "y se deshacen de una vez")
+
+    # Sin gastos
+    base_nueva()
+    reloj_de_la_base(el(31))
+    db.guardar_plan(ADMIN, [cosa("Cine", 40000, el(14), "salidas")], [])
+    with dia(2026, 12, 31):
+        r = await al_dia()
+        compra(1000, "2026-12-15 08:30:00", descripcion="")  # así quedaban en la primera versión del bot
+        await elige(r, "Ya lo pagué")
+        revisar(list(botones(r)[0]) == ["▫️ Gasto · 15 dic · $1.000"], "un gasto sin descripción, o con hora, también sale")
+        db.borrar_movimiento(ADMIN, 4)
+        await elige(r, "Volver")
+        await elige(r, "Ya lo pagué")
+        revisar(r.text.endswith("\nNo tienes gastos sin unir desde que empezó tu plan.")
+                and [list(f) for f in botones(r)] == [["Iba en otra compra", "No está registrado"], ["Volver"]], "si no hay ningún gasto, lo dice")
+
+
+def en_gastos(descripcion, uid=ADMIN):
+    """El ID del último gasto que se llama así."""
+    return next(m["id"] for m in db.ultimos(uid, 9999) if m["descripcion"] == descripcion)
+
+
+async def prueba_no_esta_registrado():
+    """«No está registrado»: dice cómo escribirlo, y con eso el gasto se puede unir."""
+    historia()
+    with dia(2026, 12, 30):
+        r = enviado(*bot.ver_pregunta(ADMIN, en_plan("Regalo papá")))
+        antes = todo_lo_de(ADMIN)
+        await responde(r, "Ya lo pagué", "No está registrado")
+        revisar(r.text == "✍️ 10 · Regalo papá · 24 dic · $100.000\nEscríbelo con su fecha y lo que costó:\n"
+                          "<code>Regalo papá 100 mil el 24 de diciembre</code>\nCuando te pregunte si es de tu plan, toca Regalo papá.\n"
+                          "Si ya sale en /gastos, no lo repitas: únelo con <code>/unir ID 10</code>"
+                and [list(f) for f in botones(r)] == [["Volver", "Seguir"]] and todo_lo_de(ADMIN) == antes, "dice qué mensaje mandar, con la fecha")
+        await elige(r, "Volver")
+        revisar("¿Con qué lo pagaste?" in r.text, "«Volver» muestra otra vez los gastos")
+        await responde(r, "No está registrado", "Seguir")
+        revisar(r.text.startswith("❓ 11 · "), "y «Seguir», la siguiente")
+        registrado, _ = await registra("Regalo papá", 95000, el(24), "regalos")
+        revisar("10 · Regalo papá · 24 dic · $100.000" in str(botones(registrado)), "y al registrarlo así, le ofrece unirlo con eso")
+
+        r = enviado(*bot.ver_gastos_sueltos(ADMIN, en_plan("Regalo papá")))
+        salia = "Regalo papá · 24 dic · $95.000" in str(botones(r))
+        await comando(bot.unir_gasto, f"{en_gastos('Regalo papá')} 0")
+        await elige(r, "Volver")
+        await elige(r, "Ya lo pagué")
+        revisar(salia and "Regalo papá ·" not in str(botones(r)), "lo que dijiste que no está en tu plan ahí no sale: por eso avisa que no lo repitas")
+
+        def ejemplo(concepto, presupuesto=50000):
+            texto, _ = bot.ver_como_escribirlo(ADMIN, planeado(concepto, float(presupuesto), str(el(6)), id=3, semanal=concepto.endswith("(semana)")))
+            return re.search("<code>(.*)</code>", texto)[1]
+        revisar([ejemplo(c) for c in ("Regalo sobrino 1", "Mercado (semana)", "2026", "Pan & <vino>")]
+                == ["Regalo sobrino 50 mil el 6 de diciembre", "Mercado 50 mil el 6 de diciembre", "2026 50 mil el 6 de diciembre",
+                    "Pan &amp; &lt;vino&gt; 50 mil el 6 de diciembre"], "un número al final del nombre no queda pegado del monto")
+        revisar([ejemplo("Cine", cuanto) for cuanto in (999000, 1000000, 45500, 900)]
+                == [f"Cine {monto} el 6 de diciembre" for monto in ("999 mil", "$1.000.000", "$45.500", "$900")], "y el monto se lee claro")
+
+
+async def prueba_iba_en_otra():
+    """Una sola compra puede cubrir varias cosas del plan: la segunda cuenta $0, y así la suma da bien."""
+    historia()
+    with dia(2026, 12, 30):
+        await elige(await al_dia(), "Unir las 8")
+
+        def abre(concepto):
+            return enviado(*bot.ver_pregunta(ADMIN, en_plan(concepto)))
+        antes, r, mes = todo_lo_de(ADMIN), abre("Regalo abuela"), vista("v_plan_mes")["2026-12"]
+        await responde(r, "Ya lo pagué", "Iba en otra compra")
+        revisar(r.text == "❓ 12 · Regalo abuela · 24 dic · $60.000\n¿En cuál compra iba?" and [list(f)[0] for f in botones(r)] == [
+            "Regalo pa…os abuelos · 23 dic · $110.000", "Regalo sobrino · 23 dic · $48.000", "Regalo sobrino · 23 dic · $45.000",
+            "Regalo para mi mamá · 22 dic · $95.000", "Mercado · 23 dic · $109.000", "Ver otras"],
+                "muestra las compras ya unidas: primero, de las parecidas, la que alcanza para las dos")
+        await elige(r, "Ver otras")
+        revisar([list(f)[0] for f in botones(r)] == ["Frutas · 18 dic · $31.000", "Internet · 17 dic · $79.900", "D1 · 16 dic · $42.500",
+                                                     "Almuerzo · 15 dic · $18.000", "Ver otras"]
+                and botones(r)[-1]["Ver otras"] == "ver:unidas:12:0", "«Ver otras» muestra las que siguen. Las de una semana que no ha terminado, todavía no")
+        await elige(r, "Volver")
+        revisar("¿Con qué lo pagaste?" in r.text and todo_lo_de(ADMIN) == antes, "«Volver» regresa a los gastos, y todavía no cambia nada")
+        siguiente = await responde(r, "Iba en otra compra", "abuelos")
+        p, ahora = en_plan("Regalo abuela"), vista("v_plan_mes")["2026-12"]
+        revisar(r.text == "✅ 12 · Regalo abuela · 24 dic iba en «Regalo para los abuelos» (ID 38).\nLas dos cosas: $110.000 de $120.000"
+                and [list(f) for f in botones(r)] == [["↩️ Deshacer"]] and siguiente.text.startswith("❓ 15 · "), "dice cuánto costaron las dos, y sigue")
+        revisar((p["cerrado_por"], p["van"], p["cuenta_en"]) == ("otra_compra", 0, "2026-12") and ahora["hechos"] == mes["hechos"] + 1
+                and (ahora["gastado"], ahora["presupuesto"], ahora["descartado"]) == (mes["gastado"], mes["presupuesto"] + 60000, 0),
+                "la segunda queda hecha con $0 gastados, y no cuenta como «No lo haré»")
+        cierra("Regalo papá", va_con=11)
+        cierra("Cine", va_con=9)  # esta iba en otra
+        otro = abre("Zapatos")
+        await responde(otro, "Ya lo pagué", "Iba en otra compra", "abuelos")
+        revisar(otro.text.endswith("\nLas 4 cosas: $110.000 de $420.000"), "si en esa compra iban más, las cuenta todas")
+        await elige(otro, "Deshacer")
+        cierra("Regalo papá", va_con=None)
+        cierra("Cine", va_con=None)
+        await elige(r, "Deshacer")
+        revisar(todo_lo_de(ADMIN) == antes, "«Deshacer» la deja como estaba")
+
+        # Si esa compra se borra o se suelta, las dos vuelven a estar pendientes
+        for se_va in (lambda: db.soltar(ADMIN, 38), lambda: db.borrar_movimiento(ADMIN, 38)):
+            await responde(r, "Ya lo pagué", "Iba en otra compra", "abuelos")
+            juntas = [en_plan(c)["hecho"] for c in ("Regalo abuelo", "Regalo abuela")]
+            se_va()
+            revisar(juntas == [1, 1] and [en_plan(c)["hecho"] for c in ("Regalo abuelo", "Regalo abuela")] == [0, 0],
+                    "si después esa compra se va, las dos vuelven a quedar pendientes")
+            await elige(r, "Deshacer")
+            db.unir(ADMIN, 38, 11)
+            db.cerrar(ADMIN, 38, 11, "completo")
+
+    # Si no hay ninguna, o si cambió mientras decidía
+    historia()
+    with dia(2026, 12, 30):
+        r = enviado(*bot.ver_pregunta(ADMIN, en_plan("Regalo abuela")))
+        await responde(r, "Ya lo pagué", "Iba en otra compra")
+        revisar("Todavía no hay ninguna compra unida con tu plan. Primero une esa compra" in r.text and [list(f) for f in botones(r)] == [["Volver"]],
+                "si todavía no hay compras unidas, dice qué hacer")
+        db.unir(ADMIN, 38, 11)
+        await responde(r, "Volver", "Iba en otra compra")
+        antes, viejo = todo_lo_de(ADMIN), toca_boton(r)
+        db.soltar(ADMIN, 38)
+        await atiende_boton(viejo)
+        revisar(aviso_de(viejo) == ("Algo cambió mientras decidías, y no guardé nada. Contesta otra vez.", True) and r.text.startswith("❓ 12 · ")
+                and en_plan("Regalo abuela")["va_con"] is None, "si esa compra ya no está unida, no guarda nada y vuelve a preguntar")
+        db.unir(ADMIN, 38, 11)
+        db.cerrar(ADMIN, 38, 11, "completo")
+        db.unir(ADMIN, compra(1000, el(23)), 13)
+        db.cerrar(ADMIN, 45, 13, "abierto")
+        b = toca("rev:iba:12:45")
+        await atiende_boton(b)
+        revisar(aviso_de(b)[0].startswith("Algo cambió") and en_plan("Regalo abuela")["va_con"] is None, "si a esa todavía le faltan compras, tampoco")
+        db.unir(ADMIN, 36, 12)
+        await atiende_boton(viejo)
+        revisar(en_plan("Regalo abuela")["va_con"] is None and en_plan("Regalo abuela")["compras"] == 1, "y si ya le uniste una compra, tampoco")
+        ajeno = compra(1000, el(24), uid=ANA)
+        for mov in (ajeno, 99999, 42):  # de otra persona, uno que no existe y uno sin unir
+            b = toca(f"rev:iba:10:{mov}")
+            await atiende_boton(b)
+            revisar(aviso_de(b)[0].startswith("Algo cambió") and en_plan("Regalo papá")["va_con"] is None, f"con el gasto {mov} no se puede")
+        db.cerrar(ADMIN, 45, 13, "completo")
+        for mov in (32, 33, 34):
+            db.unir(ADMIN, mov, 1)
+        r = enviado(*bot.ver_compras_unidas(ADMIN, en_plan("Regalo papá")))
+        revisar(len(botones(r)) == 6 and "Ver otras" not in str(botones(r))
+                and bot.ver_compras_unidas(ADMIN, en_plan("Regalo papá"), 999)[1] == r.kw["reply_markup"], "con cinco compras no hay más páginas")
+
+
+async def prueba_mover():
+    """/mover: pasa algo para otra fecha, y vuelve a abrir lo que se cerró sin compras."""
+    historia()
+    with dia(2026, 12, 30):
+        antes, r = todo_lo_de(ADMIN), await orden_a(bot.mover, "15 20/1")
+        p = en_plan("Droguería")
+        revisar(r.text == "📅 15 · Droguería · 20 ene\nAntes era para el 28 dic." and [list(f) for f in botones(r)] == [["↩️ Deshacer"]]
+                and (p["fecha"], p["sin_revisar"]) == ("2027-01-20", 0), "lo pasa para esa fecha")
+        revisar(vista("v_plan_mes")["2027-01"]["planeados"] == 1 and vista("v_plan_mes")["2026-12"]["planeados"] == 15
+                and "15 · 20 ene · Droguería" in await comando(bot.ver_plan, "1"), "y en /plan sale en ese mes")
+        guardado = todo_lo_de(ADMIN)
+        revisar(await comando(bot.mover, "15 20/1") == "📅 15 · Droguería · 20 ene: ya estaba para esa fecha." and todo_lo_de(ADMIN) == guardado,
+                "si ya estaba para esa fecha, lo dice")
+        await elige(r, "Deshacer")
+        revisar(todo_lo_de(ADMIN) == antes and "Droguería" in r.text, "y se puede deshacer")
+        r = await orden_a(bot.mover, "16 2/1/2027")
+        await elige(r, "Deshacer")
+        revisar(todo_lo_de(ADMIN) == antes and r.text == "↩️ Listo: 16 · Zapatos · 31 dic quedó como antes." and not r.kw["reply_markup"],
+                "si todavía no le ha llegado la fecha, no pregunta nada")
+
+        # Volver a abrir
+        cierra("Cine", cierre="descartado")
+        db.unir(ADMIN, 38, 11)
+        cierra("Regalo abuela", va_con=11)
+        cierra("Transporte (semana)", cierre="descartado")
+        for orden, concepto, cuando in (("8 19/12", "Cine", "19 dic"), ("12 24/12", "Regalo abuela", "24 dic"), ("2 14/12", "Transporte", "sem. 14 dic")):
+            antes, p = todo_lo_de(ADMIN), next(p for p in db.plan(ADMIN) if p["id"] == int(orden.split()[0]))
+            r = await orden_a(bot.mover, orden)
+            ahora = next(q for q in db.plan(ADMIN) if q["id"] == p["id"])
+            revisar(r.text == f"📅 {p['id']} · {concepto} · {cuando}\nVuelve a estar pendiente." and (p["hecho"], ahora["hecho"], ahora["sin_revisar"]) == (1, 0, 1),
+                    f"con su misma fecha vuelve a abrir «{concepto}»")
+            await elige(r, "Deshacer")
+            revisar(todo_lo_de(ADMIN) == antes, "y «Deshacer» lo cierra otra vez")
+        r = await orden_a(bot.mover, "8 9/1")
+        revisar(r.text == "📅 8 · Cine · 9 ene\nAntes era para el 19 dic.\nVuelve a estar pendiente.", "también se puede abrir y mover a la vez")
+        db.unir(ADMIN, 36, 8)
+        antes, texto = todo_lo_de(ADMIN), r.text
+        b = await elige(r, "Deshacer")
+        revisar(aviso_de(b) == ("No cambié nada: eso ya no está como lo dejaste aquí. Para corregirlo usa /unir o /mover.", True)
+                and todo_lo_de(ADMIN) == antes and r.text == texto, "si después le uniste una compra, ese «Deshacer» ya no cambia nada")
+
+        # Lo que no se puede mover
+        db.cerrar(ADMIN, 36, 8, "completo")
+        antes = todo_lo_de(ADMIN)
+        revisar("8 · Cine · 9 ene ya está comprado, y no se puede mover." in await comando(bot.mover, "8 20/1") and todo_lo_de(ADMIN) == antes,
+                "lo que ya está comprado no se mueve")
+        db.cerrar(ADMIN, 36, 8, "abierto")
+        r = await orden_a(bot.mover, "8 20/1")
+        revisar(en_plan("Cine")["cierre"] == "abierto" and en_plan("Cine")["fecha"] == "2027-01-20" and "Vuelve" not in r.text, "si le faltan compras, sí")
+        db.guardar_plan(ANA, [cosa("Cine", 40000, el(19), "salidas")], [])
+        antes = (todo_lo_de(ADMIN), todo_lo_de(ANA))
+        for orden in ("17 20/1", "99 20/1", f"{'9' * 30} 20/1"):  # el 17 es de Ana
+            revisar("No encontré ese número" in await comando(bot.mover, orden), f"«/mover {orden[:12]}» no es nada de tu plan")
+        for orden in ("", "15", "15 20", "15 20/13", "15 31/2", "15 20-1", "15 20/1 5", "x 20/1", "15 0/1", "15 20/1/1", "15 ٢/١", "-15 20/1", "15 20/1/27x"):
+            revisar("Uso: /mover" in await comando(bot.mover, orden), f"«/mover {orden}» explica cómo se usa")
+        revisar((todo_lo_de(ADMIN), todo_lo_de(ANA)) == antes, "y nada de eso cambia el plan")
+
+    def lee(texto, *hoy):
+        return str(bot.leer_fecha(texto, datetime.date(*hoy)))
+    revisar([lee("20/1", 2026, 12, 30), lee("24/12", 2027, 1, 5), lee("5/7", 2026, 12, 30), lee("1/6", 2026, 12, 30), lee("29/2", 2027, 12, 1)]
+            == ["2027-01-20", "2026-12-24", "2026-07-05", "2027-06-01", "2028-02-29"], "sin el año, es la fecha más cercana")
+    revisar([lee(texto, 2026, 12, 30) for texto in ("20/1/27", "20/01/2026", "1/1/2030")] == ["2027-01-20", "2026-01-20", "2030-01-01"], "con el año, la de ese año")
+    revisar(rechaza(ValueError, bot.leer_fecha, "29/2", datetime.date(2026, 6, 1)), "si ese día no existe en ninguno de esos años, no la acepta")
+    revisar([str(bot.un_mes_despues(datetime.date(*d))) for d in ((2026, 12, 31), (2027, 1, 31), (2027, 1, 28), (2028, 1, 30), (2026, 11, 30))]
+            == ["2027-01-31", "2027-02-28", "2027-02-28", "2028-02-29", "2026-12-30"], "un mes después es el mismo día o, si no existe, el último")
+
+
+async def prueba_deshacer_una():
+    """El «Deshacer» de cada respuesta lleva por dentro lo que cambió: sirve aunque el bot se reinicie, y no toca lo de después."""
+    historia()
+    with dia(2026, 12, 30):
+        db.unir(ADMIN, 38, 11)
+        db.unir(ADMIN, 37, 9)
+        db.cerrar(ADMIN, 37, 9, "abierto")
+        cierra("Regalo papá", va_con=9)  # de cuando se borró una compra: no cuenta, pero ahí sigue
+        cierra("Mercado (semana)", cierre="descartado")  # el número 1 está cerrado: cada una vuelve a como estaba ella, no la primera
+        casos = (("Cine", ["No lo haré"]), ("Cine", ["Moverlo", "13 ene"]), ("Regalo papá", ["No lo haré"]), ("Regalo papá", ["Moverlo", "30 ene"]),
+                 ("Regalo abuela", ["Ya lo pagué", "Iba en otra compra", "abuelos"]), ("Regalo papá", ["Ya lo pagué", "Droguería", "Unirlo"]),
+                 ("Droguería", ["Ya lo pagué", "Droguería", "Unirlo", "Ya está completo"]), ("Droguería", ["Ya lo pagué", "Droguería", "Unirlo", "Faltan compras"]),
+                 ("Regalo mamá", ["Ya está completo"]), ("Regalo mamá", ["Moverlo", "6 ene"]), ("Regalo mamá", ["Unir otro gasto", "Droguería", "Unirlo"]))
+        bien = 0
+        for concepto, toques in casos:
+            antes, r = (todo_lo_de(ADMIN), todo_lo_de(ANA)), enviado(*bot.ver_pregunta(ADMIN, en_plan(concepto)))
+            pregunta = r.text
+            await responde(r, *toques)
+            cambio = todo_lo_de(ADMIN) != antes[0]
+            reinicia()
+            otra_vez = toca_boton(r, boton="↩️ Deshacer")
+            await elige(r, "Deshacer")
+            igual = (todo_lo_de(ADMIN), todo_lo_de(ANA)) == antes and r.text == pregunta
+            await atiende_boton(otra_vez)
+            bien += cambio and igual and aviso_de(otra_vez)[1] and (todo_lo_de(ADMIN), todo_lo_de(ANA)) == antes
+            if bien != casos.index((concepto, toques)) + 1:
+                revisar(False, f"{concepto}: {toques}")
+                break
+        revisar(bien == len(casos), f"en {bien} respuestas distintas la base queda igual, el bot vuelve a preguntar, y otro toque ya no cambia nada")
+
+        # Lo que cambió después
+        r = enviado(*bot.ver_pregunta(ADMIN, en_plan("Droguería")))
+        await responde(r, "Ya lo pagué", "Droguería", "Unirlo", "Ya está completo")
+        otro = compra(5000, el(28), 15)
+        db.cerrar(ADMIN, otro, 15, "abierto")
+        await elige(r, "Deshacer")
+        revisar(42 not in unidos() and unidos()[otro] == 15 and en_plan("Droguería")["cierre"] == "abierto"
+                and r.text == "❓ 15 · Droguería · 28 dic\nVan $5.000 de $60.000.", "si después le uniste otra y faltan compras, suelta solo la de ese mensaje")
+        db.borrar_movimiento(ADMIN, otro)
+        cierra("Droguería", cierre=None)
+        r = enviado(*bot.ver_pregunta(ADMIN, en_plan("Droguería")))
+        await responde(r, "No lo haré")
+        db.unir(ADMIN, 42, 15)
+        await elige(r, "Deshacer")
+        revisar(unidos()[42] == 15 and "Ahorras" in r.text, "si después le uniste una compra, «Deshacer» no la toca")
+        db.soltar(ADMIN, 42)
+        await comando(bot.mover, "8 6/1")
+        r = enviado(*bot.ver_pregunta(ADMIN, en_plan("Cine")))
+        await responde(r, "Moverlo", "13 ene")
+        await comando(bot.mover, "8 20/1")
+        await elige(r, "Deshacer")
+        revisar(en_plan("Cine")["fecha"] == "2027-01-20", "si después la moviste otra vez, tampoco")
+        db.unir(ADMIN, 36, 8)
+        r = enviado(*bot.ver_pregunta(ADMIN, en_plan("Cine")))
+        await responde(r, "Moverlo", "6 ene")
+        otro = compra(1000, el(20), 8)
+        boton = toca_boton(r, boton="↩️ Deshacer")
+        await elige(r, "Deshacer")
+        revisar(en_plan("Cine")["fecha"] == "2027-01-20" and unidos()[otro] == 8, "si solo le uniste otra compra, sí vuelve a la fecha de antes")
+        with db.conectar() as con:
+            con.execute("DELETE FROM plan WHERE id = 8")
+        await atiende_boton(boton)
+        revisar(aviso_de(boton)[0].startswith("No cambié nada") and unidos()[otro] == 8, "y si ya no está en tu plan, no cambia nada")
+
+    # Lo que va dentro del botón
+    nada, listo = {"cierre": None, "va_con": None}, {"cierre": "completo", "va_con": None}
+    movida = ([], {"cierre": "abierto", "va_con": None, "fecha_bot": "2027-01-20"}, {"cierre": "descartado", "va_con": 7, "fecha_bot": None})
+    for cambio, datos in ((([42], listo, nada), "15:42:c,:,"), (([45, 42, 120], listo, {"cierre": "abierto", "va_con": 8}), "15:42.3.75:c,a:,8"),
+                          (([], {"cierre": None, "va_con": 11}, nada), "15::,:11,"), (movida, "15::a,d:,7:2027-01-20,")):
+        numero, (gastos, *columnas) = bot.leer_cambio(bot.datos_cambio(15, cambio))
+        revisar(bot.datos_cambio(15, cambio) == datos and numero == 15 and gastos == sorted(cambio[0]) and columnas == list(cambio[1:]), f"«{datos}» se escribe y se lee igual")
+    antes = todo_lo_de(ADMIN)
+    for datos in ("", "15", "x::,:,", "15:x:,:,", "15::z,:,", "15::,:x,", "15::,:,:x,", "15::,:,:2027-13-01,", "15::,,:,", "15:-1:,:,", "15::,:,:,,"):
+        for boton in ("des", "com"):
+            b = toca(f"{boton}:{datos}")
+            await atiende_boton(b)
+            if b.callback_query.answer.await_args.args != (None,) or b.callback_query.edit_message_text.await_count:
+                revisar(False, f"«{boton}:{datos}» no hace nada")
+    revisar(todo_lo_de(ADMIN) == antes, "un botón con datos raros no rompe ni cambia nada")
+
+
+async def prueba_revisar_con_fallas():
+    """Cuando falla la base o Telegram, cuando la persona ya no tiene acceso, y botones con datos raros."""
+    no_abre = sqlite3.OperationalError("database is locked")
+    historia()
+    with dia(2026, 12, 30):
+        db.unir(ADMIN, 38, 11)
+
+        def abre(concepto="Droguería"):
+            return enviado(*bot.ver_pregunta(ADMIN, en_plan(concepto)))
+        antes = todo_lo_de(ADMIN)
+        # Cada pantalla y cada respuesta, si la base no abre
+        for toques in (["Ya lo pagué"], ["Moverlo"], ["No lo haré"], ["Después"], ["Moverlo", "6 ene"], ["Ya lo pagué", "Droguería"], ["Ya lo pagué", "No está"],
+                       ["Ya lo pagué", "Iba en otra compra", "abuelos"], ["Ya lo pagué", "Droguería", "Unirlo"]):
+            r = abre()
+            for toque in toques[:-1]:
+                await elige(r, toque)
+            texto = r.text
+            with patch.object(db, "conectar", side_effect=no_abre), TestLog("bot") as log:
+                b = await elige(r, toques[-1])
+            if not (aviso_de(b)[1] and "Intenta de nuevo" in aviso_de(b)[0] and r.text == texto and todo_lo_de(ADMIN) == antes
+                    and "Droguería" not in log.texto and "No pude" in log.texto):
+                revisar(False, f"si falla la base en {toques}, lo dice y no cambia nada")
+            await elige(r, toques[-1])
+            if r.text == texto:
+                revisar(False, f"y {toques} sirve si lo intenta otra vez")
+            if todo_lo_de(ADMIN) != antes:
+                await elige(r, "Deshacer")
+        revisar(todo_lo_de(ADMIN) == antes, "si falla la base, lo dice, no cambia nada, y sirve al intentarlo otra vez")
+
+        # Después de unir: «Ya está completo» y «Deshacer»
+        r = abre()
+        await responde(r, "Ya lo pagué", "Droguería", "Unirlo")
+        for boton in ("Ya está completo", "Deshacer"):
+            texto, guardado = r.text, todo_lo_de(ADMIN)
+            with patch.object(db, "conectar", side_effect=no_abre), TestLog("bot") as log:
+                b = await elige(r, boton)
+            revisar(aviso_de(b)[1] and "Intenta de nuevo" in aviso_de(b)[0] and (r.text, todo_lo_de(ADMIN)) == (texto, guardado)
+                    and "Droguería" not in log.texto and "No pude" in log.texto, f"lo mismo en «{boton}»")
+
+        # Ya guardó, y lo que falla es lo de después: nada puede decir que no pudo
+        for toques, dice_ in ((["Ya está completo"], "✅ 15"), (["Deshacer"], "↩️ Listo: quedó como antes."), (["No lo haré"], "👌 15"),
+                              (["Deshacer"], "↩️ Listo: quedó como antes."), (["Moverlo", "6 ene"], "📅 15")):
+            if "Listo" in r.text:
+                r = abre()
+            for toque in toques[:-1]:
+                await elige(r, toque)
+            guardado, c = todo_lo_de(ADMIN), contexto()
+            with patch.object(bot.parecidos, "emparejar", side_effect=no_abre), TestLog("bot") as log:
+                b = await elige(r, toques[-1], c=c)
+            revisar(b.callback_query.answer.await_args.args == (None,) and r.text.startswith(dice_) and not avisos(c) and todo_lo_de(ADMIN) != guardado
+                    and "No pude" in log.texto, f"si guarda «{toques[-1]}» y después algo falla, no dice que no pudo")
+        await elige(r, "Deshacer")
+        revisar(todo_lo_de(ADMIN) == antes, "y todo eso se puede deshacer")
+
+        # Telegram no deja cambiar el mensaje, o no deja mandar el que sigue
+        r, c = abre("Cine"), contexto()
+        b = toca_boton(r, boton="No lo haré")
+        b.callback_query.edit_message_text = AsyncMock(side_effect=BadRequest("Message can't be edited"))
+        with TestLog("bot"):
+            await atiende_boton(b, c)
+        revisar(avisos(c)[0].startswith("👌 8 · Cine") and avisos(c)[1].startswith("❓ 3 · ") and en_plan("Cine")["hecho"],
+                "si no puede cambiar el mensaje, manda uno nuevo, y después la siguiente")
+        c = contexto(falla=BadRequest("Timed out"))
+        reinicia()
+        with TestLog("bot"):
+            b = await elige(r := abre("Regalo papá"), "No lo haré", c=c)
+        revisar(r.text.startswith("👌 10") and b.callback_query.answer.await_args.args == (None,), "si no puede mandar la siguiente, la respuesta queda igual")
+        with TestLog("bot"):
+            b = await elige(abre("Regalo abuela"), "No lo haré", contesta=BadRequest("Query is too old"))
+        revisar(en_plan("Regalo abuela")["hecho"], "un toque viejo, que Telegram ya no deja contestar, igual se guarda")
+        u, c = escribe("/mover"), contexto("15", "20/1", falla=BadRequest("Timed out"))
+        with TestLog("bot"):
+            await bot.mover(u, c)
+        revisar(en_plan("Droguería")["fecha"] == "2027-01-20" and not u.message.enviados, "/mover tampoco se daña si no puede responder")
+
+        # Otra persona, o alguien sin acceso, con los botones de uno
+        r, guardado = abre("Zapatos"), (todo_lo_de(ADMIN), todo_lo_de(ANA))
+        datos = [d for f in (*botones(r), {"x": "ver:marcar:16:0:42"}, {"x": "ver:unidas:16"}, {"x": "ver:escribir:16"}, {"x": "rev:fecha:16:2027-01-06"},
+                             {"x": "rev:iba:16:38"}, {"x": "rev:unir:16:42"}, {"x": "rev:completo:11"}, {"x": "com:11:38:c,:,"}, {"x": "fal:11:38:c,:,"},
+                             {"x": "des:11:38:,:,"}, {"x": "des:15::,:,:2027-01-20,"}) for d in f.values()]
+        db.registrar_pendiente(LAURA, "Laura")
+        db.guardar_plan(LAURA, [cosa("Cine", 40000, el(19), "salidas")], [])
+        for uid in (ANA, LAURA):
+            for dato in datos:
+                b = toca(dato, uid)
+                await atiende_boton(b)
+                if not aviso_de(b)[1] or b.callback_query.edit_message_text.await_count:
+                    revisar(False, f"«{dato}» no le sirve a otra persona")
+        de_laura = db.plan(LAURA)[0]["id"]
+        db.guardar_plan(LAURA, [cosa("Cine", 40000, el(19), "salidas"), cosa("Teatro", 50000, el(20), "salidas")], [])
+        teatro, suyo = db.plan(LAURA)[1]["id"], compra(30000, el(20), uid=LAURA)
+        db.unir(LAURA, suyo, teatro)
+        for dato in (f"ver:pregunta:{de_laura}", f"rev:no:{de_laura}", f"des:{de_laura}::,:,", f"com:{teatro}:{suyo}:c,:,",
+                     f"fal:{teatro}:{suyo}:c,:,"):  # todavía no la han aprobado
+            b = toca(dato, LAURA)
+            await atiende_boton(b)
+            if not aviso_de(b)[1] or b.callback_query.edit_message_text.await_count:
+                revisar(False, f"«{dato}» no le sirve a quien no tiene acceso")
+        revisar((todo_lo_de(ADMIN), todo_lo_de(ANA)) == guardado and {p["cierre"] for p in db.plan(LAURA)} == {None}, "los botones de uno no le sirven a nadie más")
+
+        # Datos que ningún botón del bot tiene
+        for dato in ("ver:", "ver:pregunta", "ver:pregunta:x", "ver:nada:15", "ver:gastos:15:x", "rev:", "rev:no", "rev:no:x", "rev:nada:15", "rev:no:-1"):
+            b = toca(dato)
+            await atiende_boton(b)
+            if b.callback_query.answer.await_args.args != (None,) or b.callback_query.edit_message_text.await_count:
+                revisar(False, f"«{dato}» no hace nada")
+        with TestLog("bot"):
+            for dato in ("ver:pregunta:15:3", "ver:marcar:15", "ver:siguiente:15:3", "rev:no:15:3", "rev:fecha:15", "rev:fecha:15:ayer", "rev:iba:15:x", "rev:iba:15",
+                         "rev:unir:15", "rev:unir:15:x"):
+                b = toca(dato)
+                await atiende_boton(b)
+                if not aviso_de(b)[1] or b.callback_query.edit_message_text.await_count:
+                    revisar(False, f"«{dato}» solo avisa")
+        await elige(enviado(*bot.ver_gastos_sueltos(ADMIN, en_plan("Droguería"))), "Volver")
+        ajeno = compra(1000, el(28), uid=ANA)
+        guardado = (todo_lo_de(ADMIN), todo_lo_de(ANA))
+        for dato in ("ver:gastos:15:999", "ver:unidas:15:999", "ver:marcar:15:999:42", "ver:marcar:15:0:99999", f"ver:marcar:15:0:{ajeno}",
+                     f"rev:unir:15:{ajeno}"):
+            b = toca(dato)
+            await atiende_boton(b)
+            if b.callback_query.edit_message_text.await_count != 1:
+                revisar(False, f"«{dato}» muestra lo que hay")
+        revisar(bot.ESCOGIDOS[ADMIN, 15] == {42} and (todo_lo_de(ADMIN), todo_lo_de(ANA)) == guardado,
+                "un botón con datos raros no rompe nada, y un gasto que no es de ahí no se puede escoger")
+
+
+async def prueba_de_a_una_con_nombres_largos():
+    """Que todo quepa en Telegram, y que un texto con HTML no dañe el mensaje."""
+    largo = f"<b>Regalo</b> & {'ñandú ' * 13}<i>de Navidad"
+    base_nueva()
+    reloj_de_la_base(el(30))
+    db.guardar_plan(ADMIN, [cosa(largo, 9999999999, el(20), "regalos"), cosa(f"{largo} (semana)", 12000000, el(21), "regalos"),
+                            cosa("Otra", 50000000, el(22), "regalos")], [])
+    for _ in range(7):
+        compra(9000000, el(21), categoria="regalos", descripcion=largo * 2)
+    db.unir(ADMIN, compra(60000000, el(22), categoria="regalos", descripcion=largo), 3)
+    vistos = []
+
+    def cabe(m):
+        """Un mensaje que Telegram acepta: sin HTML ajeno, y con los botones completos."""
+        limpio = re.sub(r"</?(?:b|i|s|code)>|&(?:lt|gt|amp);", "", m.text)
+        filas = m.kw["reply_markup"].inline_keyboard if m.kw["reply_markup"] else []
+        vistos.append(m.text)
+        return ("<b>Regalo" not in m.text and not re.search("[<>&]", limpio) and len(m.text) < 1500
+                and all(len(b.text) <= bot.MAX_BOTON and len(b.callback_data.encode()) <= 64 for fila in filas for b in fila))
+    with dia(2026, 12, 30), patch.object(bot, "leer_id", lambda texto: int(texto) % 10 ** 9):
+        for toques in (["Ya lo pagué", "▫️", "▫️", "Unir los 2", "Ya está completo"], ["Ya lo pagué", "Ver otros", "▫️", "Unirlo", "Faltan compras", "Deshacer"],
+                       ["Ya lo pagué", "Iba en otra compra", "$60.000.000"], ["Ya lo pagué", "No está registrado", "Seguir"], ["Moverlo", "30 ene"], ["No lo haré"]):
+            r = enviado(*bot.ver_pregunta(ADMIN, db.plan(ADMIN)[0]))
+            bien = cabe(r)
+            for toque in toques:
+                nuevo = await responde(r, toque)
+                bien = bien and cabe(r) and (nuevo is None or cabe(nuevo))
+            revisar(bien, f"«{', '.join(toques)}»: todo cabe, y el HTML de los nombres no se cuela")
+            for m in db.ultimos(ADMIN, 99):
+                if m["plan_id"] == 1:
+                    db.soltar(ADMIN, m["id"])
+            with db.conectar() as con:
+                con.execute("UPDATE transacciones SET fuera_plan = 0")
+                con.execute("UPDATE plan SET cierre = NULL, va_con = NULL, fecha_bot = NULL WHERE id = 1")
+    revisar(any("&lt;b&gt;Regalo&lt;/b&gt; &amp; ñ" in texto for texto in vistos), "se ven tal como los escribiste")
+
+
+async def prueba_al_dia_de_punta_a_punta():
+    """La historia de docs/plan-etapa-2.md, tocando los botones como lo haría una persona."""
+    historia()
+    with dia(2026, 12, 30):
+        r = (await orden_a(bot.ver_plan))
+        for toques in (["Ponerse al día"], ["Unir las 8", "Seguir"], ["No gasté en ninguna", "Seguir"], ["No lo haré"],     # el cine
+                       ["Ya lo pagué", "No está registrado", "Seguir", "Ya lo pagué", "Iba en otra compra", "abuelos"],     # los dos regalos
+                       ["Ya lo pagué", "Droguería", "Unirlo", "Ya está completo"]):
+            r = await responde(r, *toques) or r
+        revisar(r.text == "🔗 Eso era todo por ahora. Queda 1 para después.", "queda lo que no estaba registrado")
+        registrado, _ = await registra("Regalo papá", 95000, el(24), "regalos")
+        await elige(registrado, "10 · Regalo papá")
+        await elige(registrado, "Ya está completo")
+        r = await responde(r, "Empezar otra vez")
+        revisar(r.text == "✅ Ya estás al día con tu plan.", "y al registrarlo ya no falta nada")
+        r = await responde(r, "Ver mi plan")
+        revisar(r.text == "📋 <b>Diciembre de 2026</b> · 13 hechos de 16\nEn lo planeado: ahorras $124.600 ($820.000 − $695.400)\n"
+                          "«No lo haré»: ahorras $130.000\nFuera del plan: −$65.000 · 2 gastos desde el 14 dic\n📈 <b>Total: ahorras $189.600</b>\n\n"
+                          "En curso: $87.000 de $120.000\n\n3 pendientes · $278.000\n5 · 28 dic · Mercado (semana) · $120.000 (van $87.000)\n"
+                          "6 · 28 dic · Transporte (semana) · $45.000\n16 · 31 dic · Zapatos · $200.000"
+                and "Ponerse al día" not in str(r.kw), "/plan termina con las cuentas del ejemplo")
+
+
+async def prueba_contestar_al_azar():
+    """Tocando cualquier botón, con planes y gastos al azar: v_plan_mes dice lo mismo que la cuenta aparte y, al deshacer todo de
+    lo último a lo primero, la base queda como al comienzo."""
+    azar, clases, bien, meses, hoy = random.Random(14), collections.Counter(), True, 0, datetime.date(2027, 1, 3)
+    nombres = ["Mercado", "Regalo mamá", "Regalo papá", "Regalo", "Cine", "Internet hogar", "Zapatos", "Taxi"]
+
+    def plan_y_gastos():
+        """Los de las dos personas."""
+        with db.conectar() as con:
+            return [[dict(f) for f in con.execute(f"SELECT * FROM {tabla}")] for tabla in ("plan", "transacciones")]
+
+    def opciones(r):
+        return {texto: datos for fila in botones(r) for texto, datos in fila.items()} if r.kw["reply_markup"] else {}
+    for _ in range(8):
+        base_nueva()
+        reloj_de_la_base(hoy)
+        for uid in (ADMIN, ANA):
+            db.guardar_plan(uid, [cosa(f"{azar.choice(nombres)} {n}{azar.choice(('', '', ' (semana)'))}", azar.choice((40000, 50000, 90000)),
+                                       el(azar.randrange(10, 32)), azar.choice(("comida", "regalos", "salidas"))) for n in range(14)], [])
+            muchas_compras([(uid, el(azar.randrange(5, 32)), azar.choice(("comida", "regalos", "salidas")),
+                             azar.choice((9000, 30000, 50000, 95000)), azar.choice(nombres)) for _ in range(18)])
+        with dia(2027, 1, 3):
+            ahora = inicio = plan_y_gastos()
+            contestados, r = [], await al_dia()
+            for _ in range(50):
+                puede = list(opciones(r).items())
+                pocas = [boton for boton in puede if re.match("ver:marcar|rev:unir|rev:completo|com|fal", boton[1])]  # salen menos
+                cual, datos = azar.choice(pocas if pocas and azar.random() < 0.6 else puede)
+                nuevo = await responde(r, cual)
+                antes, ahora = ahora, plan_y_gastos()
+                if antes != ahora:
+                    clases[re.match("[a-z]+(:[a-z]+)?", datos)[0]] += 1
+                contestados = [m for m in contestados if m is not r] + [r] * ("↩️ Deshacer" in opciones(r))
+                if "↩️ Deshacer" not in opciones(r) or azar.random() < 0.7:  # si no, sigue en ese, y quizá lo deshace
+                    r = nuevo or (r if len(opciones(r)) > 1 else await al_dia())
+                if "Ya estás al día" in r.text:
+                    break
+            debe, dice_ = cuenta_aparte(*([f for f in filas if f["usuario_id"] == ADMIN] for filas in ahora), hoy), vista("v_plan_mes")
+            meses += len(debe)
+            bien = bien and dice_.keys() == debe.keys() and all(m[c] == dice_[mes][c] or abs((m[c] or 0) - (dice_[mes][c] or 0)) < 0.01
+                                                                for mes, m in debe.items() for c in m)
+            for m in reversed(contestados):
+                await elige(m, "Deshacer")
+            bien = bien and plan_y_gastos() == inicio
+    revisar(bien and len(clases) > 8,
+            f"{sum(clases.values())} respuestas de {len(clases)} clases, en {meses} meses: las cuentas dan, y deshacerlas todas deja la base igual")
+
+
+async def prueba_al_dia_con_la_libreria():
+    """Lo mismo con la librería de Telegram de verdad: cada botón se toca en el mensaje que lo trae, y llega a donde es."""
+    telegram = TelegramFalso()
+
+    async def toques(*nombres):
+        for nombre in nombres:
+            datos = telegram.datos  # el último mensaje que mandó o cambió el bot
+            boton = next(b for fila in datos["reply_markup"]["inline_keyboard"] for b in fila if nombre in b["text"])
+            texto = html.unescape(re.sub("</?(?:b|s|code)>", "", datos["text"]))  # así lo devuelve Telegram: sin las marcas
+            await llega(callback_query={"id": "3", "from": telegram.mensaje(ADMIN, 1)["from"], "chat_instance": "1", "data": boton["callback_data"],
+                                        "message": telegram.mensaje(ADMIN, 90, text=texto)})
+
+    async def escribe_orden(texto):
+        largo = len(texto.split()[0])
+        await llega(message=telegram.mensaje(ADMIN, 91, text=texto, entities=[{"type": "bot_command", "offset": 0, "length": largo}]))
+    async with bot_prendido(telegram) as llega:
+        reloj_de_la_base(el(18))
+        db.guardar_plan(ADMIN, [cosa("Mercado (semana)", 120000, el(1), "comida"), cosa("Mercado (semana)", 120000, el(8), "comida"),
+                                cosa("Regalo tía", 40000, el(10), "regalos"), cosa("Cine", 40000, el(11), "salidas"),
+                                cosa("Droguería & <3", 60000, el(12), "salud"), cosa("Regalo tío", 30000, el(13), "regalos"),
+                                cosa("Zapatos", 200000, el(14), "compras")], [])
+        for monto, d, categoria, descripcion in ((38000, 10, "regalos", "Regalo tía"), (20000, 12, "salud", "Droguería"), (75000, 16, "regalos", "Regalos")):
+            compra(monto, el(d), categoria=categoria, descripcion=descripcion)
+        tia, drogueria, regalos = (en_gastos(d) for d in ("Regalo tía", "Droguería", "Regalos"))
+        await escribe_orden("/plan")
+        await toques("Ponerse al día (7)", "Quitar alguna", "3 · Regalo tía", "3 · Regalo tía", "Unirla", "Seguir", "No gasté en ninguna")
+        semanas = telegram.datos["text"]
+        revisar(unidos() == {tia: 3} and semanas.startswith("👌 Cerré 2 semanas sin compras. Quedan 4 por revisar.\n\n1 · Mercado"), "une el grupo y cierra las semanas")
+        reinicia()
+        await toques("Deshacer")
+        revisar(telegram.datos["text"].startswith(f"{semanas}\n\n⚠️ Ese «Deshacer» ya no sirve") and "/mover 2 14/12" in telegram.datos["text"],
+                "después de un reinicio, «Deshacer» deja la lista a la vista y dice cómo corregir")
+        await toques("Seguir", "No lo haré")
+        revisar(telegram.enviado[-2][1].startswith("👌 4 · Cine") and telegram.enviado[-1][1].startswith("❓ 5 · Droguería &amp; &lt;3"), "«No lo haré», y sigue la otra")
+        await toques("Ya lo pagué", "Droguería · 12 dic", "Unirlo", "Ya está completo", "Ya lo pagué", "Regalos ·", "Unirlo", "Moverlo", "Volver", "Después",
+                     "Empezar otra vez", "Ya lo pagué", "Iba en otra compra", "Volver", "No está registrado", "Volver", "Volver", "Moverlo", "25 dic")
+        zapatos = en_plan("Zapatos")
+        revisar(unidos() == {tia: 3, drogueria: 5, regalos: 6} and (zapatos["fecha"], zapatos["hecho"]) == ("2026-12-25", 0), "y los demás botones")
+        await escribe_orden("/mover 7 20/1")
+        revisar(en_plan("Zapatos")["fecha"] == "2027-01-20" and telegram.enviado[-1][1].startswith("📅 7 · Zapatos · 20 ene"), "también /mover")
+        await toques("Deshacer")
+        revisar(en_plan("Zapatos")["fecha"] == "2026-12-25" and telegram.datos["text"].startswith("↩️ Listo: 7 · Zapatos"), "y su «Deshacer»")
+
+
 async def prueba_grupos_grandes():
     """Que quepa en Telegram, aunque sean muchas cosas con nombres largos; y que «Deshacer» no deje rastro en planes al azar."""
     for borde, deben_salir in (("", [20, 6]), ("&" * 80, [7, 7, 7, 5])):  # cada «&» le ocupa cinco letras a Telegram
@@ -3619,7 +4717,7 @@ async def prueba_grupos_grandes():
                 await elige(r, "▫️")
                 cuantas.append(len(botones(r)) - 1)
                 await elige(r, "Unir las")
-                bot.LISTAS.clear()
+                reinicia()
                 await elige(r, "Deshacer")  # agrega el aviso de que ya no sirve
         revisar(cuantas == deben_salir and caben and len(set(unidos().values())) == 26,
                 f"lo que no cabe en un mensaje sale en el siguiente {cuantas}, y cada botón cabe completo")
@@ -3633,8 +4731,9 @@ async def prueba_grupos_grandes():
                 "si son demasiadas compras, dice las primeras")
         await elige(r, "Unirla")
         revisar(len([mov for mov in unidos() if mov >= primera]) == 300, "y las une todas")
-        revisar([bot.enumerar(range(n)) for n in (1, 2, 30, 31)] == ["0", "0 y 1", f"{', '.join(map(str, range(29)))} y 29",
-                                                                    f"{', '.join(map(str, range(29)))} y 2 más"], "hasta 30 salen completas")
+        revisar([bot.enumerar([{"id": numero} for numero in reversed(range(n))]) for n in (1, 2, 30, 31)]
+                == ["0", "0 y 1", f"{', '.join(map(str, range(29)))} y 29", f"{', '.join(map(str, range(29)))} y 2 más"],
+                "hasta 30 salen completas, de menor a mayor")
         compra(1000, el(21), categoria="comida")
         with patch.object(bot, "MAX_LISTAS", 3):
             listas = [await al_dia() for _ in range(5)]
@@ -4375,11 +5474,11 @@ async def prueba_arranque():
     comandos = [h for h in manejadores if isinstance(h, CommandHandler)]
     revisar("callback_query" in capturado["kwargs"]["allowed_updates"], "le pide a Telegram también los toques de los botones")
     revisar(sorted(h.pattern.pattern for h in manejadores if isinstance(h, CallbackQueryHandler))
-            == ["^acceso:", "^aldia$", "^cierre:", "^cuotas:", "^gasto:", "^grupo:", "^medio:", "^otros:", "^plan:", "^tasa:",
-                "^unir:", "^verplan:"], "los doce tipos de botón están conectados")
-    revisar(len(comandos) == 20 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
+            == ["^(com|fal):", "^acceso:", "^aldia$", "^cierre:", "^cuotas:", "^des:", "^gasto:", "^grupo:", "^medio:", "^otros:",
+                "^plan:", "^rev:", "^tasa:", "^unir:", "^ver:", "^verplan:"], "todos los tipos de botón están conectados")
+    revisar(len(comandos) == 21 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
                                         if not isinstance(h, CallbackQueryHandler)),
-            "los 20 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")
+            "los 21 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")
     con, sin = menu
     revisar(menu[con] == [*ayuda[con], "start"] and set(menu[con]) <= {c for h in comandos for c in h.commands},
             "el menú y la ayuda tienen los mismos comandos, y todos existen")
@@ -4436,7 +5535,15 @@ async def correr():
               ("Parejas seguras", prueba_parejas), ("Gastos sin unir", prueba_gastos_sueltos),
               ("Unir el grupo", prueba_unir_el_grupo),
               ("Quitar del grupo", prueba_quitar_del_grupo), ("Deshacer el grupo", prueba_deshacer_el_grupo),
-              ("Un grupo que cambia", prueba_grupo_que_cambia), ("Grupos grandes", prueba_grupos_grandes),
+              ("Un grupo que cambia", prueba_grupo_que_cambia), ("Semanas sin compras", prueba_semanas_sin_compras),
+              ("De a una", prueba_de_a_una), ("Por qué pregunta", prueba_por_que_pregunta),
+              ("Orden de los gastos", prueba_orden_de_los_gastos), ("Ya lo pagué", prueba_ya_lo_pague),
+              ("Escoger, y algo cambia", prueba_escoger_y_algo_cambia), ("No está registrado", prueba_no_esta_registrado),
+              ("Iba en otra compra", prueba_iba_en_otra), ("/mover", prueba_mover), ("Deshacer una respuesta", prueba_deshacer_una),
+              ("Revisar, y algo falla", prueba_revisar_con_fallas), ("Preguntas con nombres largos", prueba_de_a_una_con_nombres_largos),
+              ("Ponerse al día, de punta a punta", prueba_al_dia_de_punta_a_punta),
+              ("Ponerse al día, con la librería de Telegram", prueba_al_dia_con_la_libreria), ("Contestar al azar", prueba_contestar_al_azar),
+              ("Grupos grandes", prueba_grupos_grandes),
               ("/dashboard", prueba_dashboard), ("Dos códigos a la vez", prueba_dos_codigos_a_la_vez),
               ("Sin acceso no hay código", prueba_codigo_sin_acceso), ("El código no deja rastro", prueba_codigo_sin_rastro),
               ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar),

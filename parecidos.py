@@ -153,6 +153,22 @@ def emparejar(plan: list[dict], gastos: list[dict], hoy: str) -> tuple[dict, dic
     return seguras, dudosas
 
 
+def ordenar(planeado: dict, gastos: list[dict]) -> list[dict]:
+    """Los gastos con que se pudo pagar algo del plan, del más parecido al menos: primero cuentan las palabras que comparten,
+    después la categoría, la fecha y el monto. De los que ya son de otra cosa ('sobra' dice cuánto costó de más), antes de la
+    fecha van los que alcanzan para las dos."""
+    suyas = palabras(planeado["concepto"])
+    desde, hasta = (datetime.date.fromisoformat(planeado[campo]) for campo in ("fecha", "hasta"))
+
+    def lejos(gasto: dict) -> tuple:
+        compra = datetime.date.fromisoformat(gasto["fecha"][:10])
+        dias = max((desde - compra).days, (compra - hasta).days, 0)  # 0 si es de ese día o, en lo semanal, de sus 7 días
+        no_alcanza = gasto.get("sobra", 0) < planeado["presupuesto"] / 2
+        return (-len(suyas & palabras(gasto["descripcion"] or "")), gasto["subtipo"] != planeado["categoria"], no_alcanza,
+                dias, abs(gasto["monto"] - planeado["presupuesto"]), gasto["id"])
+    return sorted(gastos, key=lejos)
+
+
 def _las_mas_parecidas(gasto: dict, cosas: list[dict]) -> tuple[tuple, list[dict]]:
     """A qué cosas del plan se parece más un gasto, y cuánto: cuántas palabras comparten y si son de la misma categoría.
 

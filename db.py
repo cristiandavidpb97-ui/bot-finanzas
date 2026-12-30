@@ -776,9 +776,19 @@ def gastos_sueltos(usuario_id: int) -> list[dict]:
         return [dict(f) for f in filas]
 
 
-def unir_grupo(usuario_id: int, parejas: list[tuple[dict, list[dict]]]) -> dict:
-    """Une varias cosas del plan con sus gastos y las deja completas; lo semanal no, porque se cierra solo. Si algo cambió
-    desde que la persona vio la lista, esa pareja no se toca.
+def compras_unidas(usuario_id: int) -> list[dict]:
+    """Los gastos unidos con algo del plan que ya está comprado, y cuánto costó eso de más ('sobra')."""
+    with conectar() as con:
+        filas = con.execute(
+            """SELECT t.*, d.van - d.presupuesto AS sobra FROM transacciones t
+               JOIN plan_detalle d ON d.usuario_id = t.usuario_id AND d.id = t.plan_id
+               WHERE t.usuario_id = ? AND t.tipo = 'gasto' AND d.cerrado_por = 'compra'""", (usuario_id,))
+        return [dict(f) for f in filas]
+
+
+def unir_grupo(usuario_id: int, parejas: list[tuple[dict, list[dict]]], completas: bool = True) -> dict:
+    """Une varias cosas del plan con sus gastos y, si van 'completas', las cierra aunque hayan costado menos; lo semanal no,
+    porque se cierra solo. Si algo cambió desde que la persona vio la lista, esa pareja no se toca.
 
     Devuelve lo que cambió, {número del plan: (IDs de los gastos, cómo quedó, cómo estaba)}. Eso es lo que recibe
     deshacer()."""
@@ -790,11 +800,29 @@ def unir_grupo(usuario_id: int, parejas: list[tuple[dict, list[dict]]]) -> dict:
             if not _siguen_igual(con, usuario_id, planeado, gastos):
                 continue
             _unir(con, usuario_id, ids, planeado)
-            if not planeado["semanal"]:
+            if completas and not planeado["semanal"]:
                 con.execute("UPDATE plan SET cierre = 'completo' WHERE id = ? AND usuario_id = ?", (plan_id, usuario_id))
             quedo, estaba = [{campo: como[campo] for campo in ("cierre", "va_con")}
                              for como in (_del_plan(con, usuario_id, plan_id), planeado)]
             cambio[plan_id] = (ids, quedo, estaba)
+    return cambio
+
+
+def corregir(usuario_id: int, cosas: list[dict], **nuevo) -> dict:
+    """Cambia esas columnas en unas cosas del plan: cómo se cerró ('cierre'), en qué otra compra iba ('va_con') o su fecha
+    ('fecha_bot'). La que haya cambiado desde que la persona la vio no se toca. Devuelve lo mismo que unir_grupo()."""
+    cambio = {}
+    with conectar() as con:
+        con.execute("BEGIN IMMEDIATE")
+        for planeado in cosas:
+            plan_id = planeado["id"]
+            if not _siguen_igual(con, usuario_id, planeado, []):
+                continue
+            estaba = con.execute(f"SELECT {', '.join(nuevo)} FROM plan WHERE id = ? AND usuario_id = ?",
+                                 (plan_id, usuario_id)).fetchone()
+            con.execute(f"UPDATE plan SET {', '.join(f'{campo} = ?' for campo in nuevo)} WHERE id = ? AND usuario_id = ?",
+                        (*nuevo.values(), plan_id, usuario_id))
+            cambio[plan_id] = ([], nuevo, dict(estaba))
     return cambio
 
 
@@ -815,14 +843,17 @@ def deshacer(usuario_id: int, cambio: dict) -> set[int]:
     volvieron = set()
     with conectar() as con:
         for plan_id, (gastos, quedo, estaba) in cambio.items():
-            sueltos = con.executemany("UPDATE transacciones SET plan_id = NULL WHERE id = ? AND usuario_id = ? AND plan_id = ?",
-                                      [(mov_id, usuario_id, plan_id) for mov_id in gastos]).rowcount
+            sueltos = con.executemany(
+                "UPDATE transacciones SET plan_id = NULL WHERE id = ? AND usuario_id = ? AND plan_id = ?",
+                [(mov_id, usuario_id, plan_id) for mov_id in gastos]).rowcount
             if gastos and not sueltos:  # ya le había quitado todos esos gastos: si está completa, es por otros
                 continue
-            con.execute(f"""UPDATE plan SET {', '.join(f'{campo} = ?' for campo in estaba)}
-                            WHERE id = ? AND usuario_id = ? AND {' AND '.join(f'{campo} IS ?' for campo in quedo)}""",
-                        (*estaba.values(), plan_id, usuario_id, *quedo.values()))
-            volvieron.add(plan_id)
+            sigue_igual = con.execute(
+                f"""UPDATE plan SET {', '.join(f'{campo} = ?' for campo in estaba)}
+                    WHERE id = ? AND usuario_id = ? AND {' AND '.join(f'{campo} IS ?' for campo in quedo)}""",
+                (*estaba.values(), plan_id, usuario_id, *quedo.values())).rowcount
+            if sueltos or sigue_igual:
+                volvieron.add(plan_id)
     return volvieron
 
 
