@@ -2242,6 +2242,14 @@ async def prueba_ahorro_del_mes():
             "una compra que cubre dos cosas: $110.000 de $120.000 son $10.000 de ahorro, aparte de «No lo haré»")
     db.borrar_movimiento(ADMIN, regalo)
     revisar(dice("2026-12") == (4, 1, 40000, 0, 40000), "y si se borra, no queda un ahorro inventado")
+    compra(50000, "2026-12-22", numero["Regalo abuelo"])
+    resto = compra(70000, "2026-12-23", numero["Regalo abuelo"])
+    cierra("Regalo abuela", va_con=numero["Regalo abuelo"])
+    en_curso = ("en_curso_gastado", "en_curso_presupuesto")  # el viaje va a medias: $100.000 de $300.000
+    revisar(dice("2026-12") == (4, 3, 160000, 120000, 40000) and dice("2026-12", *en_curso) == (100000, 300000), "igual si se pagaron con dos gastos")
+    db.borrar_movimiento(ADMIN, resto)
+    revisar(dice("2026-12") == (4, 1, 40000, 0, 40000) and dice("2026-12", *en_curso) == (150000, 360000),
+            "si se borra uno, la primera queda a medias y la segunda vuelve a pendiente: en curso se suma solo la primera")
     cierra("Taxi", fecha_bot="2026-12-31")
     revisar(dice("2026-12") == (5, 1, 40000, 0, 40000) and dice("2027-01") is None, "lo que se mueve en el bot pasa al otro mes")
 
@@ -2365,8 +2373,8 @@ def cuenta_aparte(plan, gastos, hoy):
                                           or bool(p["semanal"]) and termina(p, p["fecha_bot"] or p["fecha"]) < hoy)
     for p in plan:
         fecha = p["fecha_bot"] or p["fecha"]
-        pagada_en = p if unidos[p["id"]] else None if p["cierre"] == "descartado" else por_id.get(p["va_con"])
-        no_lo_hara = p["cierre"] == "descartado" and not unidos[p["id"]]
+        no_lo_hara, otra = p["cierre"] == "descartado" and not unidos[p["id"]], por_id.get(p["va_con"])
+        pagada_en = p if unidos[p["id"]] else otra if otra and lista(otra) and not no_lo_hara else None
         hecha = no_lo_hara or bool(pagada_en) and lista(pagada_en)
         meses[fecha[:7]]["planeados"] += 1
         meses[fecha[:7]]["hechos"] += hecha
@@ -2374,7 +2382,7 @@ def cuenta_aparte(plan, gastos, hoy):
         if no_lo_hara:
             meses[fecha[:7]]["presupuesto"] += p["presupuesto"]
             meses[fecha[:7]]["descartado"] += p["presupuesto"]
-        elif pagada_en and unidos[pagada_en["id"]]:
+        elif pagada_en:  # si la otra va a medias, esta sigue pendiente y todavía no es de ningún mes
             suyo = meses[max(g["fecha"] for g in unidos[pagada_en["id"]])[:7]]
             for total, valor in (("presupuesto", p["presupuesto"]), ("gastado", sum(g["monto"] for g in unidos[p["id"]]))):
                 suyo[total if hecha else f"en_curso_{total}"] += valor
@@ -4303,6 +4311,21 @@ async def prueba_iba_en_otra():
             await elige(r, "Deshacer")
             db.unir(ADMIN, 38, 11)
             db.cerrar(ADMIN, 38, 11, "completo")
+
+    # Si se pagaron con dos gastos y se borra uno, la primera queda a medias. La segunda no: vuelve a estar pendiente
+    base_nueva()
+    reloj_de_la_base(el(30))
+    db.guardar_plan(ADMIN, [cosa(f"Regalo {quien}", 60000, el(21), "regalos") for quien in ("abuelo", "abuela")], [])
+    compra(50000, el(22), categoria="regalos", descripcion="Bufanda")
+    saco = compra(70000, el(23), categoria="regalos", descripcion="Saco")
+    with dia(2026, 12, 30):
+        segunda = await responde(await al_dia(), "Ya lo pagué", "Bufanda", "Saco", "Unir los 2")
+        await responde(segunda, "Ya lo pagué", "Iba en otra compra", "Saco")
+        con_los_dos = await comando(bot.ver_plan, "")
+        db.borrar_movimiento(ADMIN, saco)
+        revisar("2 hechos de 2" in con_los_dos and "vas justo ($120.000 − $120.000)" in con_los_dos
+                and "\n\nEn curso: $50.000 de $60.000\n\n2 pendientes · $70.000\n" in await comando(bot.ver_plan, ""),
+                "si se borra uno de los dos gastos, /plan deja en curso solo la primera")
 
     # Si no hay ninguna, o si cambió mientras decidía
     historia()

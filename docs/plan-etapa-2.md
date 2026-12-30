@@ -208,7 +208,7 @@ Se parece «Droguería» (ID 42), pero costó $22.000: menos de la mitad.
 ```
 
 - **«Ya lo pagué»** muestra los gastos sin unir desde el primer día del plan: primero los más parecidos, y «Ver otros» para los que siguen. Puedes escoger varios. Si costaron menos de lo planeado, pregunta `[Ya está completo] [Faltan compras]`. Si no está registrado, te muestra cómo escribirlo con su fecha.
-- **«Iba en otra compra»** está ahí mismo, para cuando una sola compra cubrió dos cosas del plan. Escoges cuál era, y la segunda queda hecha con $0 gastados, en el mes de esa compra. Si después borras esa compra, las dos vuelven a pendientes.
+- **«Iba en otra compra»** está ahí mismo, para cuando una sola compra cubrió dos cosas del plan. Escoges cuál era, y la segunda queda hecha con $0 gastados, en el mes de esa compra. Si después borras esa compra, las dos vuelven a pendientes. Si borras solo una parte y ya no alcanza, la primera queda a medias y la segunda, pendiente: «En curso» suma solo la primera.
 - **«Moverlo»** ofrece en una semana, en dos o en un mes. Con `/mover 15 20/1` va a cualquier fecha. `/mover` también vuelve a abrir lo que cerraste sin compras, aunque le pongas la misma fecha.
 - **«No lo haré»** cuenta como gastado $0 y ahorrado, en una línea aparte. Las semanas que cierras sin compras cuentan igual.
 - Cada respuesta queda en su mensaje, y la pregunta que sigue sale en otro. Debajo queda «Deshacer», que sirve aunque el bot se reinicie: el botón lleva por dentro lo que cambió. Si después cambiaste algo de eso, no lo toca.

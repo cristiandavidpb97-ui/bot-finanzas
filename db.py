@@ -202,14 +202,15 @@ compradas AS (  -- cuáles ya se terminaron de comprar
                                 OR (semanal AND hasta < date('now', '-5 hours')))) AS comprada
     FROM cosas
 ),
-cerradas AS (  -- cómo se cerró cada una. Si tiene compras propias, lo que se dijo antes de ellas ya no vale
+cerradas AS (  -- cómo se cerró cada una. Si tiene compras propias, lo que se dijo antes de ellas ya no vale. Y si iba en
+               -- otra compra, vale cuando esa otra se terminó de comprar: mientras vaya a medias, esta sigue pendiente
     SELECT a.*, COALESCE(a.su_ultima, b.su_ultima) AS ultima,
            CASE WHEN a.comprada THEN 'compra'
                 WHEN a.compras > 0 THEN NULL
                 WHEN a.cierre IS 'descartado' THEN 'no_lo_hare'
                 WHEN b.comprada THEN 'otra_compra' END AS cerrado_por
     FROM compradas a
-    LEFT JOIN compradas b ON b.usuario_id = a.usuario_id AND b.id = a.va_con
+    LEFT JOIN compradas b ON b.usuario_id = a.usuario_id AND b.id = a.va_con AND b.comprada
 ),
 detalle AS (  -- y en qué mes cuenta su plata: el de la última compra o, si no se va a hacer, el que tenía planeado
     SELECT *, (cerrado_por IS NOT NULL)                                         AS hecho,
