@@ -114,6 +114,7 @@ CREATE INDEX IF NOT EXISTS idx_mov_plan ON transacciones (plan_id);
 COLUMNAS_NUEVAS = [
     ("transacciones", "cuotas", "INTEGER"),                          # vacío: todavía no ha dicho a cuántas
     ("transacciones", "sin_interes", "INTEGER NOT NULL DEFAULT 0"),  # 1: promoción sin intereses
+    ("transacciones", "fuera_plan", "INTEGER NOT NULL DEFAULT 0"),   # 1: la persona dijo que no está en su plan
 ]
 
 # Vistas que lee el dashboard (otro proyecto). Todas traen usuario_id: quien las lea debe filtrar
@@ -580,15 +581,16 @@ def unir(usuario_id: int, mov_id: int, plan_id: int) -> dict | None:
             _soltar(con, usuario_id, mov_id)
             if not planeado["compras"]:  # lo que dijera su cierre hablaba de una compra que ya no está
                 con.execute("UPDATE plan SET cierre = NULL WHERE id = ? AND usuario_id = ?", (plan_id, usuario_id))
-            con.execute("UPDATE transacciones SET plan_id = ? WHERE id = ? AND usuario_id = ?",
+            con.execute("UPDATE transacciones SET plan_id = ?, fuera_plan = 0 WHERE id = ? AND usuario_id = ?",
                         (plan_id, mov_id, usuario_id))
         return _del_plan(con, usuario_id, plan_id)
 
 
 def soltar(usuario_id: int, mov_id: int) -> None:
-    """Deja un gasto propio por fuera del plan."""
+    """Deja un gasto propio por fuera del plan, y anota que la persona lo dijo: así no se le vuelve a ofrecer."""
     with conectar() as con:
         _soltar(con, usuario_id, mov_id)
+        con.execute("UPDATE transacciones SET fuera_plan = 1 WHERE id = ? AND usuario_id = ?", (mov_id, usuario_id))
 
 
 def _soltar(con: sqlite3.Connection, usuario_id: int, mov_id: int) -> None:

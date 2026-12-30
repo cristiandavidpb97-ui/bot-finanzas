@@ -1186,10 +1186,11 @@ def teclado_plan(mov_id: int, opciones: list[dict], desde: int = 0) -> InlineKey
 
 
 def linea_union(planeado: dict | None) -> str:
-    """'🔗 Droguería: van $35.000 de $60.000'"""
+    """'🔗 12 · Droguería: van $35.000 de $60.000'. El número es para corregir con /unir: lo completo ya no sale en /plan."""
     if planeado is None:
         return "🔗 No está en tu plan"
-    return f"🔗 {esc(planeado['concepto'])}: van {pesos(planeado['van'])} de {pesos(planeado['presupuesto'])}"
+    return (f"🔗 {planeado['id']} · {esc(planeado['concepto'])}: "
+            f"van {pesos(planeado['van'])} de {pesos(planeado['presupuesto'])}")
 
 
 def con_pregunta_pago(linea: str, gasto: dict, planeado: dict | None) -> tuple[str, InlineKeyboardMarkup | None]:
