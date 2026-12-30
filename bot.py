@@ -252,6 +252,13 @@ def leer_fecha(texto: str, actual: datetime.date) -> datetime.date:
     return min(fechas, key=lambda fecha: abs((fecha - actual).days))  # si no hay ninguna, también es un ValueError
 
 
+def fecha_para_escribir(fecha: str) -> str:
+    """'2026-12-18' -> '18/12', para un comando que la persona va a copiar: leer_fecha() la entiende igual. Si queda lejos
+    lleva el año, porque sin él entendería el otro."""
+    dia = datetime.date.fromisoformat(fecha)
+    return f"{dia.day}/{dia.month}{f'/{dia.year}' if queda_lejos(dia) else ''}"
+
+
 def un_mes_despues(dia: datetime.date) -> datetime.date:
     """El mismo día del otro mes. Si no existe, el último: del 31 de enero pasa al 28 de febrero."""
     otro_mes = dia.replace(day=1) + datetime.timedelta(days=32)
@@ -2151,9 +2158,22 @@ def por_pagar(uid: int) -> list[dict]:
     return [abierta]
 
 
-def lineas_factura(f: dict, pide_saldo: bool) -> list[str]:
+def dias_sin_sumar(f: dict, desde: str) -> str | None:
+    """'18 al 20 dic': los primeros días de esa factura, si el bot empezó a sumar después. Pasa cuando la persona corrige los
+    días de su tarjeta, porque «desde» no se mueve solo. None si los suma todos, o si no suma ninguno."""
+    if not f["corte_desde"] < desde <= f["corte_hasta"]:
+        return None
+    ultimo = str(datetime.date.fromisoformat(desde) - datetime.timedelta(days=1))
+    if ultimo == f["corte_desde"]:
+        return dia_corto(ultimo)
+    mismo_mes = db.mes_de(ultimo) == db.mes_de(f["corte_desde"])
+    return f"{int(f['corte_desde'][8:]) if mismo_mes else dia_corto(f['corte_desde'])} al {dia_corto(ultimo)}"
+
+
+def lineas_factura(f: dict, pide_saldo: bool, desde: str) -> list[str]:
     """Una factura, renglón por renglón. Las sumas vienen de v_tarjeta, la vista que también lee el dashboard: aquí solo se
-    escriben. Con 'pide_saldo' dice si falta el saldo, para que el total no parezca completo."""
+    escriben. Con 'pide_saldo' dice si falta el saldo, para que el total no parezca completo. Y por lo mismo, si el bot suma
+    'desde' un día que cae a mitad de ella, dice cuáles faltan."""
     sin_saldo = pide_saldo and f["tu_saldo"] is None
     ya_cerro, ya_paso = f["corte_hasta"] < str(hoy()), f["fecha_pago"] < str(hoy())
     periodo = f"compras del {dia_corto(f['corte_desde'])} al {dia_corto(f['corte_hasta'])}"
@@ -2170,6 +2190,13 @@ def lineas_factura(f: dict, pide_saldo: bool) -> list[str]:
         lineas.append(f"<b>Total: {pesos(f['total_estimado'])}</b>{intereses}")
     elif not sin_saldo:
         lineas.append("No tengo nada de esa factura." if ya_cerro else "Todavía no tiene nada.")
+    faltan = dias_sin_sumar(f, desde)
+    if faltan:
+        porque = f"porque sumo desde el {dia_corto(desde)}"
+        comando = f"<code>/tarjeta desde {fecha_para_escribir(f['corte_desde'])}</code>"
+        # Si ya escribió un saldo, esos días pueden ir ahí. El bot no lo sabe, y sumarlos también sería contarlos dos veces
+        lineas.append(f"Lo del {faltan} va en tu saldo, {porque}. Si no lo incluiste: {comando}" if f["tu_saldo"]
+                      else f"⚠️ Falta lo del {faltan}, {porque}. Para completarla: {comando}")
     if sin_saldo:
         mes = int(f["fecha_pago"][5:7])
         lineas += [f"✏️ <code>/tarjeta saldo 350000 {mes}</code> – lo que llega en ella y no está aquí",
@@ -2251,7 +2278,8 @@ def mensaje_tarjeta(uid: int, mes: str | None = None) -> tuple[str, InlineKeyboa
     primera, abierta = sin_pagar[0]["fecha_pago"], sin_pagar[-1]["fecha_pago"]
     facturas = [db.factura(uid, mes=mes)] if mes else sin_pagar
     fechas = [f["fecha_pago"] for f in facturas]
-    partes = [lineas_factura(f, pide_saldo=f["fecha_pago"] == primera) for f in facturas]
+    desde = db.usuario(uid)["tarjeta_desde"]
+    partes = [lineas_factura(f, f["fecha_pago"] == primera, desde) for f in facturas]
     faltan, atrasadas = lo_que_falta(uid, mes), 0
     if abierta in fechas:  # lo del plan que ya pasó y sigue pendiente se suma en ella
         atrasadas = sum(p["sin_revisar"] and p["medio_pago"] == "tarjeta" for p in db.plan(uid))
@@ -2283,13 +2311,18 @@ def guardar_dias(uid: int, args: list[str]) -> str:
     db.fijar_tarjeta(uid, corte, pago, str(hoy()))
     facturas = por_pagar(uid)
     primera, abierta = facturas[0]["fecha_pago"], facturas[-1]["fecha_pago"]
-    desde, mes = datetime.date.fromisoformat(db.usuario(uid)["tarjeta_desde"]), int(primera[5:7])
-    antes = desde - datetime.timedelta(days=16)  # un día cualquiera de antes, para el ejemplo
+    desde, mes = db.usuario(uid)["tarjeta_desde"], int(primera[5:7])
+    otro_dia = str(datetime.date.fromisoformat(desde) - datetime.timedelta(days=16))  # uno cualquiera de antes, de ejemplo
+    para_que = "para sumar desde otro día"
+    for f in facturas:
+        if dias_sin_sumar(f, desde):  # había escrito otros días, y «desde» quedó a mitad de esta
+            otro_dia = f["corte_desde"]
+            para_que = f"para completar la de {MESES[int(f['fecha_pago'][5:7])]}, que empieza el {dia_corto(otro_dia)}"
     return (f"✅ Tu tarjeta corta el {corte} y se paga el {pago}.\n"
             f"Lo que compres hoy llega en la factura del {dia_largo(abierta)}.\n\n"
-            f"Sumo tus compras desde el {dia_largo(str(desde))}. Lo de antes lo escribes tú:\n"
+            f"Sumo tus compras desde el {dia_largo(desde)}. Lo de antes lo escribes tú:\n"
             f"<code>/tarjeta saldo 350000 {mes}</code> – lo que llega en la de {MESES[mes]} y no está aquí\n"
-            f"<code>/tarjeta desde {antes.day}/{antes.month}</code> – para sumar desde otro día")
+            f"<code>/tarjeta desde {fecha_para_escribir(otro_dia)}</code> – {para_que}")
 
 
 def guardar_desde(uid: int, args: list[str], dia: datetime.date) -> str:

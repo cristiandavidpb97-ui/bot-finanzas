@@ -5127,6 +5127,7 @@ async def prueba_ejemplo_de_tarjeta():
 Tu saldo: $350.000
 Compras: $326.235
 <b>Total: $676.235</b> · de eso, $6.235 son intereses
+Lo del 21 nov al 4 dic va en tu saldo, porque sumo desde el 5 dic. Si no lo incluiste: <code>/tarjeta desde 21/11</code>
 
 💳 <b>Se paga el 10 de febrero</b> · compras del 21 dic al 20 ene
 Tu saldo: $180.000
@@ -5234,7 +5235,7 @@ async def prueba_saldo_de_la_tarjeta():
                 + "\n\n💳 <b>Se paga el 10 de febrero</b> · compras del 21 dic al 20 ene\nTodavía no tiene nada.",
                 "si falta el saldo de la primera factura, lo pide. En la siguiente, no")
         revisar(db.facturas(ADMIN) == [], "una factura de la que no se sabe nada no sale en la vista: el dashboard no ve un $0")
-        db.fijar_tarjeta_desde(ADMIN, "2026-12-05")
+        db.fijar_tarjeta_desde(ADMIN, "2026-11-21")  # el primer día de la de enero
         mercado = a_credito(150000, el(8))
         r = await comando(bot.ver_tarjeta)
         revisar(pide(1, "\nCompras: $150.000\n<b>Total: $150.000</b>", ya_cerro=True) in r
@@ -5338,6 +5339,70 @@ Sumo tus compras desde el 21 de diciembre. Lo de antes lo escribes tú:
         r = await comando(bot.ver_tarjeta, "corte 20 pago 10")
     revisar("<code>/tarjeta saldo 350000 12</code> – lo que llega en la de diciembre" in r, "el ejemplo del saldo es de la primera que falta por pagar")
     revisar(db.usuario(ADMIN)["tarjeta_desde"] == "2026-12-30", "y no se mueve cada mes: si no, saldrían compras de la cuenta")
+
+
+async def prueba_desde_a_mitad_de_una_factura():
+    """Si el bot empieza a sumar a mitad de una factura, ella dice qué días le faltan y cómo completarla. Pasa al corregir los
+    días de la tarjeta, porque «desde» se queda con la fecha del primer intento."""
+    base_nueva()
+    reloj_de_la_base("2026-12-30")
+    for d in (17, 18, 20, 21):
+        a_credito(1000 * d, el(d))
+
+    def falta(dias, desde, comando_):
+        return f"\n⚠️ Falta lo del {dias}, porque sumo desde el {desde}. Para completarla: <code>/tarjeta {comando_}</code>"
+
+    def dice_algo(texto):
+        return "Falta lo del" in texto or "va en tu saldo" in texto
+    with dia(2026, 12, 30):
+        await comando(bot.ver_tarjeta, "corte 20 pago 10")
+        revisar(not dice_algo(await comando(bot.ver_tarjeta)), "con los primeros días que escribes, la factura abierta sale completa")
+        r = await comando(bot.ver_tarjeta, "corte 17 pago 8")
+        revisar(r.endswith("\n\nSumo tus compras desde el 21 de diciembre. Lo de antes lo escribes tú:\n"
+                           "<code>/tarjeta saldo 350000 1</code> – lo que llega en la de enero y no está aquí\n"
+                           "<code>/tarjeta desde 18/12</code> – para completar la de febrero, que empieza el 18 dic"),
+                "si los corriges y «desde» queda a mitad de una factura, la respuesta trae el comando para completarla")
+        r = await orden_a(bot.ver_tarjeta)
+        febrero = ("💳 <b>Se paga el 8 de febrero</b> · compras del 18 dic al 17 ene\nCompras: $21.000\n<b>Total: $21.000</b>"
+                   + falta("18 al 20 dic", "21 dic", "desde 18/12"))
+        revisar(r.text.endswith(f"\n\n{febrero}") and not dice_algo(r.text.split("\n\n")[0]), "y esa factura dice qué días faltan. La otra, nada")
+        revisar(febrero in await comando(bot.ver_tarjeta, "2") and not dice_algo(await comando(bot.ver_tarjeta, "3")), "también si la miras sola")
+        r = await comando(bot.ver_tarjeta, re.search(r"completarla: <code>/tarjeta (.+)</code>", r.text)[1])
+        revisar("Compras: $59.000" in r and not dice_algo(r) and db.usuario(ADMIN)["tarjeta_desde"] == "2026-12-18",
+                "con ese mismo comando queda completa, y no avisa más")
+
+        casos = {  # lo que escribe, en orden. Después: de qué factura es el aviso, qué dice, y qué ofrece la última respuesta
+            "si es un solo día, dice cuál": (["corte 20 pago 10", "corte 19 pago 9"], "9 de febrero", falta("20 dic", "21 dic", "desde 20/12"),
+                                             "desde 20/12</code> – para completar la de febrero, que empieza el 20 dic"),
+            "también puede ser la que ya cerró": (["corte 17 pago 8", "corte 20 pago 10"], "10 de enero", falta("21 nov al 17 dic", "18 dic", "desde 21/11"),
+                                                  "desde 21/11</code> – para completar la de enero, que empieza el 21 nov"),
+            "y aunque solo sume el último día": (["corte 20 pago 10", "desde 30/12", "corte 30 pago 10"], "10 de enero",
+                                                 falta("1 al 29 dic", "30 dic", "desde 1/12"),
+                                                 "desde 1/12</code> – para completar la de enero, que empieza el 1 dic"),
+            "si empieza justo ese día, no falta nada": (["corte 17 pago 8", "desde 21/12", "corte 20 pago 10"], None, None,
+                                                        "desde 5/12</code> – para sumar desde otro día")}
+        for que, (ordenes, de_cual, avisa, ofrece) in casos.items():
+            with db.conectar() as con:  # como si nunca hubiera escrito los días de su tarjeta
+                con.execute("UPDATE usuarios SET corte_tarjeta = NULL, pago_tarjeta = NULL, tarjeta_desde = NULL")
+            for orden in ordenes:
+                respuesta = await comando(bot.ver_tarjeta, orden)
+            con_aviso = [parte for parte in (await comando(bot.ver_tarjeta)).split("\n\n") if dice_algo(parte)]
+            igual = len(con_aviso) == 1 and f"Se paga el {de_cual}<" in con_aviso[0] and avisa in con_aviso[0] if avisa else not con_aviso
+            revisar(igual and respuesta.endswith(ofrece), que)
+
+        await comando(bot.ver_tarjeta, "desde 5/12")
+        r = await comando(bot.ver_tarjeta, "saldo 350000 1")
+        revisar("\nLo del 21 nov al 4 dic va en tu saldo, porque sumo desde el 5 dic. Si no lo incluiste: <code>/tarjeta desde 21/11</code>" in r
+                and "⚠️ Falta" not in r, "si ya escribiste su saldo, esos días pueden ir ahí. El bot no lo sabe: sumarlos los contaría dos veces")
+        revisar(falta("21 nov al 4 dic", "5 dic", "desde 21/11") in await comando(bot.ver_tarjeta, "saldo 0 1"), "con el saldo en 0 no van en ninguna parte")
+    hoy = datetime.date(2027, 12, 30)
+    with dia(2027, 12, 30):
+        db.fijar_tarjeta_desde(ADMIN, "2027-03-10")
+        r = await comando(bot.ver_tarjeta, "4 2027")
+        revisar(falta("21 feb 2027 al 9 mar 2027", "10 mar 2027", "desde 21/2/2027") in r and not dice_algo(await comando(bot.ver_tarjeta, "desde 21/2/2027")),
+                "si quedan lejos, el comando lleva el año: sin él, el bot entendería el que viene")
+        revisar(all(bot.leer_fecha(bot.fecha_para_escribir(str(f)), hoy) == f for f in (hoy + datetime.timedelta(n) for n in range(-800, 800))),
+                "cualquier fecha que escribe el bot en un comando, la lee igual")
 
 
 async def prueba_se_paga_el():
@@ -5621,7 +5686,8 @@ async def prueba_completar_solo_eso():
         revisar(r.text == (await orden_a(bot.ver_tarjeta, "2")).text and r.kw["reply_markup"] is None, "y contestándolas, igual")
         r = await responde(await orden_a(bot.ver_tarjeta), "Completarlo")
         fin = await responde(r, "Crédito", "1")
-        revisar(fin.kw["reply_markup"] is None and "⚠️" not in fin.text, "si ya no falta nada, no sale el botón ni el aviso")
+        revisar(fin.kw["reply_markup"] is None and "medio de pago" not in fin.text and "sin confirmar" not in fin.text,
+                "si ya no falta nada, no sale el botón ni el aviso")
         c = contexto()
         await atiende_boton(toca("completar:"), c)
         revisar(avisos(c) == [fin.text], "y uno viejo muestra la factura")
@@ -6608,6 +6674,7 @@ async def correr(parte: int) -> None:
               ("/tarjeta, con el ejemplo", prueba_ejemplo_de_tarjeta),
               ("Lo atrasado, en la factura", prueba_atrasado_en_la_factura), ("Las cuotas, en la factura", prueba_cuotas_en_la_factura),
               ("El saldo de la factura", prueba_saldo_de_la_tarjeta), ("Desde cuándo suma", prueba_desde_cuando_suma),
+              ("«Desde», a mitad de una factura", prueba_desde_a_mitad_de_una_factura),
               ("Se paga el…", prueba_se_paga_el), ("Los avisos de la factura", prueba_avisos_de_la_factura),
               ("El aviso de la tasa", prueba_aviso_de_la_tasa), ("Los botones de otras facturas", prueba_botones_de_otras_facturas),
               ("Los botones de la factura", prueba_botones_de_la_factura), ("La misma factura, hecha aparte", prueba_factura_aparte),

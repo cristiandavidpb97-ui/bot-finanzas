@@ -266,6 +266,7 @@ Va después de unir: si no, una compra sin unir contaría como compra y como pen
 Tu saldo: $350.000
 Compras: $326.235
 Total: $676.235 · de eso, $6.235 son intereses
+Lo del 21 nov al 4 dic va en tu saldo, porque sumo desde el 5 dic. Si no lo incluiste: /tarjeta desde 21/11
 
 💳 Se paga el 10 de febrero · compras del 21 dic al 20 ene
 Tu saldo: $180.000
@@ -288,6 +289,7 @@ La cuenta la hace la vista `v_tarjeta`. `/tarjeta` lee de ahí y el dashboard ta
 
 - `/tarjeta corte 20 pago 10`: los días de cada persona. Lo comprado hasta el corte se paga en el siguiente día de pago; lo del día después, un mes más tarde. Si un mes no tiene ese día, usa el último.
 - `/tarjeta desde 5/12`: el primer día de compras que suma el bot. Todo lo anterior va en tus saldos. Si no lo escribes, es el día después del último corte. Queda guardado y no se mueve cada mes.
+- Si ese día cae a mitad de una factura, ella dice qué días no suma y el comando para completarla. Pasa al corregir los días de la tarjeta, y la respuesta de `/tarjeta corte` también lo ofrece. Sin saldo escrito sale así: «⚠️ Falta lo del 18 al 20 dic, porque sumo desde el 21 dic. Para completarla: /tarjeta desde 18/12». Con saldo, dice que van ahí: el bot no puede saberlo, y sumarlos los contaría dos veces.
 - `/tarjeta saldo 180000 2`: lo que llega en la factura de febrero y no está en el bot, como cuotas viejas y seguro. Hay un saldo por factura, y el 0 también es una respuesta: no trae nada más, por ejemplo porque ya la pagaste. Si tampoco tiene compras, no sale.
 - Si falta el saldo de la primera factura que muestra, dice «Tu saldo: sin escribir», para que el total no parezca completo, y cómo escribirlo. El de las siguientes no lo pide.
 - `/tarjeta 3` muestra solo la que se paga en marzo. Los botones de «Otras facturas» hacen lo mismo.
@@ -320,6 +322,7 @@ El resumen del día 1 termina con los intereses de la próxima factura, si los t
 
 - El día del corte y el siguiente; cambio de año; cortes 29, 30 y 31 en febrero; corte 5 con pago 25; dos personas con días distintos.
 - Una factura cerrada; una compra a 3 cuotas repartida en 3 facturas; nada anterior a la fecha se suma.
+- Corregir los días de la tarjeta: qué factura queda a medias, qué días le faltan, y que el comando que ofrece la complete.
 - Lo atrasado pasa a la factura abierta, y una semana que terminó no suma en ninguna.
 - `v_tarjeta` da lo mismo que una cuenta hecha aparte, día por día, con compras, cuotas, tasas y planes al azar de dos personas.
 - «Completarlos»: el recorrido entero, saltar, cambiar, doble toque, un gasto que borraste a mitad de camino y una falla de la base.
