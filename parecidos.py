@@ -2,11 +2,13 @@
 parecidos.py - Dice a qué cosas del plan se parece un gasto.
 
 Aquí no hay base ni Telegram: recibe el plan de una persona y un gasto, y devuelve lo que se le parece, de lo más a lo
-menos. Nada se une solo: el bot pregunta y la persona decide.
+menos. Para ponerse al día recibe varios gastos, y dice cuáles son pareja segura de algo del plan. Nada se une solo: el
+bot pregunta y la persona decide.
 """
 from __future__ import annotations
 
 import datetime
+import itertools
 import re
 
 import categorias as cats
@@ -104,3 +106,96 @@ def _se_repite(p: dict, otra: dict) -> bool:
     if abs(p["dias"] - otra["dias"]) < DIAS_DE_UN_MES:
         return False
     return 2 * len(p["nombre"] & otra["nombre"]) >= len(p["nombre"] | otra["nombre"])
+
+
+# ------------------------------------------------------------------ ponerse al día: qué gasto va con qué cosa del plan
+
+# «Navidad» aquí sí es parte del nombre: «Cena con Laura» no es la «Cena de Navidad»
+SIN_NOMBRE = CUAL - _raices("navidad")
+
+
+def emparejar(plan: list[dict], gastos: list[dict], hoy: str) -> tuple[dict, dict]:
+    """Con qué gastos se puede cerrar cada cosa del plan que ya llegó a su fecha. 'gastos' son los que no están unidos, por
+    fecha.
+
+    Devuelve dos diccionarios por número del plan. En el primero van las parejas seguras, {número: [gastos]}: se unen en
+    grupo y quedan completas, y por eso una equivocada inventaría un ahorro. En el segundo, las dudosas, {número: ([gastos],
+    [otras cosas a las que se parecen igual])}: de esas se pregunta una por una."""
+    cosas = [{**p, "palabras": palabras(p["concepto"])} for p in plan]
+    for p in cosas:
+        p["nombre"] = p["palabras"] - SIN_NOMBRE
+    quieren = [(gasto, *_las_mas_parecidas(gasto, cosas)) for gasto in gastos]
+    # Escogen primero los que más se parecen: así un «Regalo» a secas no le quita su lugar a «Regalo mamá». Después, los que
+    # tienen menos de donde escoger
+    quieren.sort(key=lambda q: (-q[1][0], not q[1][1], len(q[2])))
+    parejas, sobran = {}, []
+    for gasto, puntos, suyas in quieren:
+        libre = next((p for p in suyas if _espera(p, hoy) and (p["semanal"] or p["id"] not in parejas)), None)
+        if libre and _da_igual(suyas):
+            parejas.setdefault(libre["id"], []).append((puntos, gasto))
+        else:
+            sobran.append((puntos, gasto, suyas))
+
+    dudosas = {}
+    for p in cosas:
+        suyos = [gasto for _, gasto in parejas.get(p["id"], [])]
+        if suyos and not p["semanal"] and not p["presupuesto"] / 2 <= suyos[0]["monto"] <= 2 * p["presupuesto"]:
+            dudosas[p["id"]] = (suyos, [])
+    for puntos, gasto, suyas in sobran:  # los que se quedaron sin pareja: ¿se parecían igual que el que sí la encontró?
+        for p in suyas:
+            pareja = parejas.get(p["id"], [])
+            if not _espera(p, hoy) or (pareja and (p["semanal"] or puntos < pareja[0][0])):
+                continue
+            varios, otras = dudosas.setdefault(p["id"], ([g for _, g in pareja], []))
+            varios.append(gasto)
+            otras += [otra for otra in suyas if otra is not p and otra not in otras and not _da_igual([p, otra])]
+    seguras = {numero: [gasto for _, gasto in suyos] for numero, suyos in parejas.items() if numero not in dudosas}
+    return seguras, dudosas
+
+
+def _las_mas_parecidas(gasto: dict, cosas: list[dict]) -> tuple[tuple, list[dict]]:
+    """A qué cosas del plan se parece más un gasto, y cuánto: cuántas palabras comparten y si son de la misma categoría.
+
+    Primero mira en todo el plan y después la fecha: así «Internet de diciembre», pagado el 8 de enero, no queda como el
+    de enero. Si hay varias, van primero las de fecha más cercana."""
+    dichas = palabras(gasto["descripcion"] or "")
+    nombre, compra = dichas - SIN_NOMBRE, datetime.date.fromisoformat(gasto["fecha"][:10])
+    mejor, suyas = (0, False), []
+    for p in cosas:
+        dias = (compra - datetime.date.fromisoformat(p["fecha"])).days
+        misma = p["categoria"] == gasto["subtipo"]
+        if p["semanal"]:  # todo lo de su categoría en sus 7 días, sin mirar el nombre
+            sirve = misma and 0 <= dias <= 6
+        elif misma:
+            sirve = _casi_igual(p["nombre"], nombre)
+        else:  # quedó en otra categoría: tiene que traer el nombre completo, y que diga algo más que «regalo»
+            sirve = p["nombre"] == nombre if len(p["nombre"]) == 1 else bool(p["nombre"]) and p["nombre"] <= nombre
+        puntos = (len(p["palabras"] & dichas), misma)
+        if not sirve or puntos < mejor:
+            continue
+        if puntos > mejor:
+            mejor, suyas = puntos, []
+        if abs(dias) <= DIAS_CERCA:
+            exacta = puntos[0] / max(len(p["palabras"] | dichas), 1)  # qué parte de las palabras dicen los dos
+            suyas.append((-exacta, abs(dias), p))
+    suyas.sort(key=lambda s: s[:2])
+    # Entre las que comparten lo mismo, la de nombre más exacto: «Droguería» antes que «Droguería mamá»
+    return mejor, [p for exacta, _, p in suyas if exacta == suyas[0][0]]
+
+
+def _espera(p: dict, hoy: str) -> bool:
+    """Si a esa cosa del plan ya le llegó la fecha y todavía le cabe un gasto. A lo semanal siempre le caben más."""
+    return (p["fecha"] <= hoy and p["cerrado_por"] not in ("no_lo_hare", "otra_compra")
+            and bool(p["semanal"] or not p["compras"]))
+
+
+def _casi_igual(uno: set[str], otro: set[str]) -> bool:
+    """Si dos nombres comparten al menos la mitad de las palabras."""
+    return bool(uno) and 2 * len(uno & otro) >= len(uno | otro)
+
+
+def _da_igual(cosas: list[dict]) -> bool:
+    """Si da lo mismo con cuál de esas cosas se una un gasto, como «Regalo sobrino 1» y «Regalo sobrino 2»: casi el mismo
+    nombre y el mismo valor."""
+    return all(a["semanal"] == b["semanal"] and round(a["presupuesto"]) == round(b["presupuesto"])
+               and _casi_igual(a["nombre"], b["nombre"]) for a, b in itertools.combinations(cosas, 2))

@@ -2640,7 +2640,8 @@ async def registra(descripcion, monto, fecha, categoria, uid=ADMIN, **cambios):
 async def atiende_boton(b, c=None):
     """El bot atiende un toque con la función que le corresponde a ese botón."""
     atiende = {"unir": bot.responder_unir, "otros": bot.responder_otros, "cierre": bot.responder_cierre,
-               "medio": bot.responder_medio, "cuotas": bot.responder_cuotas, "gasto": bot.responder_gasto_normal}
+               "medio": bot.responder_medio, "cuotas": bot.responder_cuotas, "gasto": bot.responder_gasto_normal,
+               "aldia": bot.responder_al_dia, "grupo": bot.responder_grupo}
     await atiende[b.callback_query.data.split(":")[0]](b, c or contexto())
 
 
@@ -3145,6 +3146,527 @@ async def prueba_plan_de_punta_a_punta():
             f"📝 Droguería &amp; &lt;3\n\n🔗 {numero} · Droguería: van $35.000 de $50.000, faltan compras\n💳 Medio de pago: Débito")
                 and pregunta.endswith("\n\n🔗 ¿Es de tu plan?") and ultimo("plan_id", "medio_pago") == (numero, "debito"),
                 "después registra un gasto, lo une con el plan y dice cómo lo pagó, todo en el mismo mensaje")
+
+
+# ---- ponerse al día: qué gasto va con qué cosa del plan
+
+def parejas(cosas, gastos, hoy="2027-01-31", desde="2026-12-01"):
+    """Lo que dice emparejar() de un plan pequeño. Las cosas y los gastos se dicen por su lugar en la lista: las parejas
+    seguras son {cosa: [gastos]}, y las dudosas, {cosa: ([gastos], [otras cosas])}."""
+    plan = [{"id": n, "compras": 0, "cerrado_por": None, "semanal": c[0].endswith("(semana)"),
+             **dict(zip(("concepto", "presupuesto", "fecha", "categoria"), c, strict=False)), **(c[4] if len(c) > 4 else {})}
+            for n, c in enumerate(cosas)]
+    for p in plan:
+        p["fecha"] = str(p["fecha"])
+    sueltos = [{"id": n, **dict(zip(("descripcion", "monto", "fecha", "subtipo"), (d, m, str(f), s), strict=True))}
+               for n, (d, m, f, s) in enumerate(gastos) if str(f) >= desde]
+    seguras, dudosas = parecidos.emparejar(plan, sueltos, hoy)
+    return ({n: sorted(g["id"] for g in suyos) for n, suyos in seguras.items()},
+            {n: (sorted(g["id"] for g in suyos), sorted(p["id"] for p in otras)) for n, (suyos, otras) in dudosas.items()})
+
+
+async def prueba_parejas():
+    """Qué entra en el grupo y qué se pregunta de a uno. Una pareja equivocada inventaría un ahorro."""
+    drogueria, cine = ("Droguería", 60000, el(20), "salud"), ("Cine", 40000, el(19), "salidas")
+
+    def un_gasto(descripcion, monto=55000, fecha=None, categoria="salud", cosa_=drogueria, **cambios):
+        return parejas([(*cosa_, cambios)], [(descripcion, monto, fecha or el(21), categoria)])
+    revisar(un_gasto("Droguería") == ({0: [0]}, {}), "el mismo nombre, la misma categoría y los mismos días: es segura")
+    revisar([un_gasto("Droguería", fecha=el(d)) for d in (12, 13, 27, 28)] == [({}, {}), ({0: [0]}, {}), ({0: [0]}, {}), ({}, {})],
+            "máximo 7 días antes o después")
+    revisar([un_gasto("Droguería", monto) for monto in (29999, 30000, 120000, 120001)]
+            == [({}, {0: ([0], [])}), ({0: [0]}, {}), ({0: [0]}, {}), ({}, {0: ([0], [])})],
+            "si costó menos de la mitad o más del doble, se pregunta")
+    revisar([un_gasto(d) for d in ("Pastillas", "Copago")] == [({}, {})] * 2, "ser de la misma categoría y los mismos días no basta")
+    revisar(un_gasto("Cerveza", 38000, el(19), "salidas", cine) == ({}, {}), "aunque cueste casi lo mismo")
+    for planeaste, compraste, igual in (
+            ("Regalo mamá", "Regalo para mi mamá", True), ("Internet hogar", "Internet", True), ("Cena de Navidad", "Cena", True),
+            ("Regalo mama", "REGALOS MAMÁ", True), ("Regalo suegra", "Regalo profesora", False), ("Cena de Navidad", "Cena con Laura", False),
+            ("Regalo mamá", "Regalo grande mamá Laura", True), ("Regalo mamá", "Regalo grande mamá Laura Andrés", False)):
+        cosa_ = (planeaste, 60000, el(24), "regalos")
+        revisar(un_gasto(compraste, 60000, el(23), "regalos", cosa_)[0] == ({0: [0]} if igual else {}),
+                f"«{compraste}» {'sí' if igual else 'no'} es «{planeaste}»: deben compartir al menos la mitad de las palabras")
+    regalo = ("Regalo mamá", 100000, el(24), "regalos")
+    revisar(un_gasto("Regalo para mi mamá", 70000, el(23), "compras", regalo)[0] == {0: [0]}
+            and un_gasto("Almuerzo con mi mamá", 70000, el(23), "comida", regalo) == ({}, {}),
+            "si quedó en otra categoría, debe traer el nombre completo")
+    solo_regalo = ("Regalo", 60000, el(24), "regalos")
+    revisar(un_gasto("Papel de regalo", 60000, el(23), "compras", solo_regalo) == ({}, {})
+            and un_gasto("Regalo", 60000, el(23), "compras", solo_regalo)[0] == {0: [0]},
+            "y si el nombre es una sola palabra, ninguna otra")
+    revisar([un_gasto(d, 50000, el(20), c, ("Cuota de diciembre", 50000, el(20), "otros")) for d, c in (("Martillo", "compras"), ("Pago", "otros"))]
+            == [({}, {})] * 2, "algo que se llame solo «Cuota de diciembre» no se parece a nada")
+
+    # Cuándo un gasto o una cosa ya no cuentan
+    revisar([un_gasto("Droguería", **c) for c in ({"compras": 1}, {"cerrado_por": "no_lo_hare"}, {"cerrado_por": "otra_compra"})]
+            == [({}, {})] * 3, "lo que ya tiene una compra, o ya cerraste, no se propone")
+    revisar([parejas([drogueria], [("Droguería", 55000, el(19), "salud")], hoy=str(el(d)))[0] for d in (19, 20)] == [{}, {0: [0]}],
+            "solo entra lo que ya llegó a su fecha")
+
+    # Varios que se parecen
+    revisar(parejas([drogueria], [("Droguería", 55000, el(20), "salud"), ("Droguería", 8000, el(21), "salud")])
+            == ({}, {0: ([0, 1], [])}), "dos gastos iguales para una cosa: se pregunta")
+    revisar(parejas([drogueria], [("Droguería", 55000, el(20), "salud"), ("Droguería", 50000, el(9), "salud")])[0] == {0: [0]},
+            "si el otro es de hace días, no")
+    laura, andres = ("Regalo Laura", 80000, el(24), "regalos"), ("Regalo Andrés", 50000, el(24), "regalos")
+    revisar(parejas([laura, andres], [("Regalo", 80000, el(23), "regalos")]) == ({}, {0: ([0], [1]), 1: ([0], [0])}),
+            "un gasto que sirve para dos cosas distintas: se pregunta por las dos")
+    revisar(parejas([laura, andres], [("Regalo Laura", 75000, el(23), "regalos"), ("Regalo", 40000, el(23), "regalos")])
+            == ({0: [0]}, {1: ([1], [0])}), "un «Regalo» a secas no pone en duda el que sí dice de quién es")
+    revisar(parejas([laura], [("Regalo", 40000, el(22), "regalos"), ("Regalo Laura", 75000, el(23), "regalos")]) == ({0: [1]}, {})
+            and parejas([laura], [("Regalo Laura", 40000, el(22), "compras"), ("Regalo Laura", 75000, el(23), "regalos")]) == ({0: [1]}, {}),
+            "ni le quita su lugar, y tampoco uno que quedó en otra categoría")
+    revisar(parejas([laura], [("Regalo", 40000, el(22), "regalos"), ("Regalo Laura", 75000, el(23), "compras")]) == ({0: [1]}, {}),
+            "decir de quién es vale más que la categoría")
+    revisar(parejas([laura, andres], [("Regalo", monto, el(23), "regalos") for monto in (80000, 50000)])
+            == ({}, {0: ([0, 1], [1]), 1: ([0, 1], [0])}), "si son dos los que sirven para cualquiera, también se pregunta")
+    sobrinos = [("Regalo sobrino 1", 50000, el(24), "regalos"), ("Regalo sobrino 2", 50000, el(24), "regalos")]
+    regalos = [("Regalo sobrino", monto, el(23), "regalos") for monto in (45000, 48000, 40000)]
+    revisar([parejas(sobrinos, regalos[:n])[0] for n in (1, 2)] == [{0: [0]}, {0: [0], 1: [1]}],
+            "dos cosas con casi el mismo nombre y el mismo valor: da igual cuál va con cuál")
+    revisar(parejas(sobrinos, regalos) == ({}, {0: ([0, 2], []), 1: ([1, 2], [])}), "pero si hay más gastos que cosas, se pregunta")
+    revisar(parejas([sobrinos[0], ("Regalo sobrino 2", 80000, el(24), "regalos")], regalos[:1]) == ({}, {0: ([0], [1]), 1: ([0], [0])}),
+            "y si valen distinto, también")
+    drogueria_mama = ("Droguería mamá", 90000, el(21), "salud")
+    revisar(parejas([drogueria_mama, drogueria], [("Droguería", 55000, el(21), "salud")]) == ({1: [0]}, {}),
+            "de dos parecidas, la que tiene el nombre exacto, aunque la otra sea más cercana")
+    corte = [("Corte de pelo", 25000, el(28), "otros"), ("Corte de pelo", 25000, el(20), "otros")]
+    revisar(parejas(corte, [("Corte de pelo", 25000, el(21), "otros")]) == ({1: [0]}, {}), "y de dos iguales, la de fecha más cercana")
+    revisar(parejas(corte, [("Corte de pelo", 25000, el(d), "otros") for d in (25, 29)]) == ({1: [0], 0: [1]}, {}),
+            "si un gasto solo puede ser de una, el otro toma la que queda")
+    revisar(parejas(corte, [("Corte de pelo", 25000, el(25), "otros"), ("Corte de pelo", 25000, el(29), "compras")]) == ({0: [0]}, {}),
+            "pero los que quedaron en otra categoría escogen de últimos")
+    revisar(parejas([("Cena mamá", 60000, el(20), "comida"), ("Cena Navidad mamá", 60000, el(20), "otros")],
+                    [("Cena de Navidad con mi mamá", 60000, el(20), "comida")]) == ({1: [0]}, {}),
+            "pesan más las palabras que la categoría")
+
+    # Lo que se repite cada mes
+    internet = [("Internet diciembre", 80000, el(10), "internet"), ("Internet enero", 85000, el(10, 1), "internet")]
+    revisar(parejas(internet, [("Internet", 80000, el(11), "internet"), ("Internet", 85000, el(12, 1), "internet")])[0] == {0: [0], 1: [1]}
+            and parejas(internet, [("Internet de diciembre", 80000, el(8, 1), "internet")]) == ({}, {}),
+            "de lo que se repite, el de esos días; y el de diciembre pagado en enero no queda como el de enero")
+
+    # Lo semanal
+    mercado, cena = ("Mercado (semana)", 120000, el(21), "comida"), ("Cena de Navidad", 150000, el(24), "comida")
+    semana = [("D1", 5000, el(21), "comida"), ("Almuerzo", 900000, el(27), "comida"), ("Pan", 5000, el(20), "comida"),
+              ("Pan", 5000, el(28), "comida"), ("Taxi", 9000, el(22), "uber")]
+    revisar(parejas([mercado], semana) == ({0: [0, 1]}, {}),
+            "lo semanal junta todas las compras de su categoría en sus 7 días, sin mirar el nombre ni cuánto suman")
+    revisar(parejas([(*mercado, {"compras": 2})], semana)[0] == {0: [0, 1]}, "aunque ya tuviera otras")
+    revisar(parejas([mercado, cena], [("Cena de Navidad", 140000, el(24), "comida"), ("Pavo", 90000, el(23), "comida")])[0] == {0: [1], 1: [0]},
+            "menos las que se parecen más a otra cosa del plan")
+    revisar(parejas([mercado, (*cena, {"compras": 1})], [("Cena de Navidad", 9000, el(24), "comida")]) == ({}, {}),
+            "aunque esa ya esté hecha: la segunda compra de la cena no es del mercado")
+    otra, pan = ("Almuerzos (semana)", 120000, el(21), "comida"), ("Pan", 5000, el(22), "comida")
+    claras = [("Almuerzo ejecutivo", 18000, el(22), "comida"), ("Mercado", 50000, el(22), "comida")]
+    revisar(parejas([mercado, otra], [*claras, pan]) == ({0: [1], 1: [0]}, {})
+            and parejas([mercado, otra], [pan]) == ({}, {0: ([0], [1]), 1: ([0], [0])}),
+            "si hay dos semanales de la misma categoría decide el nombre. Si no dice nada, ese gasto no entra")
+    revisar(parejas([mercado, ("Almuerzos (semana)", 120000, el(24), "comida")], [pan, ("Pan", 5000, el(25), "comida")])
+            == ({0: [0]}, {1: ([1], [0])}), "y no pone en duda los demás de esa semana")
+    revisar(parejas([mercado, ("Mercado", 120000, el(22), "comida")], claras[1:]) == ({}, {0: ([0], [1]), 1: ([0], [0])}),
+            "una semanal y otra que no lo es nunca dan igual")
+    revisar(parejas([mercado, regalo], [("Regalo mamá", 90000, el(23), "comida")]) == ({1: [0]}, {}),
+            "un regalo que quedó en Comida es el regalo, y no el mercado de esa semana")
+    sin_nombre = ("Gastos (semana)", 120000, el(21), "comida")
+    revisar(parejas([sin_nombre], [("", 5000, "2026-12-22 10:30:00", "comida"), (None, 5000, el(23), "comida")]) == ({0: [0, 1]}, {})
+            and parejas([sin_nombre, mercado], [pan]) == ({}, {0: ([0], [1]), 1: ([0], [0])}),
+            "sirve aunque el gasto no diga nada, o la fecha traiga la hora, como en los más viejos")
+
+
+async def prueba_gastos_sueltos():
+    """Cuáles gastos se le pueden proponer al plan."""
+    base_nueva()
+    db.guardar_plan(ADMIN, [planeado("Internet", fecha="2026-12-14"), planeado("Cine", fecha="2026-12-20")], [])
+    db.guardar_plan(ANA, [planeado("Cine", fecha="2026-12-01")], [])
+    ultimo_dia, antes, primer_dia, con_hora = (compra(1000, f) for f in ("2026-12-30", "2026-12-13", "2026-12-14", "2026-12-14 08:00:00"))
+    unido, ajeno = compra(1000, el(20), en_plan("Cine")["id"]), compra(1000, el(20), uid=ANA)
+    dijo_que_no = compra(1000, el(20))
+    db.soltar(ADMIN, dijo_que_no)
+    db.agregar_movimiento(ADMIN, "2026-12-20", "ingreso", "salario", 1000, "Quincena")
+
+    def sueltos(uid=ADMIN):
+        return [gasto["id"] for gasto in db.gastos_sueltos(uid)]
+    revisar(sueltos() == [primer_dia, con_hora, ultimo_dia],
+            f"desde el primer día del plan, por fecha: sin lo unido ({unido}), lo que dijiste que no ({dijo_que_no}), ingresos ni lo de antes ({antes})")
+    cierra("Internet", fecha_bot="2026-12-28")
+    cierra("Cine", fecha_bot="2026-12-01")
+    revisar(sueltos() == [primer_dia, con_hora, ultimo_dia], "el primer día es el del Excel, aunque muevas algo en el bot")
+    revisar(sueltos(ANA) == [ajeno] and sueltos(LAURA) == [], "a cada quien los suyos, y con su plan")
+
+
+GRUPO = """1 · Mercado · sem. 14 dic: 3 compras (ID 32, 33 y 34) · $91.500 de $120.000
+7 · Internet hogar · 16 dic: «Internet» (ID 35) · $79.900 de $80.000
+3 · Mercado · sem. 21 dic: «Mercado» (ID 41) · $109.000 de $120.000
+9 · Regalo mamá · 24 dic: «Regalo para mi mamá» (ID 37) · $95.000 de $120.000
+11 · Regalo abuelo · 24 dic: «Regalo para los abuelos» (ID 38) · $110.000 de $60.000
+13 · Regalo sobrino 1 · 24 dic: «Regalo sobrino» (ID 39) · $48.000 de $50.000
+14 · Regalo sobrino 2 · 24 dic: «Regalo sobrino» (ID 40) · $45.000 de $50.000
+5 · Mercado · sem. 28 dic: «Mercado» (ID 43) · $87.000 de $120.000"""
+
+
+def historia():
+    """Un plan que empieza el 14 de diciembre y lo que se gastó hasta el 30. Es el ejemplo de docs/plan-etapa-2.md."""
+    base_nueva()
+    reloj_de_la_base(el(30))
+    plan = [(concepto, cuanto, el(d), categoria) for d in (14, 21, 28) for concepto, cuanto, categoria in
+            (("Mercado (semana)", 120000, "comida"), ("Transporte (semana)", 45000, "uber"))]
+    plan += [("Internet hogar", 80000, el(16), "internet"), ("Cine", 40000, el(19), "salidas")]
+    plan += [(f"Regalo {quien}", cuanto, el(24), "regalos") for quien, cuanto in (
+        ("mamá", 120000), ("papá", 100000), ("abuelo", 60000), ("abuela", 60000), ("sobrino 1", 50000), ("sobrino 2", 50000))]
+    plan += [("Droguería", 60000, el(28), "salud"), ("Zapatos", 200000, el(31), "compras")]
+    db.guardar_plan(ADMIN, [cosa(*fila) for fila in plan], [])
+    with db.conectar() as con:
+        con.execute("UPDATE sqlite_sequence SET seq = 30 WHERE name = 'transacciones'")  # los gastos van del 31 en adelante
+    for descripcion, monto, d, categoria in (
+            ("Mercado D1", 48000, 12, "comida"), ("Almuerzo", 18000, 15, "comida"), ("D1", 42500, 16, "comida"),
+            ("Frutas", 31000, 18, "comida"), ("Internet", 79900, 17, "internet"), ("Cerveza", 38000, 19, "salidas"),
+            ("Regalo para mi mamá", 95000, 22, "regalos"), ("Regalo para los abuelos", 110000, 23, "regalos"),
+            ("Regalo sobrino", 48000, 23, "regalos"), ("Regalo sobrino", 45000, 23, "regalos"), ("Mercado", 109000, 23, "comida"),
+            ("Droguería", 22000, 27, "salud"), ("Mercado", 87000, 29, "comida"), ("Concierto", 27000, 26, "salidas")):
+        compra(monto, el(d), categoria=categoria, descripcion=descripcion)
+    db.soltar(ADMIN, 44)  # del concierto ya dijo que no está en el plan
+
+
+def muchas_compras(filas):
+    """Registra de una sola vez varios gastos: (uid, fecha, categoría, monto, descripción). De a uno se demora mucho."""
+    with db.conectar() as con:
+        con.executemany("INSERT INTO transacciones (usuario_id, fecha, subtipo, monto, descripcion, tipo) VALUES (?, ?, ?, ?, ?, 'gasto')",
+                        [(uid, str(fecha), *resto) for uid, fecha, *resto in filas])
+
+
+def unidos(uid=ADMIN):
+    """{ID del gasto: número del plan} de los que están unidos."""
+    return {m["id"]: m["plan_id"] for m in db.ultimos(uid, 9999) if m["plan_id"]}
+
+
+async def al_dia(uid=ADMIN):
+    """Alguien toca «Ponerse al día» o «Seguir». Devuelve el mensaje que le manda el bot."""
+    c = contexto()
+    await atiende_boton(toca("aldia", uid), c)
+    return Enviado(c.bot.send_message.await_args.args[1], c.bot.send_message.await_args.kwargs)
+
+
+async def prueba_unir_el_grupo():
+    """Las parejas seguras salen en un solo mensaje y se unen de una vez."""
+    historia()
+    with dia(2026, 12, 30):
+        r = await orden_a(bot.ver_plan)
+        revisar(r.text.startswith("📋 <b>Diciembre de 2026</b> · 0 hechos de 16\nFuera del plan: −$752.400 · 13 gastos desde el 14 dic\n"
+                                  "📉 <b>Total: déficit de $752.400</b>\n⚠️ 13 cosas ya pasaron y están sin revisar")
+                and botones(r) == [{"🔗 Ponerse al día (13)": "aldia"}], "/plan dice cuántas cosas faltan por revisar, y trae el botón")
+        antes, r = todo_lo_de(ADMIN), await al_dia()
+        revisar(r.text == f"🔗 Encontré pareja para 8 cosas de tu plan:\n{GRUPO}"
+                and [list(fila) for fila in botones(r)] == [["Unir las 8"], ["Quitar alguna", "Ahora no"]],
+                "el grupo: cada renglón trae el número del plan, el ID del gasto y cuánto costó de lo planeado")
+        revisar(todo_lo_de(ADMIN) == antes, "y mientras no toques nada, no guarda nada")
+        otra_vez = toca_boton(r)
+        await elige(r, "Unir las 8")
+        revisar(r.text == f"✅ Uní 8 cosas de tu plan. Quedan 6 por revisar.\n\n{GRUPO}" and [list(f) for f in botones(r)] == [["Seguir", "↩️ Deshacer"]],
+                "al unirlas dice cuántas faltan, y la lista queda ahí por si hay que corregir algo")
+        revisar(unidos() == {32: 1, 33: 1, 34: 1, 35: 7, 37: 9, 38: 11, 39: 13, 40: 14, 41: 3, 43: 5}
+                and {p["id"]: p["cierre"] for p in db.plan(ADMIN) if p["compras"]}
+                == {1: None, 3: None, 5: None, **dict.fromkeys((7, 9, 11, 13, 14), "completo")},
+                "cada gasto queda con lo suyo. Lo unido queda completo, menos lo semanal, que se cierra solo")
+        revisar(not en_plan("Mercado (semana)", el(28))["hecho"], "y la semana que no ha terminado sigue en curso")
+        texto, guardado, clave = r.text, todo_lo_de(ADMIN), botones(r)[0]["↩️ Deshacer"].split(":")[2]
+        for boton in (otra_vez.callback_query.data, f"grupo:quitar:{clave}:7", f"grupo:no:{clave}", f"grupo:otra:{clave}"):
+            otra_vez.callback_query.data = boton
+            await atiende_boton(otra_vez)
+            revisar(r.text == texto and todo_lo_de(ADMIN) == guardado, f"después de unir, el botón «{boton.split(':')[1]}» no cambia nada")
+        compra(25000, el(30), categoria="comida", descripcion="Leche")
+        r = await al_dia()
+        revisar(r.text == "🔗 Encontré pareja para 1 cosa de tu plan:\n5 · Mercado · sem. 28 dic: «Leche» (ID 45) · con las de antes, $112.000 de $120.000"
+                and "Unirla" in botones(r)[0], "si a una semana le sale otra compra, la cuenta incluye las de antes")
+        await elige(r, "Unirla")
+        revisar(r.text.startswith("✅ Uní 1 cosa de tu plan. Quedan 6 por revisar.\n\n5 · Mercado") and unidos()[45] == 5, "y también se une")
+        revisar("No encontré más parejas" in (await al_dia()).text, "cuando no hay más, lo dice")
+        with db.conectar() as con:
+            con.execute("UPDATE plan SET cierre = 'descartado' WHERE id IN (2, 4, 8, 10, 12)")
+        compra(500, el(30), categoria="comida", descripcion="")
+        r = await al_dia()
+        await elige(r, "Unirla")
+        revisar("Queda 1 por revisar.\n\n5 · Mercado · sem. 28 dic: «Gasto» (ID 46)" in r.text, "si falta una sola, lo dice en singular")
+        for p in db.plan(ADMIN):
+            db.unir(ADMIN, compra(p["presupuesto"], el(30)), p["id"])
+        compra(1000, el(30), categoria="comida")
+        r = await al_dia()
+        await elige(r, "Unirla")
+        revisar("No queda nada por revisar.\n\n5 · " in r.text and [list(f) for f in botones(r)] == [["↩️ Deshacer"]],
+                "si ya no falta nada, lo dice y no pone «Seguir»")
+        revisar("Ponerse al día" not in str((await orden_a(bot.ver_plan)).kw), "ni sale el botón en /plan")
+
+
+async def prueba_quitar_del_grupo():
+    """«Quitar alguna»: las que no eran se quedan por fuera."""
+    historia()
+    with dia(2026, 12, 30):
+        r = await al_dia()
+        await elige(r, "Quitar alguna")
+        nombres = ["1 · Mercado · sem. 14 dic", "7 · Internet hogar · 16 dic", "3 · Mercado · sem. 21 dic", "9 · Regalo mamá · 24 dic",
+                   "11 · Regalo abuelo · 24 dic", "13 · Regalo sobrino 1 · 24 dic", "14 · Regalo sobrino 2 · 24 dic", "5 · Mercado · sem. 28 dic"]
+        revisar([list(f) for f in botones(r)] == [[f"✅ {n}"] for n in nombres] + [["Unir las 8", "Ahora no"]]
+                and GRUPO in r.text and r.text.endswith("\n\nToca las que quieras quitar."), "sale un botón por cada una")
+        for quita in ("11 · ", "9 · Regalo", "✅ 1 · "):
+            await elige(r, quita)
+        tachadas = [linea for linea in r.text.split("\n") if linea.startswith("<s>") and linea.endswith("</s>")]
+        revisar([linea[3:].split(" ")[0] for linea in tachadas] == ["1", "9", "11"] and "Unir las 5" in str(botones(r))
+                and [next(iter(f))[0] for f in botones(r)[:-1]] == ["▫", "✅", "✅", "▫", "▫", "✅", "✅", "✅"],
+                "la que tocas queda tachada, y el botón dice cuántas van")
+        await elige(r, "▫️ 9 · ")
+        revisar("Unir las 6" in str(botones(r)) and unidos() == {}, "si la vuelves a tocar, vuelve; y todavía no une nada")
+        await elige(r, "Unir las 6")
+        revisar(set(unidos().values()) == {7, 3, 9, 13, 14, 5} and "Uní 6 cosas de tu plan. Quedan 8 por revisar." in r.text
+                and "\n1 · " not in r.text and "\n11 · " not in r.text and "⚠️" not in r.text, "une solo las que quedaron")
+        revisar("No encontré más parejas" in (await al_dia()).text, "y las que quitaste no las vuelve a proponer en grupo")
+        antes = todo_lo_de(ADMIN)
+        bot.QUITADAS.clear()  # el bot se reinició
+        r = await al_dia()
+        await elige(r, "Quitar alguna")
+        for quita in ("✅ 1 · ", "✅ 11 · "):
+            await elige(r, quita)
+        await elige(r, "No unir ninguna")
+        revisar(r.text == "🔗 No uní ninguna. Quedan 8 por revisar." and [list(f) for f in botones(r)] == [["Seguir"]]
+                and todo_lo_de(ADMIN) == antes, "si las quitas todas, no une ninguna")
+        bot.QUITADAS.clear()
+        r = await al_dia()
+        await elige(r, "Ahora no")
+        revisar(r.text == "👌 No cambié nada. Cuando quieras seguir, está en /plan." and not r.kw["reply_markup"] and todo_lo_de(ADMIN) == antes
+                and "Encontré pareja para 2 cosas" in (await al_dia()).text, "«Ahora no» no cambia nada, y después las vuelve a proponer")
+
+
+async def prueba_deshacer_el_grupo():
+    """«Deshacer» deja todo como estaba, y no toca lo que se haya cambiado después."""
+    historia()
+    cierra("Internet hogar", cierre="abierto", va_con=11)  # lo que se dijo de compras que ya no están
+    antes = (todo_lo_de(ADMIN), todo_lo_de(ANA))
+    with dia(2026, 12, 30):
+        r = await al_dia()
+        await elige(r, "Unir las 8")
+        revisar((en_plan("Internet hogar")["cierre"], en_plan("Internet hogar")["va_con"]) == ("completo", None),
+                "al unir, lo que se había dicho antes ya no vale")
+        otra_vez = toca_boton(r, boton="↩️ Deshacer")
+        await elige(r, "Deshacer")
+        revisar((todo_lo_de(ADMIN), todo_lo_de(ANA)) == antes, "la base queda igual que antes de unir, columna por columna")
+        revisar(r.text == "↩️ Listo: 8 cosas quedaron como antes." and botones(r) == [{"🔗 Ponerse al día": "aldia"}], "y lo dice")
+        db.unir(ADMIN, 35, 7)
+        await atiende_boton(otra_vez)
+        revisar(unidos() == {35: 7} and "8 cosas quedaron" in r.text, "un doble toque no deshace lo que hagas después")
+        db.soltar(ADMIN, 35)
+
+        # Lo que cambió entre unir y deshacer
+        r = await al_dia()
+        await elige(r, "Unir las 7")  # el internet ya no: dijo que no está en el plan
+        db.unir(ADMIN, 41, 1)
+        db.borrar_movimiento(ADMIN, 37)
+        db.soltar(ADMIN, 39)
+        otro = compra(1000, el(24), 13)
+        db.cerrar(ADMIN, otro, 13, "completo")
+        db.unir(ADMIN, 36, 14)
+        ahora = {p["id"]: (p["cierre"], p["compras"]) for p in db.plan(ADMIN)}
+        await elige(r, "Deshacer")
+        revisar(r.text == "↩️ Deshice 4 de 7. Lo demás ya lo habías cambiado, y no lo toqué." and unidos() == {41: 1, 36: 14, otro: 13}
+                and db.gasto(ADMIN, 39)["fuera_plan"] == 1, "solo suelta lo que sigue como quedó")
+        revisar(en_plan("Regalo sobrino 1")["cierre"] == "completo", "si después la completaste con otro gasto, sigue completa")
+        revisar(ahora[14] == ("completo", 2) and (en_plan("Regalo sobrino 2")["cierre"], en_plan("Regalo sobrino 2")["compras"]) == (None, 1),
+                "y si a una cosa le uniste otro gasto, ese se queda y ella vuelve a estar pendiente")
+
+    # Un «Deshacer» de antes de que el bot se reiniciara
+    historia()
+    with dia(2026, 12, 30):
+        abierta, r = await al_dia(), await al_dia()
+        await elige(r, "Unir las 8")
+        bot.LISTAS.clear()
+        antes, texto = todo_lo_de(ADMIN), r.text
+        viejo = await elige(r, "Deshacer")
+        revisar(todo_lo_de(ADMIN) == antes, "un «Deshacer» viejo no cambia nada")
+        revisar(r.text.startswith(texto) and "ya no sirve, porque el bot se reinició. No cambié nada" in r.text and "<code>/unir 46 12</code>" in r.text
+                and "<code>/unir 46 0</code>" in r.text and botones(r) == [{"Seguir": "aldia"}],
+                "dice que ya no sirve y cómo corregirlo, con la lista a la vista")
+        revisar("Droguería" in await comando(bot.unir_gasto, "35 15") and unidos()[35] == 15, "y con los números de la lista se corrige")
+        c, viejo = contexto(), toca(viejo.callback_query.data)
+        viejo.callback_query.message = SimpleNamespace(message_id=1)  # de los mensajes muy viejos ya no llega el texto
+        viejo.callback_query.edit_message_text.side_effect = TypeError("Cannot edit an inaccessible message")
+        with TestLog("bot"):
+            await atiende_boton(viejo, c)
+        revisar(avisos(c)[0].startswith("⚠️ Ese «Deshacer» ya no sirve"), "si el mensaje ya no se puede leer, lo dice en uno nuevo")
+        antes = todo_lo_de(ADMIN)
+        for boton in ("Unir las 8", "Quitar alguna", "Ahora no"):
+            b, texto = toca_boton(abierta, boton=boton), abierta.text
+            await atiende_boton(b)
+            revisar("Esa lista ya no sirve" in b.callback_query.answer.await_args.args[0] and b.callback_query.answer.await_args.kwargs["show_alert"]
+                    and abierta.text == texto and todo_lo_de(ADMIN) == antes, f"«{boton}» de una lista vieja tampoco: pide abrir otra")
+
+
+async def prueba_grupo_que_cambia():
+    """Entre ver la lista y tocar «Unir» pueden pasar cosas: lo que ya no es como se vio, no se toca."""
+    historia()
+    with dia(2026, 12, 30):
+        r = await al_dia()
+        db.unir(ADMIN, 41, 15)                                      # el gasto ya es de otra cosa
+        db.soltar(ADMIN, 35)                                        # dijo que no está en el plan
+        db.borrar_movimiento(ADMIN, 34)                             # una de las tres compras de esa semana
+        db.unir(ADMIN, compra(1000, el(24)), 9)                     # esa cosa ya tiene otra compra
+        cierra("Regalo abuelo", cierre="descartado")
+        cierra("Regalo sobrino 1", presupuesto=300000)              # llegó otro Excel
+        with db.conectar() as con:
+            con.execute("DELETE FROM plan WHERE id = 14")
+        antes = unidos()
+        await elige(r, "Unir las 8")
+        revisar(unidos() == {**antes, 43: 5} and r.text.startswith("✅ Uní 1 cosa de tu plan. Quedan 10 por revisar.\n"
+                "⚠️ No toqué 7, porque cambiaron mientras decidías.\n\n5 · Mercado · sem. 28 dic"), "une solo las que siguen igual, y dice cuántas no")
+        await elige(r, "Deshacer")
+        revisar(unidos() == antes and r.text == "↩️ Listo: 1 cosa quedó como antes.", "y deshace solo lo que unió")
+
+    historia()
+    with dia(2026, 12, 30):
+        r = await al_dia()
+        cierra("Internet hogar", fecha_bot="2027-01-04")            # la movió
+        cierra("Regalo mamá", va_con=11)                            # dijo que iba en otra compra
+        await elige(r, "Unir las 8")
+        revisar({7, 9} & set(unidos().values()) == set() and "⚠️ No toqué 2, porque cambiaron mientras decidías." in r.text,
+                "si la moviste o dijiste que iba en otra compra, tampoco la toca")
+        await elige(r, "Deshacer")
+        cierra("Regalo mamá", va_con=None)
+        r, sigue, intentos = await al_dia(), db._siguen_igual, []
+
+        def alguien_mas_escribe(*args):
+            with contextlib.closing(sqlite3.connect(db.ruta_base(), timeout=0)) as otra:
+                intentos.append(rechaza(sqlite3.OperationalError, otra.execute, "UPDATE transacciones SET plan_id = 15"))
+            return sigue(*args)
+        db.soltar(ADMIN, 43)
+        with patch.object(db, "_siguen_igual", alguien_mas_escribe):
+            await elige(r, "Unir las 7")
+        revisar(intentos == [True] * 7 and "✅ Uní 6" in r.text, "mientras revisa y une, ningún otro programa puede cambiar los gastos")
+        revisar("⚠️ No toqué 1, porque cambió mientras decidías.\n\n1 · " in r.text, "si es una sola, lo dice en singular")
+
+    historia()
+    with dia(2026, 12, 30):
+        uno, dos = await al_dia(), await al_dia()
+        await elige(uno, "Unir las 8")
+        antes = todo_lo_de(ADMIN)
+        await elige(dos, "Unir las 8")
+        revisar(todo_lo_de(ADMIN) == antes and dos.text == "🔗 No uní ninguna. Quedan 6 por revisar.\n⚠️ No toqué 8, porque cambiaron mientras decidías."
+                and [list(f) for f in botones(dos)] == [["Seguir"]], "dos listas iguales: la segunda ya no une nada")
+        await elige(uno, "Deshacer")
+        revisar(unidos() == {}, "y la primera se puede deshacer")
+
+        # De otra persona, o sin acceso
+        r, antes = await al_dia(), (todo_lo_de(ADMIN), todo_lo_de(ANA))
+        b = toca_boton(r, ANA)
+        await atiende_boton(b)
+        revisar("ya no sirve" in b.callback_query.answer.await_args.args[0] and (todo_lo_de(ADMIN), todo_lo_de(ANA)) == antes,
+                "la lista de una persona no le sirve a otra")
+        revisar("No encontré más parejas" in (await al_dia(ANA)).text, "y a cada quien le busca solo en su plan")
+        db.guardar_plan(ANA, [cosa("Cine", 40000, el(19), "salidas")], [])
+        compra(38000, el(19), uid=ANA, categoria="salidas", descripcion="Cine")
+        de_ana = await al_dia(ANA)
+        db.cambiar_estado(ANA, "rechazado")
+        c, b = contexto(), toca("aldia", ANA)
+        await atiende_boton(b, c)
+        await elige(de_ana, "Unirla", ANA)
+        revisar(not c.bot.send_message.await_count and b.callback_query.answer.await_count == 1 and unidos(ANA) == {} and "Encontré" in de_ana.text,
+                "a quien ya no tiene acceso no le muestra ni le une nada")
+
+        # Cuando falla la base o Telegram
+        no_abre = sqlite3.OperationalError("database is locked")
+        c, b = contexto(), toca("aldia")
+        with patch.object(db, "conectar", side_effect=no_abre), TestLog("bot") as log:
+            await atiende_boton(b, c)
+        revisar("Intenta de nuevo" in b.callback_query.answer.await_args.args[0] and b.callback_query.answer.await_args.kwargs["show_alert"]
+                and not c.bot.send_message.await_count and "No pude buscar" in log.texto, "si no puede mirar el plan, lo dice")
+        for boton, deberia in (("Unir las 8", {}), ("↩️ Deshacer", dict.fromkeys((32, 33, 34), 1))):
+            b, texto, antes = toca_boton(r, boton=boton), r.text, todo_lo_de(ADMIN)
+            with patch.object(db, "_del_plan" if boton == "Unir las 8" else "conectar", side_effect=no_abre), TestLog("bot") as log:
+                await atiende_boton(b)
+            revisar("Intenta de nuevo" in b.callback_query.answer.await_args.args[0] and b.callback_query.answer.await_args.kwargs["show_alert"]
+                    and r.text == texto and todo_lo_de(ADMIN) == antes and deberia.items() <= unidos().items()
+                    and "No pude cambiar" in log.texto and "Regalo" not in log.texto,
+                    f"si falla la base en «{boton}», lo dice, no deja nada a medias y el botón sigue sirviendo")
+            await elige(r, boton)
+        revisar(unidos() == {} and "8 cosas quedaron" in r.text, "y al tocarlo otra vez, funciona")
+        b = toca("grupo:")
+        await atiende_boton(b)
+        revisar("ya no sirve" in b.callback_query.answer.await_args.args[0], "un botón con datos raros no rompe nada")
+        r = await al_dia()
+        with patch.object(db, "plan", side_effect=no_abre), TestLog("bot") as log:
+            b = await elige(r, "Unir las 8")
+        revisar(r.text == f"✅ Uní 8 cosas de tu plan.\n\n{GRUPO}" and [list(f) for f in botones(r)] == [["Seguir", "↩️ Deshacer"]]
+                and b.callback_query.answer.await_args.args == (None,) and "No pude contar" in log.texto,
+                "si une pero no puede contar lo que falta, no dice que no pudo")
+        c, b = contexto(), toca_boton(r, boton="↩️ Deshacer")
+        b.callback_query.edit_message_text = AsyncMock(side_effect=BadRequest("Message can't be edited"))
+        with TestLog("bot"):
+            await atiende_boton(b, c)
+        revisar(unidos() == {} and avisos(c) == ["↩️ Listo: 8 cosas quedaron como antes."], "si no puede cambiar el mensaje, manda uno nuevo")
+
+
+async def prueba_grupos_grandes():
+    """Que quepa en Telegram, aunque sean muchas cosas con nombres largos; y que «Deshacer» no deje rastro en planes al azar."""
+    for borde, deben_salir in (("", [20, 6]), ("&" * 80, [7, 7, 7, 5])):  # cada «&» le ocupa cinco letras a Telegram
+        base_nueva()
+        reloj_de_la_base(el(30))
+        db.guardar_plan(ADMIN, [cosa(f"{borde} Regalo {chr(65 + n)}xy {borde}", 50000, el(20), "regalos") for n in range(26)], [])
+        for p in db.plan(ADMIN):
+            compra(48000, el(21), categoria="regalos", descripcion=p["concepto"])
+        cuantas, caben = [], True
+        with dia(2026, 12, 30):
+            while len(cuantas) < 9 and "Encontré pareja" in (r := await al_dia()).text:
+                await elige(r, "Quitar alguna")
+                await elige(r, "✅")
+                caben = caben and "<s>" in r.text and all(len(b.text) <= bot.MAX_BOTON and len(b.callback_data.encode()) <= 64
+                                                          for fila in r.kw["reply_markup"].inline_keyboard for b in fila)
+                await elige(r, "▫️")
+                cuantas.append(len(botones(r)) - 1)
+                await elige(r, "Unir las")
+                bot.LISTAS.clear()
+                await elige(r, "Deshacer")  # agrega el aviso de que ya no sirve
+        revisar(cuantas == deben_salir and caben and len(set(unidos().values())) == 26,
+                f"lo que no cabe en un mensaje sale en el siguiente {cuantas}, y cada botón cabe completo")
+    with dia(2026, 12, 30):
+        with db.conectar() as con:
+            con.execute("DELETE FROM plan")
+        db.guardar_plan(ADMIN, [cosa("Mercado (semana)", 9000000, el(21), "comida")], [])
+        muchas_compras([(ADMIN, el(21 + n // 50), "comida", 1000, "Pan") for n in range(300)])
+        primera, r = db.ultimos(ADMIN, 300)[-1]["id"], await al_dia()
+        revisar(f"300 compras (ID {', '.join(str(primera + n) for n in range(29))} y 271 más) · $300.000 de" in r.text,
+                "si son demasiadas compras, dice las primeras")
+        await elige(r, "Unirla")
+        revisar(len([mov for mov in unidos() if mov >= primera]) == 300, "y las une todas")
+        revisar([bot.enumerar(range(n)) for n in (1, 2, 30, 31)] == ["0", "0 y 1", f"{', '.join(map(str, range(29)))} y 29",
+                                                                    f"{', '.join(map(str, range(29)))} y 2 más"], "hasta 30 salen completas")
+        compra(1000, el(21), categoria="comida")
+        with patch.object(bot, "MAX_LISTAS", 3):
+            listas = [await al_dia() for _ in range(5)]
+        revisar([clave in str(botones(r)) for r in listas for clave in bot.LISTAS if clave in str(botones(r))] == [True] * 3
+                and all(any(clave in str(botones(r)) for r in listas[2:]) for clave in bot.LISTAS),
+                "y el bot no se queda con todas las listas en la memoria: olvida las más viejas")
+
+    azar, bien, juntas = random.Random(7), 0, 0
+    nombres = ["Mercado", "Regalo mamá", "Regalo papá", "Regalo", "Cine", "Internet hogar", "Cena de Navidad", "Zapatos", "Taxi"]
+    for _ in range(40):
+        with db.conectar() as con:
+            con.executescript("DELETE FROM plan; DELETE FROM transacciones;")
+        for uid in (ADMIN, ANA):
+            db.guardar_plan(uid, [cosa(f"{azar.choice(nombres)} {n}{azar.choice(('', '', ' (semana)'))}", azar.choice((40000, 50000, 90000)),
+                                       el(azar.randrange(5, 32)), azar.choice(("comida", "regalos", "salidas"))) for n in range(25)], [])
+            muchas_compras([(uid, el(azar.randrange(1, 31)), azar.choice(("comida", "regalos", "salidas")),
+                             azar.choice((30000, 50000, 95000, 300000)), azar.choice(nombres)) for _ in range(30)])
+            with db.conectar() as con:
+                con.executemany("UPDATE plan SET cierre = ?, va_con = ? WHERE id = ?", [
+                    (azar.choice(("completo", "abierto", "descartado", None)), azar.choice((None, p["id"] + 1)), p["id"])
+                    for p in db.plan(uid) if azar.random() < 0.3])
+        antes = (todo_lo_de(ADMIN), todo_lo_de(ANA))
+        with dia(2026, 12, 30):
+            r = await al_dia()
+            if "Encontré" not in r.text:
+                continue
+            await elige(r, "Unir")
+            juntas += len(set(unidos().values()))
+            otra_persona = todo_lo_de(ANA) == antes[1]
+            await elige(r, "Deshacer")
+        bien += otra_persona and (todo_lo_de(ADMIN), todo_lo_de(ANA)) == antes
+    revisar(bien >= 38 and juntas > 150, f"en {bien} planes al azar, unir {juntas} cosas y deshacer deja la base igual")
 
 
 # ---- /dashboard: el dashboard es otro proyecto, y busca los códigos en la vista v_cuentas
@@ -3853,8 +4375,8 @@ async def prueba_arranque():
     comandos = [h for h in manejadores if isinstance(h, CommandHandler)]
     revisar("callback_query" in capturado["kwargs"]["allowed_updates"], "le pide a Telegram también los toques de los botones")
     revisar(sorted(h.pattern.pattern for h in manejadores if isinstance(h, CallbackQueryHandler))
-            == ["^acceso:", "^cierre:", "^cuotas:", "^gasto:", "^medio:", "^otros:", "^plan:", "^tasa:", "^unir:", "^verplan:"],
-            "los diez tipos de botón están conectados")
+            == ["^acceso:", "^aldia$", "^cierre:", "^cuotas:", "^gasto:", "^grupo:", "^medio:", "^otros:", "^plan:", "^tasa:",
+                "^unir:", "^verplan:"], "los doce tipos de botón están conectados")
     revisar(len(comandos) == 20 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
                                         if not isinstance(h, CallbackQueryHandler)),
             "los 20 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")
@@ -3911,6 +4433,10 @@ async def correr():
               ("Unir, cuando algo falla", prueba_unir_con_fallas), ("/unir", prueba_unir),
               ("Los botones del plan", prueba_botones_del_plan),
               ("El plan, de punta a punta", prueba_plan_de_punta_a_punta),
+              ("Parejas seguras", prueba_parejas), ("Gastos sin unir", prueba_gastos_sueltos),
+              ("Unir el grupo", prueba_unir_el_grupo),
+              ("Quitar del grupo", prueba_quitar_del_grupo), ("Deshacer el grupo", prueba_deshacer_el_grupo),
+              ("Un grupo que cambia", prueba_grupo_que_cambia), ("Grupos grandes", prueba_grupos_grandes),
               ("/dashboard", prueba_dashboard), ("Dos códigos a la vez", prueba_dos_codigos_a_la_vez),
               ("Sin acceso no hay código", prueba_codigo_sin_acceso), ("El código no deja rastro", prueba_codigo_sin_rastro),
               ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar),

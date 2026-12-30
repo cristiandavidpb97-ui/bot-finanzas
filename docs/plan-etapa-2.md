@@ -163,15 +163,31 @@ Dura 10 minutos y sirve una sola vez. Si pides otro, este deja de servir.
 
 ## Fase 5. Ponerse al día y ver el ahorro
 
+Si algo del plan ya pasó y sigue pendiente, `/plan` trae el botón «Ponerse al día». El bot no lo manda solo, y nada se une ni se cierra sin que toques un botón. Primero va lo seguro, en grupo:
+
 ```
-🔗 10 gastos del plan ya pasaron. Encontré pareja para 8:
-1. Mercado (semana), 7 dic: ID 31 y 36 · $113.500 de $120.000
-2. Internet: ID 28 · $80.000 de $80.000
+🔗 Encontré pareja para 8 cosas de tu plan:
+1 · Mercado · sem. 14 dic: 3 compras (ID 32, 33 y 34) · $91.500 de $120.000
+7 · Internet hogar · 16 dic: «Internet» (ID 35) · $79.900 de $80.000
 …
-[Unir los 8] [Quitar alguno] [Ahora no]
+[Unir las 8]
+[Quitar alguna] [Ahora no]
+
+(al unirlas)
+✅ Uní 8 cosas de tu plan. Quedan 6 por revisar.
+[Seguir] [↩️ Deshacer]
 ```
 
-- Los que unes en grupo quedan completos, para no preguntarte uno por uno. Los dudosos no entran en el grupo, ni los gastos que ya dijiste que no están en el plan (`fuera_plan`).
+- **Pareja segura** es la que cumple todo esto. Si falla algo, es dudosa y no entra en el grupo:
+  - El gasto está sin unir, no es de antes del primer día del plan, y no has dicho que no está en el plan (`fuera_plan`).
+  - Es de la misma categoría, hasta 7 días antes o después. Si quedó en otra, debe traer el nombre completo.
+  - Tiene casi el mismo nombre: comparten al menos la mitad de las palabras, sin contar números, meses ni las que no dicen nada, como «para» o «mi».
+  - Costó entre la mitad y el doble de lo planeado.
+  - Ningún otro gasto y ninguna otra cosa del plan se parecen igual. «Regalo sobrino 1» y «Regalo sobrino 2», del mismo valor, sí entran: da igual cuál va con cuál.
+- **En lo semanal** entran todas las compras de su categoría en sus 7 días, sin mirar el nombre ni el valor. No van las que se parezcan más a otra cosa del plan.
+- Entra solo lo que ya llegó a su fecha, y queda completo, para no preguntarte uno por uno. Una semana que no ha terminado sigue abierta.
+- Cada renglón empieza por el número del plan y trae el ID del gasto. Con esos dos, `/unir` corrige lo que haya quedado mal.
+- **«Deshacer»** deja todo como estaba, menos lo que hayas cambiado después. Sirve hasta que el bot se reinicie, porque la lista está solo en su memoria: si ya no sirve, no cambia nada y te dice cómo corregir.
 - Los que sobran salen de a uno: `[Ya lo pagué] [Moverlo] [No lo haré]`. Nada se cierra solo.
 - «No lo haré» cuenta como gastado $0 y ahorrado, en una línea aparte.
 

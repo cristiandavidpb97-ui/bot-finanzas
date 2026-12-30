@@ -723,11 +723,18 @@ def unir(usuario_id: int, mov_id: int, plan_id: int) -> dict | None:
             return None
         if gasto["plan_id"] != plan_id:  # con un doble toque ya están unidos, y lo que contestó sigue valiendo
             _soltar(con, usuario_id, mov_id)
-            if not planeado["compras"]:  # lo que dijera su cierre hablaba de una compra que ya no está
-                con.execute("UPDATE plan SET cierre = NULL WHERE id = ? AND usuario_id = ?", (plan_id, usuario_id))
-            con.execute("UPDATE transacciones SET plan_id = ?, fuera_plan = 0 WHERE id = ? AND usuario_id = ?",
-                        (plan_id, mov_id, usuario_id))
+            _unir(con, usuario_id, [mov_id], planeado)
         return _del_plan(con, usuario_id, plan_id)
+
+
+def _unir(con: sqlite3.Connection, usuario_id: int, gastos: list[int], planeado: dict) -> None:
+    """Une unos gastos sueltos con algo del plan. Si son sus primeras compras, lo que se hubiera dicho antes ya no vale: que
+    estaba completo, que no lo iba a hacer o que iba en otra compra."""
+    if not planeado["compras"]:
+        con.execute("UPDATE plan SET cierre = NULL, va_con = NULL WHERE id = ? AND usuario_id = ?",
+                    (planeado["id"], usuario_id))
+    con.executemany("UPDATE transacciones SET plan_id = ?, fuera_plan = 0 WHERE id = ? AND usuario_id = ?",
+                    [(planeado["id"], mov_id, usuario_id) for mov_id in gastos])
 
 
 def soltar(usuario_id: int, mov_id: int) -> None:
@@ -755,6 +762,68 @@ def cerrar(usuario_id: int, mov_id: int, plan_id: int, cierre: str) -> dict | No
                AND id = (SELECT plan_id FROM transacciones WHERE id = ? AND usuario_id = ?)""",
             (cierre, plan_id, usuario_id, mov_id, usuario_id))
         return _del_plan(con, usuario_id, plan_id) if cambio.rowcount else None
+
+
+def gastos_sueltos(usuario_id: int) -> list[dict]:
+    """Los gastos que todavía pueden ser de algo del plan: los que no están unidos, desde el primer día que trae el Excel. No
+    van los que la persona ya dijo que no están en su plan."""
+    with conectar() as con:
+        filas = con.execute(
+            """SELECT * FROM transacciones
+               WHERE usuario_id = ? AND tipo = 'gasto' AND plan_id IS NULL AND NOT fuera_plan
+                 AND fecha >= (SELECT MIN(fecha) FROM plan WHERE usuario_id = ?)
+               ORDER BY fecha, id""", (usuario_id, usuario_id))
+        return [dict(f) for f in filas]
+
+
+def unir_grupo(usuario_id: int, parejas: list[tuple[dict, list[dict]]]) -> dict:
+    """Une varias cosas del plan con sus gastos y las deja completas; lo semanal no, porque se cierra solo. Si algo cambió
+    desde que la persona vio la lista, esa pareja no se toca.
+
+    Devuelve lo que cambió, {número del plan: (IDs de los gastos, cómo quedó, cómo estaba)}. Eso es lo que recibe
+    deshacer()."""
+    cambio = {}
+    with conectar() as con:
+        con.execute("BEGIN IMMEDIATE")
+        for planeado, gastos in parejas:
+            plan_id, ids = planeado["id"], [gasto["id"] for gasto in gastos]
+            if not _siguen_igual(con, usuario_id, planeado, gastos):
+                continue
+            _unir(con, usuario_id, ids, planeado)
+            if not planeado["semanal"]:
+                con.execute("UPDATE plan SET cierre = 'completo' WHERE id = ? AND usuario_id = ?", (plan_id, usuario_id))
+            quedo, estaba = [{campo: como[campo] for campo in ("cierre", "va_con")}
+                             for como in (_del_plan(con, usuario_id, plan_id), planeado)]
+            cambio[plan_id] = (ids, quedo, estaba)
+    return cambio
+
+
+def _siguen_igual(con: sqlite3.Connection, usuario_id: int, planeado: dict, gastos: list[dict]) -> bool:
+    """Si algo del plan y esos gastos están como cuando la persona los vio."""
+    ahora = _del_plan(con, usuario_id, planeado["id"])
+    campos = ("fecha", "presupuesto", "compras", "cierre", "va_con")
+    if ahora is None or any(ahora[campo] != planeado[campo] for campo in campos):
+        return False
+    filas = [con.execute("SELECT * FROM transacciones WHERE id = ? AND usuario_id = ?", (gasto["id"], usuario_id)).fetchone()
+             for gasto in gastos]
+    return all(fila and dict(fila) == gasto for fila, gasto in zip(filas, gastos, strict=True))
+
+
+def deshacer(usuario_id: int, cambio: dict) -> set[int]:
+    """Deja como estaban unas cosas del plan, y devuelve los números de las que volvieron. Lo que la persona haya cambiado
+    después no se toca."""
+    volvieron = set()
+    with conectar() as con:
+        for plan_id, (gastos, quedo, estaba) in cambio.items():
+            sueltos = con.executemany("UPDATE transacciones SET plan_id = NULL WHERE id = ? AND usuario_id = ? AND plan_id = ?",
+                                      [(mov_id, usuario_id, plan_id) for mov_id in gastos]).rowcount
+            if gastos and not sueltos:  # ya le había quitado todos esos gastos: si está completa, es por otros
+                continue
+            con.execute(f"""UPDATE plan SET {', '.join(f'{campo} = ?' for campo in estaba)}
+                            WHERE id = ? AND usuario_id = ? AND {' AND '.join(f'{campo} IS ?' for campo in quedo)}""",
+                        (*estaba.values(), plan_id, usuario_id, *quedo.values()))
+            volvieron.add(plan_id)
+    return volvieron
 
 
 def _identidad(gasto: dict) -> tuple[str, str]:

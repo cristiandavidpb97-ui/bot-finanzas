@@ -25,6 +25,7 @@ import html
 import logging
 import os
 import re
+import secrets
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -1177,14 +1178,16 @@ def mensajes_plan(uid: int, mes: str) -> list[tuple[str, InlineKeyboardMarkup | 
     else:
         lineas.append("No tienes nada pendiente.")
     otros = sorted({db.mes_de(p["fecha"]) for p in pendientes} - {mes})[-12:]  # para no llenar la pantalla de botones
-    teclado = None
+    filas, sin_revisar = [], sum(p["sin_revisar"] for p in plan)  # de todos los meses
     if otros:
         lineas += ["", "Otros meses:"]
         botones = [InlineKeyboardButton(f"{MESES[int(m[5:7])].capitalize()} {m[:4]}", callback_data=f"verplan:{m}")
                    for m in otros]
-        teclado = InlineKeyboardMarkup([botones[i:i + 2] for i in range(0, len(botones), 2)])
+        filas = [botones[i:i + 2] for i in range(0, len(botones), 2)]
+    if sin_revisar:
+        filas.append([InlineKeyboardButton(f"🔗 Ponerse al día ({sin_revisar})", callback_data="aldia")])
     *primeros, ultimo = en_mensajes(lineas)
-    return [(texto, None) for texto in primeros] + [(ultimo, teclado)]
+    return [(texto, None) for texto in primeros] + [(ultimo, InlineKeyboardMarkup(filas) if filas else None)]
 
 
 async def responder_mes_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1210,19 +1213,32 @@ async def responder_mes_plan(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 # ============================================================================ unir un gasto con el plan
 
-def boton_planeado(mov_id: int, planeado: dict) -> InlineKeyboardButton:
-    """«12 · Droguería · 28 dic · $60.000», o «8 · Mercado · sem. 14 dic · $120.000» si es para toda la semana. A un botón
-    muy largo Telegram le corta el final, que es el monto: si no cabe, se acorta el concepto. Se le quita del medio, porque
-    muchos empiezan igual («Regalo de…»)."""
+def concepto_y_cuando(planeado: dict) -> tuple[str, str]:
+    """('Droguería', '28 dic') o, si es para toda la semana, ('Mercado', 'sem. 14 dic')."""
     concepto, cuando = planeado["concepto"], dia_corto(planeado["fecha"])
     if planeado["semanal"]:
-        concepto, cuando = re.sub(r"\s*\(semana\)$", "", concepto, flags=re.IGNORECASE) or concepto, f"sem. {cuando}"
-    antes, despues = f"{planeado['id']} · ", f" · {cuando} · {pesos(planeado['presupuesto'])}"
-    caben = max(MAX_BOTON - len(antes) - len(despues), 9)
-    if len(concepto) > caben:
-        mitad = caben // 2
-        concepto = f"{concepto[:caben - mitad - 1].strip()}…{concepto[-mitad:].strip()}"
-    return InlineKeyboardButton(antes + concepto + despues, callback_data=f"unir:{mov_id}:{planeado['id']}")
+        return re.sub(r"\s*\(semana\)$", "", concepto, flags=re.IGNORECASE) or concepto, f"sem. {cuando}"
+    return concepto, cuando
+
+
+def acortar(texto: str, caben: int) -> str:
+    """Si no cabe, le quita letras del medio, porque muchos conceptos empiezan igual («Regalo de…»)."""
+    if len(texto) <= caben:
+        return texto
+    mitad = caben // 2
+    return f"{texto[:caben - mitad - 1].strip()}…{texto[-mitad:].strip()}"
+
+
+def texto_boton(antes: str, nombre: str, despues: str) -> str:
+    """A un botón muy largo Telegram le corta el final, que es donde van la fecha y el monto: si no cabe, se acorta el nombre."""
+    return antes + acortar(nombre, max(MAX_BOTON - len(antes) - len(despues), 9)) + despues
+
+
+def boton_planeado(mov_id: int, planeado: dict) -> InlineKeyboardButton:
+    """«12 · Droguería · 28 dic · $60.000», o «8 · Mercado · sem. 14 dic · $120.000» si es para toda la semana."""
+    concepto, cuando = concepto_y_cuando(planeado)
+    texto = texto_boton(f"{planeado['id']} · ", concepto, f" · {cuando} · {pesos(planeado['presupuesto'])}")
+    return InlineKeyboardButton(texto, callback_data=f"unir:{mov_id}:{planeado['id']}")
 
 
 def teclado_plan(mov_id: int, opciones: list[dict], desde: int = 0) -> InlineKeyboardMarkup:
@@ -1380,6 +1396,208 @@ async def unir_gasto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     texto, teclado = como_quedo(gasto, planeado, al_registrar=False)
     await update.message.reply_text(f"{icono} {esc(gasto['descripcion'] or 'Gasto')} · {pesos(gasto['monto'])}\n{texto}",
                                     parse_mode=HTML, reply_markup=teclado)
+
+
+# ============================================================================ ponerse al día con el plan
+
+MAX_GRUPO = 20      # cosas del plan que van en una lista: si hay más, quedan para la siguiente
+MAX_NOMBRE = 40     # letras de cada nombre en esas listas
+MAX_LISTAS = 200    # listas que se recuerdan; las más viejas se van olvidando
+# Las listas que el bot ha mostrado, {clave: lista}, con lo que hace falta para deshacerlas. Están solo en la memoria: si el
+# bot se reinicia, sus botones dejan de servir. La clave es al azar, para que uno viejo nunca caiga en una lista nueva.
+LISTAS: dict[str, dict] = {}
+# Los números del plan que cada persona quitó de una lista: no se le vuelven a proponer en grupo
+QUITADAS: dict[int, set[int]] = {}
+YA_NO_SE_DESHACE = ("⚠️ Ese «Deshacer» ya no sirve, porque el bot se reinició. No cambié nada.\n"
+                    "Para corregir algo de esta lista usa sus números: <code>/unir 46 12</code> une el gasto con ID 46 con el "
+                    "12 de tu plan, y <code>/unir 46 0</code> lo suelta.")
+
+
+def boton_seguir(texto: str = "Seguir") -> InlineKeyboardButton:
+    return InlineKeyboardButton(texto, callback_data="aldia")
+
+
+def enumerar(cosas: list) -> str:
+    """'32, 33 y 34'. Si pasan de 30, las primeras y cuántas faltan."""
+    cosas = [str(cosa) for cosa in cosas]
+    if len(cosas) > 30:
+        cosas[29:] = [f"{len(cosas) - 29} más"]
+    *primeras, ultima = cosas
+    return f"{', '.join(primeras)} y {ultima}" if primeras else ultima
+
+
+def nombre_gasto(gasto: dict) -> str:
+    """'«Droguería» (ID 42)'"""
+    return f"«{esc(acortar(gasto['descripcion'] or 'Gasto', MAX_NOMBRE))}» (ID {gasto['id']})"
+
+
+def linea_pareja(planeado: dict, gastos: list[dict]) -> str:
+    """'12 · Droguería · 28 dic: «Droguería» (ID 42) · $55.000 de $60.000'. El primer número es el de /plan: con él y con
+    el ID se puede corregir, aunque el bot se haya reiniciado."""
+    concepto, cuando = concepto_y_cuando(planeado)
+    compras = f"{len(gastos)} compras (ID {enumerar([gasto['id'] for gasto in gastos])})"
+    if len(gastos) == 1:
+        compras = nombre_gasto(gastos[0])
+    van, antes = planeado["van"] + sum(gasto["monto"] for gasto in gastos), ""
+    if planeado["compras"]:  # algo semanal que ya tenía otras
+        antes = "con las de antes, "
+    return (f"{planeado['id']} · {esc(acortar(concepto, MAX_NOMBRE))} · {cuando}: {compras} · "
+            f"{antes}{pesos(van)} de {pesos(planeado['presupuesto'])}")
+
+
+def nueva_lista(uid: int, parejas: list[tuple[dict, list[dict]]]) -> str:
+    """Recuerda una lista antes de mostrarla, y devuelve la clave que va en sus botones."""
+    clave = secrets.token_hex(4)
+    LISTAS[clave] = {"uid": uid, "parejas": parejas, "estado": "abierta", "quitando": False, "quitadas": set()}
+    while len(LISTAS) > MAX_LISTAS:
+        del LISTAS[next(iter(LISTAS))]
+    return clave
+
+
+def mostrar_lista(clave: str) -> tuple[str, InlineKeyboardMarkup | None]:
+    """El mensaje de una lista, según en qué vaya."""
+    estado = LISTAS[clave]["estado"]
+    if estado == "abierta":
+        return lista_abierta(clave)
+    if estado == "unida":
+        return lista_unida(clave)
+    if estado == "deshecha":
+        return lista_deshecha(clave)
+    return "👌 No cambié nada. Cuando quieras seguir, está en /plan.", None
+
+
+def lista_abierta(clave: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Las parejas seguras. Con «Quitar alguna» sale un botón por pareja, para dejarla por fuera o volverla a poner."""
+    lista = LISTAS[clave]
+    lineas = [f"🔗 Encontré pareja para {cuantos(len(lista['parejas']), 'cosa', 'cosas')} de tu plan:"]
+    for planeado, gastos in lista["parejas"]:
+        linea = linea_pareja(planeado, gastos)
+        lineas.append(f"<s>{linea}</s>" if planeado["id"] in lista["quitadas"] else linea)
+    van = len(lista["parejas"]) - len(lista["quitadas"])
+    unir = InlineKeyboardButton("Unirla" if van == 1 else f"Unir las {van}" if van else "No unir ninguna",
+                                callback_data=f"grupo:unir:{clave}")
+    ahora_no = InlineKeyboardButton("Ahora no", callback_data=f"grupo:no:{clave}")
+    if not lista["quitando"]:
+        quitar = InlineKeyboardButton("Quitar alguna", callback_data=f"grupo:quitar:{clave}")
+        return "\n".join(lineas), InlineKeyboardMarkup([[unir], [quitar, ahora_no]])
+    lineas += ["", "Toca las que quieras quitar."]
+    filas = []
+    for planeado, _ in lista["parejas"]:
+        concepto, cuando = concepto_y_cuando(planeado)
+        marca = "▫️" if planeado["id"] in lista["quitadas"] else "✅"
+        filas.append([InlineKeyboardButton(texto_boton(f"{marca} {planeado['id']} · ", concepto, f" · {cuando}"),
+                                           callback_data=f"grupo:quitar:{clave}:{planeado['id']}")])
+    return "\n".join(lineas), InlineKeyboardMarkup([*filas, [unir, ahora_no]])
+
+
+def quedan_por_revisar(uid: int) -> int | None:
+    """Cuántas cosas del plan ya pasaron y siguen pendientes. Si no se puede saber es None, y no un error: se usa después de
+    guardar, y parecería que no se guardó."""
+    try:
+        return sum(planeado["sin_revisar"] for planeado in db.plan(uid))
+    except Exception:
+        log.exception("No pude contar lo que falta por revisar de %s", uid)
+        return None
+
+
+def lista_unida(clave: str) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Qué quedó unido y cuánto falta por revisar."""
+    lista = LISTAS[clave]
+    unidas = [linea_pareja(*pareja) for pareja in lista["parejas"] if pareja[0]["id"] in lista["cambio"]]
+    cambiaron, quedan = len(lista["parejas"]) - len(lista["quitadas"]) - len(unidas), quedan_por_revisar(lista["uid"])
+    texto = f"✅ Uní {cuantos(len(unidas), 'cosa', 'cosas')} de tu plan." if unidas else "🔗 No uní ninguna."
+    if quedan is not None:
+        texto += f" {'Queda' if quedan == 1 else 'Quedan'} {quedan} por revisar." if quedan else " No queda nada por revisar."
+    if cambiaron:
+        texto += f"\n⚠️ No toqué {cambiaron}, porque {'cambió' if cambiaron == 1 else 'cambiaron'} mientras decidías."
+    botones = [] if quedan == 0 else [boton_seguir()]
+    if unidas:
+        texto += "\n\n" + "\n".join(unidas)
+        botones.append(InlineKeyboardButton("↩️ Deshacer", callback_data=f"grupo:deshacer:{clave}"))
+    return texto, InlineKeyboardMarkup([botones]) if botones else None
+
+
+def lista_deshecha(clave: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Cuántas cosas volvieron a quedar como estaban."""
+    unidas, volvieron = len(LISTAS[clave]["cambio"]), len(LISTAS[clave]["volvieron"])
+    texto = f"↩️ Listo: {cuantos(volvieron, 'cosa quedó', 'cosas quedaron')} como antes."
+    if volvieron < unidas:
+        texto = f"↩️ Deshice {volvieron} de {unidas}. Lo demás ya lo habías cambiado, y no lo toqué."
+    return texto, InlineKeyboardMarkup([[boton_seguir("🔗 Ponerse al día")]])
+
+
+def siguiente_paso(uid: int) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Lo que sigue para ponerse al día: las parejas seguras que falten, en una sola lista."""
+    plan, quitadas = db.plan(uid), QUITADAS.get(uid, set())
+    seguras, _ = parecidos.emparejar(plan, db.gastos_sueltos(uid), str(hoy()))
+    parejas = [(planeado, seguras[planeado["id"]]) for planeado in plan
+               if planeado["id"] in seguras and planeado["id"] not in quitadas][:MAX_GRUPO]
+    while len("\n".join(linea_pareja(*pareja) for pareja in parejas)) > MAX_MENSAJE - 800:  # las que no quepan, después
+        parejas.pop()
+    if parejas:
+        return mostrar_lista(nueva_lista(uid, parejas))
+    return "🔗 No encontré más parejas seguras. Lo que falte lo puedes unir con /unir.", None
+
+
+async def responder_al_dia(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """«Ponerse al día», debajo de /plan, y «Seguir»: lo que sigue sale en un mensaje nuevo."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        paso = siguiente_paso(uid) if esta_activa(uid) else None
+    except Exception:
+        log.exception("No pude buscar lo que falta por revisar de %s", uid)
+        await contestar(consulta, "No pude mirar tu plan. Intenta de nuevo.", alerta=True)
+        return
+    await contestar(consulta)
+    if paso:
+        await enviar(context, uid, paso[0], reply_markup=paso[1])
+
+
+async def responder_grupo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Los botones de la lista de parejas: unirlas, quitar alguna, ahora no y deshacer. Si eso ya se hizo, como con un doble
+    toque, no cambia nada y muestra cómo quedó."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    _, accion, clave, numero = (consulta.data.split(":") + ["", ""])[:4]
+    lista = LISTAS.get(clave)
+    try:
+        if not esta_activa(uid):
+            await contestar(consulta)
+            return
+        if lista is None or lista["uid"] != uid:
+            await contestar_lista_vieja(context, consulta, accion)
+            return
+        if accion == "unir" and lista["estado"] == "abierta":
+            quedan = [pareja for pareja in lista["parejas"] if pareja[0]["id"] not in lista["quitadas"]]
+            lista["cambio"] = db.unir_grupo(uid, quedan)
+            lista["estado"] = "unida"
+            QUITADAS.setdefault(uid, set()).update(lista["quitadas"])
+        elif accion == "deshacer" and lista["estado"] == "unida":
+            lista["volvieron"] = db.deshacer(uid, lista["cambio"])
+            lista["estado"] = "deshecha"
+    except Exception:
+        log.exception("No pude cambiar las uniones de %s", uid)
+        await contestar(consulta, "No pude hacerlo. Intenta de nuevo.", alerta=True)
+        return
+    if lista["estado"] == "abierta" and accion == "quitar":
+        lista["quitando"] = True
+        # Con ^ la que no estaba quitada se quita, y la que sí, vuelve
+        lista["quitadas"] ^= {planeado["id"] for planeado, _ in lista["parejas"] if str(planeado["id"]) == numero}
+    elif lista["estado"] == "abierta" and accion == "no":
+        lista["estado"] = "cerrada"
+    await contestar(consulta)
+    await cambiar_mensaje(context, consulta, *mostrar_lista(clave))
+
+
+async def contestar_lista_vieja(context, consulta, accion: str) -> None:
+    """El botón de una lista de antes de que el bot se reiniciara. Ya no se sabe qué tenía: no cambia nada y dice qué hacer."""
+    if accion != "deshacer":
+        await contestar(consulta, "Esa lista ya no sirve. Toca «Ponerse al día» en /plan y te muestro otra.", alerta=True)
+        return
+    await contestar(consulta)
+    texto = getattr(consulta.message, "text_html", None) or ""  # la lista queda a la vista, para copiar sus números
+    await cambiar_mensaje(context, consulta, f"{texto}\n\n{YA_NO_SE_DESHACE}".strip(), InlineKeyboardMarkup([[boton_seguir()]]))
 
 
 # ============================================================================ consultas
@@ -1905,6 +2123,8 @@ def main():
     app.add_handler(CallbackQueryHandler(responder_unir, pattern=r"^unir:"))
     app.add_handler(CallbackQueryHandler(responder_otros, pattern=r"^otros:"))
     app.add_handler(CallbackQueryHandler(responder_cierre, pattern=r"^cierre:"))
+    app.add_handler(CallbackQueryHandler(responder_al_dia, pattern=r"^aldia$"))
+    app.add_handler(CallbackQueryHandler(responder_grupo, pattern=r"^grupo:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & solo_nuevos, procesar_texto))
     app.add_handler(MessageHandler(filters.VOICE & solo_nuevos, procesar_audio))
     # block=False: no hay que esperar a que termine para atender el siguiente mensaje
