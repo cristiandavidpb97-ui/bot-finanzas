@@ -4,6 +4,8 @@ No se conectan a Telegram, a Gemini ni a Google, y no tocan tu finanzas.db: cada
 temporal con datos inventados. Tampoco dependen del día en que se corren. Desde la carpeta del bot:
 
     ./venv/bin/python pruebas/pruebas_bot.py
+
+Corren en varios procesos a la vez, y cada uno muestra lo suyo cuando termina.
 """
 import asyncio
 import atexit
@@ -84,6 +86,7 @@ import probar_ia  # noqa: E402
 ADMIN, ANA, LAURA = 111111111, 222222222, 333333333
 UTC = datetime.timezone.utc
 FALLAS = []
+COPIAS = 4  # en cuántos procesos se reparten las pruebas
 _numero = itertools.count(1)
 
 
@@ -6536,7 +6539,8 @@ async def prueba_arranque():
             "la primera vez, más de un minuto después de arrancar: antes lee los mensajes pendientes")
 
 
-async def correr():
+async def correr(parte: int) -> None:
+    """Corre los grupos que le tocan a una de las copias. Con 4, la primera corre el 1, el 5, el 9…"""
     grupos = [("Utilidades", prueba_utilidades), ("Base de datos", prueba_base), ("Acceso y permisos", prueba_acceso),
               ("Hora de Colombia", prueba_hora), ("Registrar", prueba_registrar), ("PISTAS", prueba_pistas),
               ("Solo un número", prueba_solo_un_numero), ("Medio de pago", prueba_medio_de_pago),
@@ -6590,7 +6594,7 @@ async def correr():
               ("Tareas del día 1", prueba_dia_1), ("El día 1, si algo falla", prueba_dia_1_con_fallas),
               ("Gemini (sin llamar a Google)", prueba_gemini),
               ("Turnos", prueba_turnos), ("Cuando algo falla", prueba_fallas), ("Arranque", prueba_arranque)]
-    for titulo, prueba in grupos:
+    for titulo, prueba in grupos[parte::COPIAS]:
         print(titulo)
         try:
             await prueba()
@@ -6599,7 +6603,30 @@ async def correr():
             traceback.print_exc()
 
 
+def en_otro_proceso(parte: int) -> subprocess.CompletedProcess:
+    """Abre este mismo programa para que corra una parte, y espera a que termine."""
+    return subprocess.run([sys.executable, __file__, str(parte)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def correr_todas() -> int:
+    """Corre todos los grupos y devuelve cuántas cosas fallaron. Python usa un solo núcleo por programa, y así en la Pi se
+    podían pasar de los 5 minutos que les da actualizar.sh. Con cuatro copias a la vez se usan los cuatro."""
+    cuantas = 0
+    with ThreadPoolExecutor(COPIAS) as hilos:
+        for copia in hilos.map(en_otro_proceso, range(COPIAS)):
+            print(copia.stdout, end="")
+            fallas = copia.stdout.count("  FALLA ")
+            if copia.returncode and not fallas:
+                print(f"  FALLA una de las copias se cayó antes de terminar (código {copia.returncode})")
+                fallas = 1
+            cuantas += fallas
+    return cuantas
+
+
 if __name__ == "__main__":
-    asyncio.run(correr())
-    print("\n" + ("TODO BIEN" if not FALLAS else f"{len(FALLAS)} FALLAS"))
-    sys.exit(1 if FALLAS else 0)
+    if len(sys.argv) > 1:  # esta es una de las copias
+        asyncio.run(correr(int(sys.argv[1])))
+        sys.exit(1 if FALLAS else 0)
+    total = correr_todas()
+    print("\n" + ("TODO BIEN" if not total else f"{total} FALLAS"))
+    sys.exit(1 if total else 0)
