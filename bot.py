@@ -266,7 +266,7 @@ def texto_ayuda(fila: dict) -> str:
         "<b>Comandos</b>\n"
         "/mes – cómo vas este mes (o /mes 11 para noviembre)\n"
         "/tope – tus topes del mes; /tope comida 300000 lo cambia\n"
-        "/plan – lo que tienes planeado (para cargarlo, mándame tu Excel)\n"
+        "/plan – cuánto ahorras con tu plan y qué falta (para cargarlo, mándame tu Excel)\n"
         "/unir 12 5 – el gasto 12 es el 5 de tu plan; /unir 12 0 lo suelta\n"
         "/gastos – tus últimos movimientos\n"
         "/borrar 12 – borra el movimiento 12\n"
@@ -1031,10 +1031,14 @@ def topes_pasados(uid: int, plan: list[dict]) -> list[str]:
     return lineas
 
 
+# Por qué algo que ya no está en el Excel sigue en el plan. Si no es por esto, es porque tiene compras
+SE_QUEDA_POR = {"no_lo_hare": "dijiste «No lo haré»", "otra_compra": "iba en otra compra"}
+
+
 def resumen_plan(uid: int, lectura: dict, cambios: dict) -> str:
     """Qué trae el Excel y qué cambiaría en el plan, para que la persona decida si lo guarda."""
     gastos, nuevos, cambian, salen = lectura["gastos"], cambios["nuevos"], cambios["cambian"], cambios["salen"]
-    ya_estaban = cambian + cambios["iguales"] + cambios["con_compras"]
+    ya_estaban = cambian + cambios["iguales"] + cambios["se_quedan"]
     lineas = [f"📥 No encontré gastos para guardar en la hoja «{plan_excel.HOJA}»."]
     if gastos:
         fechas = [g["fecha"] for g in gastos]
@@ -1057,8 +1061,8 @@ def resumen_plan(uid: int, lectura: dict, cambios: dict) -> str:
                    *lista_corta([f"🆕 {linea_plan(g)}" for g in nuevos]),
                    *lista_corta([f"✏️ {linea_cambio(g)}" for g in cambian]),
                    *lista_corta([f"🗑️ {linea_plan(g)}" for g in salen]),
-                   *lista_corta([f"🔗 {linea_plan(g)}: no está en el Excel, pero se queda porque ya tiene compras"
-                                 for g in cambios["con_compras"]])]
+                   *lista_corta([f"🔗 {linea_plan(g)}: no está en el Excel, pero se queda porque "
+                                 f"{SE_QUEDA_POR.get(g['cerrado_por'], 'ya tiene compras')}" for g in cambios["se_quedan"]])]
     texto, *sobra = en_mensajes(lineas)
     return texto + ("…" if sobra else "")
 
@@ -1098,7 +1102,7 @@ async def responder_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def ver_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/plan: lo que tienes planeado este mes y no has hecho; /plan 1, lo de enero."""
+    """/plan: cómo va el plan de este mes y lo que falta; /plan 1, el de enero."""
     fila = await cuenta(update, context)
     if not fila:
         return
@@ -1111,18 +1115,61 @@ async def ver_plan(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(texto, parse_mode=HTML, reply_markup=teclado)
 
 
+def como_va(valor: float) -> str:
+    """'ahorras $38.000', 'déficit de $27.000' o, si la diferencia son solo centavos, 'vas justo'."""
+    if abs(valor) < 1:
+        return "vas justo"
+    return f"ahorras {pesos(valor)}" if valor > 0 else f"déficit de {pesos(-valor)}"
+
+
+def dias_contados(desde: str, hasta: str) -> str:
+    """' desde el 14 dic', ' hasta el 19 dic' o ' del 14 al 19 dic'. Nada, si es el mes completo."""
+    primero, ultimo = datetime.date.fromisoformat(desde), datetime.date.fromisoformat(hasta)
+    empezado, sin_terminar = primero.day > 1, (ultimo + datetime.timedelta(days=1)).day > 1
+    if empezado and sin_terminar:
+        return f" del {primero.day} al {dia_corto(hasta)}"
+    return f" desde el {dia_corto(desde)}" if empezado else f" hasta el {dia_corto(hasta)}" if sin_terminar else ""
+
+
+def lineas_ahorro(m: dict) -> list[str]:
+    """Cuánto ahorras en un mes del plan. Las sumas vienen de v_plan_mes, la vista que también lee el dashboard: aquí
+    solo se escriben."""
+    lineas, planeado = [], m["presupuesto"] - m["descartado"]
+    if round(planeado):
+        lineas.append(f"En lo planeado: {como_va(planeado - m['gastado'])} ({pesos(planeado)} − {pesos(m['gastado'])})")
+    if m["descartado"]:
+        lineas.append(f"«No lo haré»: ahorras {pesos(m['descartado'])}")
+    if m["fuera_cuantos"]:
+        lineas.append(f"Fuera del plan: {pesos(-m['fuera'])} · {cuantos(m['fuera_cuantos'], 'gasto', 'gastos')}"
+                      f"{dias_contados(m['fuera_desde'], m['fuera_hasta'])}")
+    hay_cuenta = bool(lineas)
+    if hay_cuenta:
+        lineas.append(f"{'📉' if m['ahorro'] <= -1 else '📈'} <b>Total: {como_va(m['ahorro'])}</b>")
+    if m["sin_revisar"]:
+        aviso = "cosa ya pasó y está" if m["sin_revisar"] == 1 else "cosas ya pasaron y están"
+        lineas.append(f"⚠️ {m['sin_revisar']} {aviso} sin revisar{': esta cuenta va a cambiar' if hay_cuenta else ''}.")
+    if m["en_curso_presupuesto"]:
+        lineas += ["", f"En curso: {pesos(m['en_curso_gastado'])} de {pesos(m['en_curso_presupuesto'])}"]
+    return lineas
+
+
 def mensajes_plan(uid: int, mes: str) -> list[tuple[str, InlineKeyboardMarkup | None]]:
-    """Lo que falta del plan de un mes, en los mensajes que hagan falta. Los otros meses van en botones debajo del último:
-    un «/plan 1» escrito ahí no serviría, porque al tocarlo Telegram manda solo «/plan»."""
+    """Cómo va el plan de un mes y lo que falta, en los mensajes que hagan falta. Los otros meses van en botones debajo del
+    último: un «/plan 1» escrito ahí no serviría, porque al tocarlo Telegram manda solo «/plan»."""
     plan = db.plan(uid)
     if not plan:
         return [(f"📋 Todavía no tienes un plan.\n{COMO_PLANEAR}", None)]
     pendientes = [p for p in plan if not p["hecho"]]
     del_mes = [p for p in pendientes if db.mes_de(p["fecha"]) == mes]
-    lineas = [f"📋 <b>Tu plan de {nombre_mes(mes)}</b>"]
+    lineas, m = [f"📋 <b>{nombre_mes(mes).capitalize()}</b>"], db.plan_mes(uid, mes)
+    if m:  # None: ese mes no hay nada, ni planeado ni comprado
+        if m["planeados"]:
+            lineas[0] += f" · {cuantos(m['hechos'], 'hecho', 'hechos')} de {m['planeados']}"
+        lineas += lineas_ahorro(m)
+    lineas.append("")
     if del_mes:
         falta = sum(p["presupuesto"] - p["van"] for p in del_mes)
-        lineas += [f"{cuantos(len(del_mes), 'pendiente', 'pendientes')} · {pesos(falta)}", ""]
+        lineas.append(f"{cuantos(len(del_mes), 'pendiente', 'pendientes')} · {pesos(falta)}")
         for p in del_mes[:100]:
             lineas.append(f"{p['id']} · {linea_plan(p)}" + (f" (van {pesos(p['van'])})" if p["compras"] else ""))
         if len(del_mes) > 100:
@@ -1770,7 +1817,7 @@ async def al_iniciar(app):
     comandos = [
         BotCommand("mes", "Cómo vas este mes"),
         BotCommand("tope", "Tus topes del mes"),
-        BotCommand("plan", "Lo que tienes planeado"),
+        BotCommand("plan", "Tu plan: cuánto ahorras y qué falta"),
         BotCommand("unir", "Unir un gasto con algo de tu plan"),
         BotCommand("gastos", "Tus últimos movimientos"),
         BotCommand("borrar", "Borrar un movimiento por su ID"),

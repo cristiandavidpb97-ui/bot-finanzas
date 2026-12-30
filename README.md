@@ -11,7 +11,7 @@ Está hecho en Python y corre las 24 horas en una Raspberry Pi 4.
 - **Presupuesto por categoría.** Topes mensuales, con un aviso al llegar al 80 % y otro si te pasas. El día 1 manda el reporte del mes que terminó y trae los topes al mes nuevo.
 - **Medio de pago.** Si no lo dijiste, lo pregunta con botones: crédito, débito o efectivo.
 - **Cuotas e intereses.** «Zapatos 300 mil a 3 cuotas» queda con crédito, y te dice cuántos intereses vas a pagar con la tasa que tenía tu tarjeta ese mes. El día 1 te pregunta si la tasa cambió.
-- **Plan de gastos.** Le mandas un Excel con lo que piensas gastar, te muestra un resumen y solo lo guarda si confirmas. Al registrar un gasto te pregunta si es alguno de los que tenías planeados, y `/plan` dice qué falta.
+- **Plan de gastos.** Le mandas un Excel con lo que piensas gastar, te muestra un resumen y solo lo guarda si confirmas. Al registrar un gasto te pregunta si es alguno de los que tenías planeados, y `/plan` dice cuánto ahorras y qué falta.
 - **Entrada al tablero web.** `/dashboard` te da un código para entrar al tablero, que es otro proyecto. Dura 10 minutos y sirve una sola vez.
 - **No cuenta dos veces.** Pagar la factura de la tarjeta no es un gasto, porque cada compra ya se registró. El bot lo reconoce y no la suma.
 - **Tus datos son tuyos.** `/exportar` manda todos tus movimientos en Excel.
@@ -63,7 +63,7 @@ flowchart LR
 | `categorias` | Copia de `categorias.py`, para que las consultas muestren nombres |
 | `alertas` y `hechos` | Qué avisos y tareas ya se hicieron, para no repetirlos |
 
-Las vistas `v_movimientos`, `v_presupuesto_mes` y `v_cuentas` son el contrato con el tablero: él lee las vistas y no las tablas, así el esquema puede cambiar por dentro sin romperlo. `plan_detalle` es solo para el bot. Por ejemplo, en qué se fue el presupuesto de diciembre:
+Las vistas `v_movimientos`, `v_presupuesto_mes`, `v_plan`, `v_plan_mes` y `v_cuentas` son el contrato con el tablero: él lee las vistas y no las tablas, así el esquema puede cambiar por dentro sin romperlo. `plan_detalle` es solo para el bot. Por ejemplo, en qué se fue el presupuesto de diciembre:
 
 ```sql
 SELECT categoria_nombre, presupuesto, gastado, pct

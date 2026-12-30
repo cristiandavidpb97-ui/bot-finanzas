@@ -8,7 +8,7 @@ El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcula
 
 - Cada fase es un pull request que se instala solo y deja algo útil. Los commits llevan el autor del último commit de `main` y a Claude como coautor.
 - **La unión se guarda solo en el gasto** (`plan_id`). «Hecho» y «gastado» se calculan de ahí: si borras el gasto, lo planeado vuelve a pendiente, incluso con la 1.3.
-- **La base solo agrega:** en total, 4 tablas, 6 columnas y 4 vistas para el dashboard. Una prueba hace lo mismo que haría la 1.3 (rehace sus dos vistas, registra y borra) y revisa que todo siga funcionando.
+- **La base solo agrega:** en total, 4 tablas, 7 columnas y 5 vistas para el dashboard. Una prueba hace lo mismo que haría la 1.3 (rehace sus dos vistas, registra y borra) y revisa que todo siga funcionando.
 - **Las vistas del dashboard leen solo tablas**, nunca otra vista. Así no se dañan si el código vuelve a una versión anterior.
 - **`VERSION` de `db.py` sigue en 2.** Si sube, el bot cree que la base es de la versión 1 y no arranca.
 - **«Hoy» es la fecha de Colombia**, también en las vistas: `date('now', '-5 hours')`. Las pruebas fijan el día. Un mensaje y un comando son del día en que se escribieron, aunque el bot los lea después.
@@ -178,24 +178,31 @@ Dura 10 minutos y sirve una sola vez. Si pides otro, este deja de servir.
 Desde aquí `/plan` dice si vas ahorrando o en déficit:
 
 ```
-📋 Diciembre de 2026 · 12 hechos de 30
-En lo planeado: ahorras $38.000 ($905.000 − $867.000)
-Fuera del plan: −$65.000
-📉 Total: déficit de $27.000
+📋 Diciembre de 2026 · 13 hechos de 16
+En lo planeado: ahorras $124.600 ($820.000 − $695.400)
+«No lo haré»: ahorras $130.000
+Fuera del plan: −$65.000 · 2 gastos desde el 14 dic
+📈 Total: ahorras $189.600
 
-En curso: $20.000 de $45.000
+En curso: $87.000 de $120.000
+
+3 pendientes · $278.000
+…
 ```
 
-Así se calcula cada mes:
+La cuenta la hace la vista `v_plan_mes`. `/plan` lee de ahí y el dashboard también, así nunca dicen números distintos:
 
-- Cada planeado terminado aporta su diferencia (presupuesto − gastado) una sola vez, en el mes de su última compra.
-- Los de «No lo haré» la aportan en el mes en que estaban planeados.
-- A eso se le restan los gastos fuera del plan de ese mes.
+- Cada cosa hecha aporta su diferencia (presupuesto − gastado) una sola vez, en el mes de su última compra. Las de «No lo haré», en el mes en que estaban planeadas.
+- A eso se le restan los gastos que no estaban en el plan. Se cuentan desde el primer día del plan hasta el último, con las fechas del Excel: mover algo en el bot no los cambia. Si lo último es semanal, hasta el fin de sus 7 días.
+- Solo se restan en los meses con 3 cosas o más en el Excel. Si no, un recordatorio suelto en enero volvería déficit todo lo que gastes ese mes.
 - Lo que va a medias sale aparte, en «En curso», y no suma ni resta.
+- Si algo ya pasó y sigue pendiente, avisa que la cuenta va a cambiar.
+
+Al importar otro Excel, lo que ya está cerrado se queda aunque no venga: si saliera, cambiaría la cuenta de los meses que pasaron.
 
 **Antes de instalarla:** el dashboard hoy hace otra cuenta. Se corrige en su repositorio, no aquí.
 
-**Base:** aparece `v_plan`.
+**Base:** columna `va_con` en `plan`, y aparecen `v_plan` y `v_plan_mes`.
 
 **Pruebas:** dos candidatos iguales quedan como dudosos; un gasto no se une dos veces; tocar dos veces no repite nada; los cuatro estados de `v_plan`; algo planeado para diciembre y comprado en enero cuenta solo en enero; «No lo haré» cuenta en su mes; lo que va a medias no cambia el total.
 
@@ -278,7 +285,16 @@ Todas las vistas llevan `usuario_id`. `v_movimientos` no cambia.
 
 El dashboard abre la base solo para leer, y debe correr con el mismo usuario del bot. Aunque solo lea, SQLite crea dos archivos al lado de la base (`-wal` y `-shm`): si quedan a nombre de otro usuario, el bot no puede guardar.
 
-- **`v_plan`:** id, fecha, mes, concepto, categoria, categoria_nombre, presupuesto, medio_pago, hecho (1 o 0), gastado (NULL si no está hecho), diferencia (presupuesto − gastado), estado (pendiente, ahorrado, justo, deficit), se_paga_el (NULL si no es con tarjeta), nota. Cuando está hecho, `medio_pago` y `se_paga_el` son los reales. Cuenta en el mes de su última compra (`plan_id` y `mes` en `v_movimientos`); si no tiene compras, en su propio `mes`.
+- **`v_plan`**, una fila por cosa del plan: id, fecha, mes, concepto, categoria, categoria_nombre, presupuesto, medio_pago, hecho (1 o 0), gastado y diferencia (presupuesto − gastado), estado (pendiente, ahorrado, justo, deficit), se_paga_el (NULL hasta la fase 6, y si no es con tarjeta), nota, cuenta_en y cerrado_por. Cuando está hecho, `medio_pago` y `se_paga_el` son los reales.
+  - Mientras no esté hecho, gastado, diferencia, cuenta_en y cerrado_por van en NULL.
+  - `cerrado_por` dice cómo se cerró: `compra`, `otra_compra` («Iba en otra compra») o `no_lo_hare`.
+  - `cuenta_en` es el mes en que suma su plata: el de su última compra o, si es «No lo haré», el que tenía planeado.
+- **`v_plan_mes`**, una fila por persona y mes. Es la cuenta de `/plan`, ya hecha: el dashboard solo la muestra.
+  - `planeados`, `hechos` y `sin_revisar`: las cosas del plan de ese mes, cuántas están hechas, y cuántas ya pasaron y siguen pendientes.
+  - `presupuesto` y `gastado`: solo de lo hecho que cuenta en ese mes. `descartado` es la parte de ese presupuesto que es de «No lo haré».
+  - `fuera`, `fuera_cuantos`, `fuera_desde` y `fuera_hasta`: los gastos que no estaban en el plan, cuántos son, y desde qué día y hasta cuál se cuentan. Si ese mes no se cuentan, los dos días van en NULL.
+  - `ahorro`: presupuesto − gastado − fuera. Negativo es déficit.
+  - `en_curso_gastado` y `en_curso_presupuesto`: lo que va a medias.
 - **`v_tarjeta`**, una fila por factura: fecha_pago, corte_desde, corte_hasta, saldo_previo (el que escribes más las cuotas siguientes de compras ya registradas), compras (la primera cuota de lo comprado en ese corte), pendientes_plan (0 si ya cerró), total_estimado, intereses (ya están dentro del total).
 - **`v_fechas_clave`:** id, fecha, tipo (ingreso, pago_tarjeta), descripcion, esperado, real (NULL mientras no pase), hecho (1 o 0).
 - **`v_cuentas`**, una fila por cuenta aprobada: usuario_id, nombre, codigo (SHA-256 del código vigente, en hexadecimal), codigo_vence (`YYYY-MM-DD HH:MM:SS`, en UTC). Los dos últimos van en NULL si no hay código o si ya venció.

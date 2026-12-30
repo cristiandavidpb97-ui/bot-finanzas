@@ -120,6 +120,7 @@ COLUMNAS_NUEVAS = [
     ("transacciones", "fuera_plan", "INTEGER NOT NULL DEFAULT 0"),   # 1: la persona dijo que no está en su plan
     ("usuarios", "codigo", "TEXT"),        # el SHA-256 del último código que pidió para entrar al dashboard
     ("usuarios", "codigo_vence", "TEXT"),  # en UTC, como 'creado'
+    ("plan", "va_con", "INTEGER"),         # «Iba en otra compra»: el número de lo otro del plan que se pagó en esa compra
 ]
 
 # Vistas que lee el dashboard (otro proyecto). Todas traen usuario_id: quien las lea debe filtrar
@@ -172,33 +173,136 @@ FROM usuarios
 WHERE estado = 'activo';
 """
 
-# Vista interna: la usa el bot, no el dashboard. Junta lo que dice el Excel con lo que se corrigió en el bot, y suma los
-# gastos unidos a cada cosa planeada. «Hecho» no se guarda, se calcula: si se borra el gasto, vuelve a quedar pendiente.
-# El - 1 es para que no falten solo los centavos: una fórmula del Excel puede dar 33.333,33.
-VISTA_PLAN = """
+# Las tres vistas del plan empiezan con estos mismos pasos. Están escritos una sola vez, para que el bot y el dashboard
+# nunca digan cosas distintas. Y se copian en cada vista, en vez de que una lea otra: si el código vuelve a una versión
+# anterior, que rehace solo las suyas, las demás siguen sirviendo.
+# Si algo está hecho no se guarda, se calcula: al borrar el gasto vuelve a quedar pendiente. El - 1 es para que no falten
+# solo los centavos: una fórmula del Excel puede dar 33.333,33.
+PASOS_PLAN = """
+WITH compras AS (  -- cuánto suman los gastos unidos a cada cosa del plan
+    SELECT usuario_id, plan_id, COUNT(*) AS cuantas, SUM(monto) AS total, MAX(fecha) AS ultima
+    FROM transacciones
+    WHERE tipo = 'gasto' AND plan_id IS NOT NULL
+    GROUP BY usuario_id, plan_id
+),
+cosas AS (  -- lo que dice el Excel, con lo que se corrigió en el bot. Lo semanal va hasta el último de sus 7 días
+    SELECT p.id, p.usuario_id, p.concepto, p.presupuesto, p.categoria, p.nota, p.semanal, p.cierre, p.va_con,
+           COALESCE(p.fecha_bot, p.fecha)                                       AS fecha,
+           date(COALESCE(p.fecha_bot, p.fecha), iif(p.semanal, '+6', '+0') || ' days')  AS hasta,
+           COALESCE(p.medio_bot, p.medio_pago)                                  AS medio_pago,
+           COALESCE(c.cuantas, 0)                                               AS compras,
+           COALESCE(c.total, 0)                                                 AS van,
+           c.ultima                                                             AS su_ultima
+    FROM plan p
+    LEFT JOIN compras c ON c.usuario_id = p.usuario_id AND c.plan_id = p.id
+),
+compradas AS (  -- cuáles ya se terminaron de comprar
+    SELECT *, (compras > 0 AND (cierre IS 'completo'
+                                OR van > presupuesto - 1
+                                OR (semanal AND hasta < date('now', '-5 hours')))) AS comprada
+    FROM cosas
+),
+cerradas AS (  -- cómo se cerró cada una. Si tiene compras propias, lo que se dijo antes de ellas ya no vale
+    SELECT a.*, COALESCE(a.su_ultima, b.su_ultima) AS ultima,
+           CASE WHEN a.comprada THEN 'compra'
+                WHEN a.compras > 0 THEN NULL
+                WHEN a.cierre IS 'descartado' THEN 'no_lo_hare'
+                WHEN b.comprada THEN 'otra_compra' END AS cerrado_por
+    FROM compradas a
+    LEFT JOIN compradas b ON b.usuario_id = a.usuario_id AND b.id = a.va_con
+),
+detalle AS (  -- y en qué mes cuenta su plata: el de la última compra o, si no se va a hacer, el que tenía planeado
+    SELECT *, (cerrado_por IS NOT NULL)                                         AS hecho,
+              (cerrado_por IS NULL AND hasta < date('now', '-5 hours'))         AS sin_revisar,
+              substr(iif(cerrado_por IS 'no_lo_hare', fecha, ultima), 1, 7)     AS cuenta_en
+    FROM cerradas
+)"""
+
+# plan_detalle la usa el bot. Las otras dos son para el dashboard, y v_plan_mes también para /plan.
+VISTAS_PLAN = f"""
 DROP VIEW IF EXISTS plan_detalle;
-CREATE VIEW plan_detalle AS
-SELECT p.id,
-       p.usuario_id,
-       COALESCE(p.fecha_bot, p.fecha)       AS fecha,
-       p.concepto,
-       p.presupuesto,
-       COALESCE(p.medio_bot, p.medio_pago)  AS medio_pago,
-       p.categoria,
-       p.nota,
-       p.semanal,
-       p.cierre,
-       COUNT(t.id)                          AS compras,
-       COALESCE(SUM(t.monto), 0)            AS van,
-       (p.cierre IS 'descartado'
-        OR (COUNT(t.id) > 0
-            AND (p.cierre IS 'completo'
-                 OR SUM(t.monto) > p.presupuesto - 1
-                 OR (p.semanal = 1 AND date('now', '-5 hours') > date(COALESCE(p.fecha_bot, p.fecha), '+6 days')))
-           ))                               AS hecho
-FROM plan p
-LEFT JOIN transacciones t ON t.plan_id = p.id AND t.usuario_id = p.usuario_id AND t.tipo = 'gasto'
-GROUP BY p.usuario_id, p.id;
+CREATE VIEW plan_detalle AS {PASOS_PLAN}
+SELECT * FROM detalle;
+
+DROP VIEW IF EXISTS v_plan;
+CREATE VIEW v_plan AS {PASOS_PLAN}
+SELECT d.id,
+       d.usuario_id,
+       d.fecha,
+       substr(d.fecha, 1, 7)                AS mes,
+       d.concepto,
+       d.categoria,
+       COALESCE(c.nombre, d.categoria)      AS categoria_nombre,
+       d.presupuesto,
+       CASE WHEN d.cerrado_por IN ('compra', 'otra_compra')  -- ya comprado, vale con lo que se pagó y no con lo planeado
+            THEN (SELECT t.medio_pago FROM transacciones t
+                  WHERE t.usuario_id = d.usuario_id AND t.tipo = 'gasto'
+                    AND t.plan_id = iif(d.cerrado_por = 'compra', d.id, d.va_con)
+                  ORDER BY t.fecha DESC, t.id DESC LIMIT 1)
+            ELSE d.medio_pago END           AS medio_pago,
+       d.hecho,
+       iif(d.hecho, d.van, NULL)            AS gastado,
+       iif(d.hecho, d.presupuesto - d.van, NULL) AS diferencia,
+       CASE WHEN NOT d.hecho THEN 'pendiente'
+            WHEN d.presupuesto - d.van >= 1 THEN 'ahorrado'
+            WHEN d.presupuesto - d.van > -1 THEN 'justo'
+            ELSE 'deficit' END              AS estado,
+       NULL                                 AS se_paga_el,  -- llega con la factura de la tarjeta, en la fase 6
+       d.nota,
+       iif(d.hecho, d.cuenta_en, NULL)      AS cuenta_en,
+       d.cerrado_por
+FROM detalle d
+LEFT JOIN categorias c ON c.clave = d.categoria;
+
+DROP VIEW IF EXISTS v_plan_mes;
+CREATE VIEW v_plan_mes AS {PASOS_PLAN},
+excel AS (  -- de qué día a qué día va el plan. Con las fechas del Excel: mover algo en el bot no lo alarga
+    SELECT usuario_id, MIN(fecha) AS primero, MAX(date(fecha, iif(semanal, '+6', '+0') || ' days')) AS ultimo
+    FROM plan
+    GROUP BY usuario_id
+),
+contados AS (  -- los meses en que se cuenta lo de fuera del plan. Con menos de 3 cosas es un recordatorio, no un plan
+    SELECT p.usuario_id, substr(p.fecha, 1, 7) AS mes,
+           max(e.primero, substr(p.fecha, 1, 7) || '-01')                            AS desde,
+           min(e.ultimo, date(substr(p.fecha, 1, 7) || '-01', '+1 month', '-1 day')) AS hasta
+    FROM plan p
+    JOIN excel e ON e.usuario_id = p.usuario_id
+    GROUP BY p.usuario_id, substr(p.fecha, 1, 7)
+    HAVING COUNT(*) >= 3
+),
+partes AS (  -- lo de cada mes, en renglones que después se suman
+    SELECT usuario_id, substr(fecha, 1, 7) AS mes, 1 AS planeados, hecho AS hechos, sin_revisar, 0 AS presupuesto,
+           0 AS gastado, 0 AS descartado, 0 AS fuera, 0 AS fuera_cuantos, 0 AS en_curso_gastado, 0 AS en_curso_presupuesto
+    FROM detalle
+    UNION ALL
+    SELECT usuario_id, cuenta_en, 0, 0, 0, iif(hecho, presupuesto, 0), iif(hecho, van, 0),
+           iif(cerrado_por IS 'no_lo_hare', presupuesto, 0), 0, 0, iif(hecho, 0, van), iif(hecho, 0, presupuesto)
+    FROM detalle
+    WHERE cuenta_en IS NOT NULL
+    UNION ALL
+    SELECT m.usuario_id, m.mes, 0, 0, 0, 0, 0, 0, t.monto, 1, 0, 0
+    FROM contados m
+    JOIN transacciones t ON t.usuario_id = m.usuario_id AND date(t.fecha) BETWEEN m.desde AND m.hasta
+    WHERE t.tipo = 'gasto' AND NOT EXISTS (SELECT 1 FROM plan p WHERE p.id = t.plan_id AND p.usuario_id = t.usuario_id)
+)
+SELECT s.usuario_id,
+       s.mes,
+       SUM(s.planeados)                                         AS planeados,
+       SUM(s.hechos)                                            AS hechos,
+       SUM(s.sin_revisar)                                       AS sin_revisar,
+       SUM(s.presupuesto)                                       AS presupuesto,
+       SUM(s.gastado)                                           AS gastado,
+       SUM(s.descartado)                                        AS descartado,
+       SUM(s.fuera)                                             AS fuera,
+       SUM(s.fuera_cuantos)                                     AS fuera_cuantos,
+       m.desde                                                  AS fuera_desde,
+       m.hasta                                                  AS fuera_hasta,
+       SUM(s.presupuesto) - SUM(s.gastado) - SUM(s.fuera)       AS ahorro,
+       SUM(s.en_curso_gastado)                                  AS en_curso_gastado,
+       SUM(s.en_curso_presupuesto)                              AS en_curso_presupuesto
+FROM partes s
+LEFT JOIN contados m ON m.usuario_id = s.usuario_id AND m.mes = s.mes
+GROUP BY s.usuario_id, s.mes;
 """
 
 
@@ -245,7 +349,7 @@ def crear_esquema(con: sqlite3.Connection) -> None:
     ejecutar_sql(con, TABLAS)
     agregar_columnas(con)
     sincronizar_categorias(con)
-    ejecutar_sql(con, VISTAS + VISTA_PLAN)
+    ejecutar_sql(con, VISTAS + VISTAS_PLAN)
     if version(con) < VERSION:  # nunca bajar el número: podría ser una base de una versión más nueva
         con.execute(f"PRAGMA user_version = {VERSION}")
 
@@ -596,6 +700,13 @@ def plan(usuario_id: int) -> list[dict]:
         return [dict(f) for f in filas]
 
 
+def plan_mes(usuario_id: int, mes: str) -> dict | None:
+    """Cuánto ahorra en un mes del plan, con los mismos números que lee el dashboard. None si ese mes no hay nada."""
+    with conectar() as con:
+        fila = con.execute("SELECT * FROM v_plan_mes WHERE usuario_id = ? AND mes = ?", (usuario_id, mes)).fetchone()
+    return dict(fila) if fila else None
+
+
 def _del_plan(con: sqlite3.Connection, usuario_id: int, plan_id: int) -> dict | None:
     fila = con.execute("SELECT * FROM plan_detalle WHERE usuario_id = ? AND id = ?", (usuario_id, plan_id)).fetchone()
     return dict(fila) if fila else None
@@ -654,10 +765,10 @@ def _identidad(gasto: dict) -> tuple[str, str]:
 
 def _comparar_plan(con: sqlite3.Connection, usuario_id: int, gastos: list[dict], sin_entender: list[dict]) -> dict:
     guardados = {_identidad(f): dict(f) for f in con.execute(
-        """SELECT p.*, (SELECT COUNT(*) FROM transacciones t WHERE t.plan_id = p.id AND t.usuario_id = p.usuario_id)
-                       AS compras
-           FROM plan p WHERE p.usuario_id = ? ORDER BY p.fecha, p.id""", (usuario_id,))}
-    cambios = {"nuevos": [], "cambian": [], "iguales": [], "salen": [], "con_compras": []}
+        """SELECT p.*, d.compras, d.cerrado_por
+           FROM plan p JOIN plan_detalle d ON d.usuario_id = p.usuario_id AND d.id = p.id
+           WHERE p.usuario_id = ? ORDER BY p.fecha, p.id""", (usuario_id,))}
+    cambios = {"nuevos": [], "cambian": [], "iguales": [], "salen": [], "se_quedan": []}
     for gasto in gastos:
         antes = guardados.pop(_identidad(gasto), None)
         if antes is None:
@@ -669,7 +780,7 @@ def _comparar_plan(con: sqlite3.Connection, usuario_id: int, gastos: list[dict],
     # Los que quedan no vienen entre los gastos del Excel
     siguen = {_identidad(fila) for fila in sin_entender}  # están, pero esta vez no se entendieron: no se tocan
     for identidad, antes in guardados.items():
-        destino = "iguales" if identidad in siguen else "con_compras" if antes["compras"] else "salen"
+        destino = "iguales" if identidad in siguen else "se_quedan" if antes["compras"] or antes["cerrado_por"] else "salen"
         cambios[destino].append(antes)
     return cambios
 
@@ -681,8 +792,9 @@ def comparar_plan(usuario_id: int, gastos: list[dict], sin_entender: list[dict])
 
 
 def guardar_plan(usuario_id: int, gastos: list[dict], sin_entender: list[dict]) -> None:
-    """Deja el plan como viene en el Excel. Lo que ya no está en el Excel sale del plan, salvo que tenga compras
-    unidas. Lo corregido en el bot va en sus propias columnas, y aquí no se tocan. Todo o nada."""
+    """Deja el plan como viene en el Excel. Lo que ya no está en el Excel sale del plan, salvo que tenga compras unidas o
+    que ya esté cerrado: sin eso, cambiaría la cuenta de los meses que pasaron. Lo corregido en el bot va en sus propias
+    columnas, y aquí no se tocan. Todo o nada."""
     with conectar() as con:
         con.execute("BEGIN IMMEDIATE")
         cambios = _comparar_plan(con, usuario_id, gastos, sin_entender)
