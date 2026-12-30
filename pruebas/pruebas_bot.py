@@ -5592,24 +5592,57 @@ async def prueba_aviso_de_la_tasa():
 
 
 async def prueba_botones_de_otras_facturas():
-    """Las demás facturas salen en botones, aunque sean muchas."""
+    """Las demás facturas salen en botones, de a tres. Con «Ver más» se llega a todas."""
     base_nueva()
     reloj_de_la_base("2026-12-30")
-    mi_tarjeta()
+    mi_tarjeta(28, 5)
+
+    async def recorre(r):
+        """Las facturas que van saliendo en los botones al tocar «Ver más», hasta que vuelven las primeras."""
+        primeras, vistas = botones(r), []
+        for _ in range(40):  # con tope: un error no puede dejar la prueba dando vueltas
+            vistas += [datos[8:] for fila in botones(r) for texto, datos in fila.items() if texto != "Ver más" and datos.startswith("tarjeta:")]
+            nuevo = await responde(r, "Ver más")
+            if nuevo or botones(r) == primeras:
+                return vistas
+        return []
+    meses = [f"{2027 + n // 12}-{n % 12 + 1:02d}" for n in range(48)]
     with dia(2026, 12, 30):
-        for corte, pago, mes in ((20, 10, 13), (28, 5, 40)):
-            db.fijar_tarjeta(ADMIN, corte, pago, "2026-12-30")
-            db.fijar_saldo(ADMIN, "2027-02", mes)
-        for n in range(3, 13):
-            db.fijar_saldo(ADMIN, f"2027-{n:02d}", 1000)
-        for n in range(1, 10):
-            db.fijar_saldo(ADMIN, f"2028-{n:02d}", 1000)
+        for mes in meses[1:5]:
+            db.fijar_saldo(ADMIN, mes, 1000)
+        r = await orden_a(bot.ver_tarjeta)  # las de enero y febrero salen en el mensaje
+        revisar(botones(r) == [{"5 de marzo": "tarjeta:2027-03", "5 de abril": "tarjeta:2027-04"}, {"5 de mayo": "tarjeta:2027-05"}],
+                "si son tres salen todas, de a dos por fila")
         db.fijar_saldo(ADMIN, "2026-12", 1000)  # la del 5 de diciembre ya se pagó
+        a_credito(3600000, el(30), 36)
+        texto = (await orden_a(bot.ver_tarjeta)).text
         r = await orden_a(bot.ver_tarjeta)
-        fechas = [texto for fila in botones(r) for texto in fila]
-        revisar(len(fechas) == 12 and [len(fila) for fila in botones(r)] == [2] * 6
-                and fechas[:5] == ["5 de marzo", "5 de abril", "5 de mayo", "5 de junio", "5 de julio de 2027"],
-                "salen de a dos, máximo doce, con el año si quedan lejos y sin las que ya se pagaron")
+        revisar(botones(r) == [{"5 de marzo": "tarjeta:2027-03", "5 de abril": "tarjeta:2027-04"}, {"5 de mayo": "tarjeta:2027-05", "Ver más": "tarjeta::3"}],
+                "con una compra a 36 cuotas salen las 3 siguientes y «Ver más», sin las que ya se pagaron")
+        doble = toca_boton(r, boton="Ver más")
+        nuevo = await responde(r, "Ver más")
+        siguen = [{"5 de junio": "tarjeta:2027-06", "5 de julio de 2027": "tarjeta:2027-07"}, {"5 de agosto de 2027": "tarjeta:2027-08", "Ver más": "tarjeta::6"}]
+        revisar(nuevo is None and r.text == texto and botones(r) == siguen, "«Ver más» cambia los botones en el mismo mensaje. Las que quedan lejos dicen el año")
+        await atiende_boton(doble)
+        revisar(botones(r) == siguen, "un doble toque no se salta ninguna")
+        r = await orden_a(bot.ver_tarjeta)
+        revisar(await recorre(r) == meses[2:37] and r.text == texto, "tocándolo se llega a todas, en orden y sin repetir. Después de la última, vuelven las primeras")
+        r = await orden_a(bot.ver_tarjeta, "5")
+        texto = r.text
+        revisar(botones(r)[1] == {"5 de marzo": "tarjeta:2027-03", "Ver más": "tarjeta:2027-05:3"}
+                and await recorre(r) == [mes for mes in meses[:37] if mes != "2027-05"] and r.text == texto,
+                "desde una sola factura también, y el mensaje sigue siendo de esa")
+
+        compra(8000, el(30))
+        r = await orden_a(bot.ver_tarjeta)
+        await responde(r, "Ver más")
+        revisar("Completarlo" in str(botones(r)) and "5 de junio" in str(botones(r)), "los demás botones no se van")
+        r = await orden_a(bot.ver_tarjeta)
+        await atiende_boton(toca_boton(r, boton="Ver más"))
+        db.borrar_movimiento(ADMIN, next(m["id"] for m in db.ultimos(ADMIN, 9) if m["cuotas"] == 36))
+        await responde(r, "Ver más")
+        revisar(botones(r)[:2] == [{"5 de marzo": "tarjeta:2027-03", "5 de abril": "tarjeta:2027-04"}, {"5 de mayo": "tarjeta:2027-05"}],
+                "si ya no hay tantas, vuelve a las primeras")
         revisar([bot.dia_largo(cuando) for cuando in ("2027-06-28", "2027-06-29", "2026-07-03", "2026-07-02")]
                 == ["28 de junio", "29 de junio de 2027", "3 de julio", "2 de julio de 2026"], "lejos es a más de 180 días, antes o después")
 
@@ -5626,12 +5659,16 @@ async def prueba_botones_de_la_factura():
         c, u = contexto(), escribe("/tarjeta", ANA)
         await elige(r, "10 de marzo", ANA, c=c)
         await bot.ver_tarjeta(u, c)
-        revisar(avisos(c) == [] and u.message.enviados == [], "y si no tiene acceso, nada, ni con el botón ni con el comando")
+        ver_mas = toca("tarjeta::3", ANA)
+        await atiende_boton(ver_mas, c)
+        revisar(avisos(c) == [] and u.message.enviados == [] and ver_mas.callback_query.edit_message_text.await_count == 0,
+                "y si no tiene acceso, nada, ni con los botones ni con el comando")
         revisar("bot privado" in await comando(bot.ver_tarjeta, uid=LAURA), "a quien nunca ha escrito le dice que pida acceso")
-        for datos in ("tarjeta:", "tarjeta:2027", "tarjeta:2027-13", "tarjeta:x:y"):
+        for datos in ("tarjeta:", "tarjeta:2027", "tarjeta:2027-13", "tarjeta:x:y", "tarjeta:2027-13:3", "tarjeta::", "tarjeta::x", "tarjeta:2027-03:-3"):
             c, b = contexto(), toca(datos)
             await atiende_boton(b, c)
-            revisar(avisos(c) == [] and b.callback_query.answer.await_count == 1, f"un botón raro ({datos}) no hace nada")
+            revisar(avisos(c) == [] and b.callback_query.answer.await_count == 1 and aviso_de(b) == (None, False)
+                    and b.callback_query.edit_message_text.await_count == 0, f"un botón raro ({datos}) no hace nada")
         with patch.object(db, "facturas", side_effect=sqlite3.OperationalError("database is locked")), TestLog("bot") as log:
             b = await elige(r, "10 de marzo")
         revisar(aviso_de(b) == ("No pude calcular esa factura. Intenta de nuevo.", True) and "No pude mostrar la factura" in log.texto

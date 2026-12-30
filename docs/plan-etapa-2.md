@@ -292,7 +292,7 @@ La cuenta la hace la vista `v_tarjeta`. `/tarjeta` lee de ahí y el dashboard ta
 - Si ese día cae a mitad de una factura, ella dice qué días no suma y el comando para completarla. Pasa al corregir los días de la tarjeta, y la respuesta de `/tarjeta corte` también lo ofrece. Sin saldo escrito sale así: «⚠️ Falta lo del 18 al 20 dic, porque sumo desde el 21 dic. Para completarla: /tarjeta desde 18/12». Con saldo, dice que van ahí: el bot no puede saberlo, y sumarlos los contaría dos veces.
 - `/tarjeta saldo 180000 2`: lo que llega en la factura de febrero y no está en el bot, como cuotas viejas y seguro. Hay un saldo por factura, y el 0 también es una respuesta: no trae nada más, por ejemplo porque ya la pagaste. Si tampoco tiene compras, no sale.
 - Si falta el saldo de la primera factura que muestra, dice «Tu saldo: sin escribir», para que el total no parezca completo, y cómo escribirlo. El de las siguientes no lo pide.
-- `/tarjeta 3` muestra solo la que se paga en marzo. Los botones de «Otras facturas» hacen lo mismo.
+- `/tarjeta 3` muestra solo la que se paga en marzo. Los botones de «Otras facturas» hacen lo mismo. Salen las 3 siguientes, y «Ver más» las cambia por las que siguen: una compra a 36 cuotas trae 35.
 - **Pendientes del plan** es lo planeado con crédito, y se supone a 1 cuota. Lo que va a medias y lo semanal suman solo lo que les falta. Lo hecho, «No lo haré» y «Iba en otra compra» no suman, y una compra que cubrió dos cosas cuenta una sola vez.
 - **Lo atrasado** se suma en la factura abierta, porque se compraría hoy: si ya cerró, los pendientes son 0. Una semana que terminó ya no se va a comprar, así que no suma en ninguna y solo cuenta en el aviso ⏰.
 - Si la tasa es de un mes anterior, dice de cuál.
@@ -326,6 +326,7 @@ El resumen del día 1 termina con los intereses de la próxima factura, si los t
 - Corregir los días de la tarjeta: qué factura queda a medias, qué días le faltan, y que el comando que ofrece la complete.
 - Lo atrasado pasa a la factura abierta, y una semana que terminó no suma en ninguna.
 - `v_tarjeta` da lo mismo que una cuenta hecha aparte, día por día, con días de corte, compras, cuotas, tasas, saldos y planes al azar de dos personas en la misma base. También `se_paga_el` y las consultas que usa `/tarjeta`: si algo de una se mezcla con lo de la otra, se nota.
+- «Otras facturas»: con «Ver más» se llega a todas, sin repetir ni saltarse ninguna.
 - «Completarlos»: el recorrido entero, saltar, cambiar, doble toque, un gasto que borraste a mitad de camino y una falla de la base.
 
 **Riesgos:**

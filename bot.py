@@ -73,6 +73,7 @@ MAX_TRANSCRIPCION = 500     # letras de una nota de voz que se muestran de vuelt
 MAX_MENSAJE = 4000          # letras; Telegram recibe hasta 4.096
 MAX_BOTON = 40              # letras que caben en un botón, en un celular angosto
 MAX_OPCIONES = 3            # cosas del plan que se ofrecen a la vez
+MAX_FACTURAS = 3            # las que salen a la vez en «Otras facturas»
 MESES = ["", "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
          "septiembre", "octubre", "noviembre", "diciembre"]
 SALUDOS = {"hola", "hola tú", "hola gemini", "hola bot", "buenas", "buenos dias", "buenos días",
@@ -2249,9 +2250,19 @@ def avisos_tasa(uid: int, facturas: list[dict]) -> list[str]:
     return lineas[-3:]  # las más recientes: con años de compras a cuotas, el mensaje no puede crecer sin fin
 
 
-def mensaje_tarjeta(uid: int, mes: str | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
+def botones_facturas(fechas: list[str], mes: str | None, desde: int) -> list[list[InlineKeyboardButton]]:
+    """Las otras facturas, de a tres: una compra a 36 cuotas trae 35. «Ver más» lleva a las que siguen."""
+    desde = desde if desde < len(fechas) else 0  # después de las últimas, otra vez las primeras
+    hasta = desde + MAX_FACTURAS
+    botones = [InlineKeyboardButton(dia_largo(fecha), callback_data=f"tarjeta:{db.mes_de(fecha)}") for fecha in fechas[desde:hasta]]
+    if len(fechas) > MAX_FACTURAS:
+        botones.append(InlineKeyboardButton("Ver más", callback_data=f"tarjeta:{mes or ''}:{hasta}"))
+    return [botones[i:i + 2] for i in range(0, len(botones), 2)]
+
+
+def mensaje_tarjeta(uid: int, mes: str | None = None, otras_desde: int = 0) -> tuple[str, InlineKeyboardMarkup | None]:
     """Las facturas por pagar, hasta la de lo que se compra hoy, o solo la que se paga ese mes. Debajo va lo que falta para que
-    la cuenta dé, y las otras facturas en botones."""
+    la cuenta dé, y las otras facturas en botones. 'otras_desde' es por cuál de ellas va, si tocó «Ver más»."""
     sin_pagar = por_pagar(uid)
     if not sin_pagar:
         return COMO_TARJETA, None
@@ -2265,8 +2276,7 @@ def mensaje_tarjeta(uid: int, mes: str | None = None) -> tuple[str, InlineKeyboa
         atrasadas = sum(p["sin_revisar"] and p["medio_pago"] == "tarjeta" for p in db.plan(uid))
     partes.append(avisos_factura(uid, faltan, atrasadas, facturas))
     otras = [f["fecha_pago"] for f in db.facturas(uid) if f["fecha_pago"] >= str(hoy()) and f["fecha_pago"] not in fechas]
-    botones = [InlineKeyboardButton(dia_largo(fecha), callback_data=f"tarjeta:{db.mes_de(fecha)}") for fecha in otras[:12]]
-    filas = [botones[i:i + 2] for i in range(0, len(botones), 2)]
+    filas = botones_facturas(otras, mes, otras_desde)
     if faltan:
         texto = "Completarlo" if len(faltan) == 1 else f"Completarlos ({len(faltan)})"
         filas.append([InlineKeyboardButton(texto, callback_data=f"completar:{mes or ''}")])
@@ -2373,23 +2383,28 @@ async def ver_tarjeta(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def responder_tarjeta(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Los botones con las otras facturas, debajo de /tarjeta: cada uno muestra la suya en un mensaje nuevo."""
+    """Los botones con las otras facturas, debajo de /tarjeta: cada uno muestra la suya en un mensaje nuevo. «Ver más» lleva por
+    dentro tarjeta:<el mes, si el mensaje es de una sola>:<desde cuál sigue>, y cambia los botones del mismo mensaje."""
     consulta = update.callback_query
     uid = consulta.from_user.id
     try:
-        mes = consulta.data.partition(":")[2]
-        datetime.date.fromisoformat(f"{mes}-01")
+        mes, ver_mas, desde = consulta.data.removeprefix("tarjeta:").partition(":")
+        if mes or not ver_mas:
+            datetime.date.fromisoformat(f"{mes}-01")
+        desde = leer_id(desde) if ver_mas else 0
     except ValueError:
         await contestar(consulta)
         return
     try:
-        mensaje = mensaje_tarjeta(uid, mes) if esta_activa(uid) else None
+        mensaje = mensaje_tarjeta(uid, mes, desde) if esta_activa(uid) else None
     except Exception:
         log.exception("No pude mostrar la factura de %s", uid)
         await contestar(consulta, "No pude calcular esa factura. Intenta de nuevo.", alerta=True)
         return
     await contestar(consulta)
-    if mensaje:
+    if mensaje and ver_mas:
+        await cambiar_mensaje(context, consulta, *mensaje)
+    elif mensaje:
         await enviar(context, uid, mensaje[0], reply_markup=mensaje[1])
 
 
