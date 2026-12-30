@@ -321,6 +321,7 @@ El resumen del día 1 termina con los intereses de la próxima factura, si los t
 **Pruebas:**
 
 - El día del corte y el siguiente; cambio de año; cortes 29, 30 y 31 en febrero; corte 5 con pago 25; dos personas con días distintos.
+- La vista trae las mismas facturas por pagar que muestra `/tarjeta`, también las que van en $0.
 - Una factura cerrada; una compra a 3 cuotas repartida en 3 facturas; nada anterior a la fecha se suma.
 - Corregir los días de la tarjeta: qué factura queda a medias, qué días le faltan, y que el comando que ofrece la complete.
 - Lo atrasado pasa a la factura abierta, y una semana que terminó no suma en ninguna.
@@ -390,7 +391,8 @@ El dashboard abre la base solo para leer, y debe correr con el mismo usuario del
   - `fuera`, `fuera_cuantos`, `fuera_desde` y `fuera_hasta`: los gastos que no estaban en el plan, cuántos son, y desde qué día y hasta cuál se cuentan. Si ese mes no se cuentan, los dos días van en NULL.
   - `ahorro`: presupuesto − gastado − fuera. Negativo es déficit.
   - `en_curso_gastado` y `en_curso_presupuesto`: lo que va a medias.
-- **`v_tarjeta`**, una fila por factura que tenga algo, también las que ya se pagaron. Va en pesos enteros: el total da lo mismo que sumar lo que se ve.
+- **`v_tarjeta`**, una fila por factura, también las que ya se pagaron. Va en pesos enteros: el total da lo mismo que sumar lo que se ve.
+  - Salen las que tienen algo y, aunque vayan en $0, las dos que muestra `/tarjeta`: la abierta y, hasta el día en que se paga, la que ya cerró sin saldo escrito.
   - `fecha_pago`, `corte_desde` y `corte_hasta`: cuándo se paga, y las compras de qué días trae.
   - `saldo_previo`: tu saldo más las cuotas siguientes de compras ya registradas. Las dos partes también van solas, en `tu_saldo` y `cuotas_anteriores`. Si `tu_saldo` es NULL, falta escribirlo; si es 0, no trae nada más.
   - `compras`: la primera cuota de lo comprado en ese corte. `pendientes_plan`: lo que falta por comprar del plan (0 si ya cerró).

@@ -368,6 +368,10 @@ GROUP BY s.usuario_id, s.mes;
 DROP VIEW IF EXISTS v_tarjeta;
 CREATE VIEW v_tarjeta AS {PASOS_PLAN},
 {PASO_TARJETAS},
+abiertas AS (  -- en qué factura va lo que se compra hoy
+    SELECT p.*, {_cuando_cierra("date('now', '-5 hours')")} AS abierta
+    FROM tarjetas p
+),
 numeros(n) AS (  -- del 0 al 59, para repartir las compras: el bot recibe hasta 60 cuotas
     SELECT 0 UNION ALL SELECT n + 1 FROM numeros WHERE n < 59
 ),
@@ -402,6 +406,10 @@ partes AS (  -- lo de cada factura, en renglones que después se suman
     FROM tarjetas p
     JOIN detalle d ON d.usuario_id = p.usuario_id
     WHERE NOT d.hecho AND d.medio_pago = 'tarjeta' AND d.dia_compra IS NOT NULL
+    UNION ALL  -- la abierta y la anterior, por si no traen nada: el WHERE del final dice cuándo salen así
+    SELECT p.usuario_id, date(p.abierta, '-' || k.n || ' months'), NULL, 0, 0, 0, 0
+    FROM abiertas p
+    JOIN numeros k ON k.n < 2
 ),
 facturas AS (  -- en pesos, sin centavos: así el total siempre da lo mismo que sumar a mano lo que se ve
     SELECT p.*, s.cierra,
@@ -411,7 +419,7 @@ facturas AS (  -- en pesos, sin centavos: así el total siempre da lo mismo que 
            ROUND(SUM(s.pendientes))   AS pendientes_plan,
            ROUND(SUM(s.interes))      AS intereses
     FROM partes s
-    JOIN tarjetas p ON p.usuario_id = s.usuario_id
+    JOIN abiertas p ON p.usuario_id = s.usuario_id
     GROUP BY p.usuario_id, s.cierra
 )
 SELECT p.usuario_id,
@@ -424,7 +432,11 @@ SELECT p.usuario_id,
        p.tu_saldo,
        p.cuotas_anteriores
 FROM facturas p
-WHERE COALESCE(p.tu_saldo, 0) + p.cuotas_anteriores + p.compras + p.pendientes_plan > 0;
+-- Salen las que tienen algo y la abierta. También la que ya cerró, hasta el día en que se paga, si falta escribir su saldo:
+-- con 0 no, porque la persona ya dijo que no trae nada más
+WHERE COALESCE(p.tu_saldo, 0) + p.cuotas_anteriores + p.compras + p.pendientes_plan > 0
+   OR p.cierra = p.abierta
+   OR (p.cierra < p.abierta AND p.tu_saldo IS NULL AND {_fecha_pago('p.cierra')} >= date('now', '-5 hours'));
 """
 
 
@@ -1110,7 +1122,7 @@ def fijar_saldo(usuario_id: int, mes: str, saldo: float) -> None:
 
 
 def facturas(usuario_id: int) -> list[dict]:
-    """Las facturas que tienen algo, por fecha, como las lee el dashboard."""
+    """Las facturas que trae v_tarjeta, por fecha, como las lee el dashboard."""
     with conectar() as con:
         filas = con.execute("SELECT * FROM v_tarjeta WHERE usuario_id = ? ORDER BY fecha_pago", (usuario_id,))
         return [dict(f) for f in filas]

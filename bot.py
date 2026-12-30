@@ -2147,15 +2147,12 @@ COMO_TARJETA = ("💳 Te digo cuánto va tu factura si me cuentas qué día cort
 
 def por_pagar(uid: int) -> list[dict]:
     """Las facturas que no se han pagado, hasta la de lo que se compra hoy: una o dos. Ninguna si no ha dicho los días de su
-    tarjeta. La que ya cerró no sale si la persona dijo que no trae nada más y tampoco tiene compras: quizá ya la pagó."""
+    tarjeta. v_tarjeta sabe cuándo sale la que ya cerró, y así el dashboard muestra las mismas."""
     dia = str(hoy())
     abierta = db.factura(uid, dia=dia)
     if abierta is None:
         return []
-    anterior = db.factura(uid, mes=db.mes_anterior(db.mes_de(abierta["fecha_pago"])))
-    if anterior["fecha_pago"] >= dia and (anterior["total_estimado"] or anterior["tu_saldo"] is None):
-        return [anterior, abierta]
-    return [abierta]
+    return [f for f in db.facturas(uid) if dia <= f["fecha_pago"] < abierta["fecha_pago"]] + [abierta]
 
 
 def dias_sin_sumar(f: dict, desde: str) -> str | None:
