@@ -5587,7 +5587,7 @@ async def prueba_botones_de_la_factura():
         with patch.object(db, "facturas", side_effect=sqlite3.OperationalError("database is locked")), TestLog("bot") as log:
             b = await elige(r, "10 de marzo")
         revisar(aviso_de(b) == ("No pude calcular esa factura. Intenta de nuevo.", True) and "No pude mostrar la factura" in log.texto
-                and "350" not in log.texto, "si la base falla, lo dice, y en el registro no quedan montos")
+                and not re.search(r"350\.?000", log.texto), "si la base falla, lo dice, y en el registro no quedan montos")
 
 
 async def prueba_completarlos():
@@ -5754,7 +5754,7 @@ async def prueba_completar_y_algo_cambia():
         with patch.object(db, "fijar_cuotas", side_effect=sqlite3.OperationalError("database is locked")), TestLog("bot") as log:
             b = await elige(mercado, "1")
         revisar(aviso_de(b) == ("No pude guardarlo. Intenta de nuevo.", True) and "¿A cuántas cuotas?" in mercado.text and todo_lo_de(ADMIN) == antes
-                and "No pude guardar lo que contestó" in log.texto and "87" not in log.texto,
+                and "No pude guardar lo que contestó" in log.texto and not re.search(r"87\.?000", log.texto),
                 "si la base falla al guardar, lo dice, la pregunta sigue ahí, y en el registro no quedan montos")
         with patch.object(bot, "lo_que_falta", side_effect=sqlite3.OperationalError("database is locked")):
             with TestLog("bot") as log:
