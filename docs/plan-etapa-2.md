@@ -335,10 +335,12 @@ Todas las vistas llevan `usuario_id`. `v_movimientos` no cambia.
 
 El dashboard abre la base solo para leer, y debe correr con el mismo usuario del bot. Aunque solo lea, SQLite crea dos archivos al lado de la base (`-wal` y `-shm`): si quedan a nombre de otro usuario, el bot no puede guardar.
 
-- **`v_plan`**, una fila por cosa del plan: id, fecha, mes, concepto, categoria, categoria_nombre, presupuesto, medio_pago, hecho (1 o 0), gastado y diferencia (presupuesto − gastado), estado (pendiente, ahorrado, justo, deficit), se_paga_el (NULL hasta la fase 6, y si no es con tarjeta), nota, cuenta_en y cerrado_por. Cuando está hecho, `medio_pago` y `se_paga_el` son los reales.
+- **`v_plan`**, una fila por cosa del plan: id, fecha, mes, concepto, categoria, categoria_nombre, presupuesto, medio_pago, hecho (1 o 0), gastado y diferencia (presupuesto − gastado), estado (pendiente, ahorrado, justo, deficit), se_paga_el (NULL hasta la fase 6, y si no es con tarjeta), nota, cuenta_en, cerrado_por, semanal (1 o 0), van y sin_revisar (1 o 0). Cuando está hecho, `medio_pago` y `se_paga_el` son los reales.
   - Mientras no esté hecho, gastado, diferencia, cuenta_en y cerrado_por van en NULL.
   - `cerrado_por` dice cómo se cerró: `compra`, `otra_compra` («Iba en otra compra») o `no_lo_hare`.
   - `cuenta_en` es el mes en que suma su plata: el de su última compra o, si es «No lo haré», el que tenía planeado.
+  - `van` es cuánto suman sus compras, esté hecha o no. Sin compras, 0.
+  - `sin_revisar` es 1 si ya pasó y sigue pendiente. Lo semanal pasa cuando terminan sus 7 días.
 - **`v_plan_mes`**, una fila por persona y mes. Es la cuenta de `/plan`, ya hecha: el dashboard solo la muestra.
   - `planeados`, `hechos` y `sin_revisar`: las cosas del plan de ese mes, cuántas están hechas, y cuántas ya pasaron y siguen pendientes.
   - `presupuesto` y `gastado`: solo de lo hecho que cuenta en ese mes. `descartado` es la parte de ese presupuesto que es de «No lo haré».

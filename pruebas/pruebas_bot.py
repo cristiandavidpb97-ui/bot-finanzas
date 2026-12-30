@@ -2174,14 +2174,20 @@ async def prueba_v_plan():
         con.execute("""INSERT INTO transacciones (fecha, tipo, subtipo, monto, usuario_id, plan_id, medio_pago)
                        VALUES ('2027-03-01', 'ingreso', 'salario', 10, ?, ?, 'otro')""", (ADMIN, numero["Ahorro"]))
     filas = vista("v_plan", clave="concepto")
-    revisar(set(filas["Nada"]) == {
+    revisar(list(filas["Nada"]) == [
         "id", "usuario_id", "fecha", "mes", "concepto", "categoria", "categoria_nombre", "presupuesto", "medio_pago", "hecho",
-        "gastado", "diferencia", "estado", "se_paga_el", "nota", "cuenta_en", "cerrado_por"}, "trae las columnas que espera el dashboard")
+        "gastado", "diferencia", "estado", "se_paga_el", "nota", "cuenta_en", "cerrado_por", "semanal", "van", "sin_revisar"],
+        "trae las columnas que espera el dashboard: las de antes en su orden, y las nuevas al final")
     revisar(filas["Nada"] == {
         "id": numero["Nada"], "usuario_id": ADMIN, "fecha": "2026-12-28", "mes": "2026-12", "concepto": "Nada", "categoria": "salud",
         "categoria_nombre": "Salud y droguería", "presupuesto": 50000, "medio_pago": "tarjeta", "hecho": 0, "gastado": None,
         "diferencia": None, "estado": "pendiente", "se_paga_el": None, "nota": "La de la esquina", "cuenta_en": None,
-        "cerrado_por": None}, "lo que no se ha comprado está pendiente, y dice cómo se piensa pagar")
+        "cerrado_por": None, "semanal": 0, "van": 0, "sin_revisar": 0},
+        "lo que no se ha comprado está pendiente, y dice cómo se piensa pagar")
+    van = {concepto: f["van"] for concepto, f in filas.items() if f["van"]}
+    revisar(van == {"A medias": 20000, "Ahorro": 30000, "Justo": 50000, "Centavos": 33333, "Un peso menos": 49999, "Déficit": 50001,
+                    "Mercado (semana)": 9000, "Regalo abuelo": 90000}, "«van» suma sus compras, esté hecha o no. La que iba en otra compra, 0")
+    revisar([concepto for concepto, f in filas.items() if f["semanal"]] == ["Mercado (semana)"], "«semanal» dice cuáles duran 7 días")
 
     def dice(concepto):
         f = vista("v_plan", clave="concepto")[concepto]
@@ -2201,6 +2207,13 @@ async def prueba_v_plan():
             "«Iba en otra compra» gastó $0, y cuenta en el mes de esa compra")
     db.borrar_movimiento(ADMIN, regalo)
     revisar({dice(c)[0] for c in ("Regalo abuelo", "Regalo abuela")} == {"pendiente"}, "si esa compra se borra, las dos vuelven a quedar pendientes")
+
+    def sin_revisar(hoy):
+        reloj_de_la_base(hoy)
+        return {concepto for concepto, f in vista("v_plan", clave="concepto").items() if f["sin_revisar"]}
+    revisar([sin_revisar(d) for d in ("2026-12-28", "2026-12-29")] == [set(), {"Nada", "A medias", "Regalo abuelo", "Regalo abuela"}],
+            "«sin_revisar» es lo que ya pasó y sigue pendiente, aunque vaya a medias")
+    reloj_de_la_base("2026-12-21")
     compra(20000, "2027-01-05", numero["Regalo abuelo"])
     cierra("Regalo abuela", va_con=numero["Regalo abuelo"])
     revisar(dice("Regalo abuela")[0] == "pendiente", "y si la otra va a medias, tampoco está hecha")

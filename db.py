@@ -251,7 +251,10 @@ SELECT d.id,
        NULL                                 AS se_paga_el,  -- llega con la factura de la tarjeta, en la fase 6
        d.nota,
        iif(d.hecho, d.cuenta_en, NULL)      AS cuenta_en,
-       d.cerrado_por
+       d.cerrado_por,
+       d.semanal,
+       d.van,  -- a diferencia de 'gastado', también dice cuánto suma lo que va a medias
+       d.sin_revisar
 FROM detalle d
 LEFT JOIN categorias c ON c.clave = d.categoria;
 
