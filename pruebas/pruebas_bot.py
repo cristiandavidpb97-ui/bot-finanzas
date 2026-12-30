@@ -4,8 +4,6 @@ No se conectan a Telegram, a Gemini ni a Google, y no tocan tu finanzas.db: cada
 temporal con datos inventados. Tampoco dependen del día en que se corren. Desde la carpeta del bot:
 
     ./venv/bin/python pruebas/pruebas_bot.py
-
-Corren en varios procesos a la vez, y cada uno muestra lo suyo cuando termina.
 """
 import asyncio
 import atexit
@@ -36,6 +34,35 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+
+COPIAS = 3  # en cuántos procesos se reparten las pruebas. La Pi tiene cuatro núcleos: queda uno libre para el bot
+
+
+def en_otro_proceso(parte: int) -> subprocess.CompletedProcess:
+    """Abre este mismo programa para que corra una parte de las pruebas, y espera a que termine."""
+    return subprocess.run([sys.executable, __file__, str(parte)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def correr_todas() -> int:
+    """Corre todas las pruebas y devuelve cuántas cosas fallaron. Python usa un solo núcleo por programa, y así en la Pi se
+    podían pasar de los 5 minutos que les da actualizar.sh. Por eso las reparte en varias copias a la vez."""
+    print(f"Corriendo las pruebas en {COPIAS} procesos a la vez. Cada uno muestra lo suyo cuando termina.", flush=True)
+    cuantas = 0
+    with ThreadPoolExecutor(COPIAS) as hilos:
+        for copia in hilos.map(en_otro_proceso, range(COPIAS)):
+            print(copia.stdout, end="")
+            fallas = copia.stdout.count("  FALLA ")
+            if copia.returncode and not fallas:
+                print(f"  FALLA una de las copias se cayó antes de terminar (código {copia.returncode})")
+                fallas = 1
+            cuantas += fallas
+    return cuantas
+
+
+if __name__ == "__main__" and len(sys.argv) == 1:  # va antes de cargar las librerías: este proceso solo espera
+    total = correr_todas()
+    print("\n" + ("TODO BIEN" if not total else f"{total} FALLAS"))
+    sys.exit(1 if total else 0)
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="pruebas_bot_")
@@ -86,7 +113,6 @@ import probar_ia  # noqa: E402
 ADMIN, ANA, LAURA = 111111111, 222222222, 333333333
 UTC = datetime.timezone.utc
 FALLAS = []
-COPIAS = 4  # en cuántos procesos se reparten las pruebas
 _numero = itertools.count(1)
 
 
@@ -6540,7 +6566,7 @@ async def prueba_arranque():
 
 
 async def correr(parte: int) -> None:
-    """Corre los grupos que le tocan a una de las copias. Con 4, la primera corre el 1, el 5, el 9…"""
+    """Corre los grupos que le tocan a una de las copias: la primera corre el 1, el 4, el 7…"""
     grupos = [("Utilidades", prueba_utilidades), ("Base de datos", prueba_base), ("Acceso y permisos", prueba_acceso),
               ("Hora de Colombia", prueba_hora), ("Registrar", prueba_registrar), ("PISTAS", prueba_pistas),
               ("Solo un número", prueba_solo_un_numero), ("Medio de pago", prueba_medio_de_pago),
@@ -6603,30 +6629,6 @@ async def correr(parte: int) -> None:
             traceback.print_exc()
 
 
-def en_otro_proceso(parte: int) -> subprocess.CompletedProcess:
-    """Abre este mismo programa para que corra una parte, y espera a que termine."""
-    return subprocess.run([sys.executable, __file__, str(parte)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-
-
-def correr_todas() -> int:
-    """Corre todos los grupos y devuelve cuántas cosas fallaron. Python usa un solo núcleo por programa, y así en la Pi se
-    podían pasar de los 5 minutos que les da actualizar.sh. Con cuatro copias a la vez se usan los cuatro."""
-    cuantas = 0
-    with ThreadPoolExecutor(COPIAS) as hilos:
-        for copia in hilos.map(en_otro_proceso, range(COPIAS)):
-            print(copia.stdout, end="")
-            fallas = copia.stdout.count("  FALLA ")
-            if copia.returncode and not fallas:
-                print(f"  FALLA una de las copias se cayó antes de terminar (código {copia.returncode})")
-                fallas = 1
-            cuantas += fallas
-    return cuantas
-
-
-if __name__ == "__main__":
-    if len(sys.argv) > 1:  # esta es una de las copias
-        asyncio.run(correr(int(sys.argv[1])))
-        sys.exit(1 if FALLAS else 0)
-    total = correr_todas()
-    print("\n" + ("TODO BIEN" if not total else f"{total} FALLAS"))
-    sys.exit(1 if total else 0)
+if __name__ == "__main__":  # esta es una de las copias
+    asyncio.run(correr(int(sys.argv[1])))
+    sys.exit(1 if FALLAS else 0)
