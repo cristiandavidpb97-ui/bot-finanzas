@@ -1585,14 +1585,17 @@ def lista_deshecha(clave: str) -> tuple[str, InlineKeyboardMarkup]:
 
 def siguiente_paso(uid: int, despues_de: dict | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
     """Lo que sigue para ponerse al día: las parejas seguras, en una lista; después las semanas sin compras, en otra; y lo
-    demás de a uno, por fecha. Con 'despues_de' va directo a la pregunta que sigue de esa."""
+    demás de a uno, por fecha. Con 'despues_de' va directo a la pregunta que sigue de esa. Cuando no hay más, vuelve a mirar
+    si hay parejas seguras: un gasto que parecía de algo que ya cerró puede ser de su semana."""
     plan, quitadas = db.plan(uid), QUITADAS.get(uid, set())
     seguras, dudosas = parecidos.emparejar(plan, db.gastos_sueltos(uid), str(hoy()))
     faltan = [planeado for planeado in plan if planeado["sin_revisar"]]
-    if despues_de is None:
+    siguen = [planeado for planeado in faltan
+              if despues_de is None or (planeado["fecha"], planeado["id"]) > (despues_de["fecha"], despues_de["id"])]
+    if despues_de is None or not siguen:
         parejas = [(planeado, seguras[planeado["id"]]) for planeado in plan
                    if planeado["id"] in seguras and planeado["id"] not in quitadas]
-        semanas = [(planeado, []) for planeado in faltan
+        semanas = [(planeado, []) for planeado in siguen
                    if planeado["semanal"] and planeado["id"] not in {*seguras, *dudosas, *quitadas}]
         lista = parejas or (semanas if len(semanas) > 1 else [])
         del lista[MAX_GRUPO:]
@@ -1600,9 +1603,8 @@ def siguiente_paso(uid: int, despues_de: dict | None = None) -> tuple[str, Inlin
             lista.pop()
         if lista:
             return mostrar_lista(nueva_lista(uid, lista))
-    for planeado in faltan:
-        if despues_de is None or (planeado["fecha"], planeado["id"]) > (despues_de["fecha"], despues_de["id"]):
-            return pregunta_del_plan(planeado, seguras, dudosas)
+    if siguen:
+        return pregunta_del_plan(siguen[0], seguras, dudosas)
     if faltan:
         quedan = "Queda 1" if len(faltan) == 1 else f"Quedan {len(faltan)}"
         return (f"🔗 Eso era todo por ahora. {quedan} para después.",
@@ -1691,11 +1693,12 @@ def pregunta_del_plan(planeado: dict, seguras: dict, dudosas: dict) -> tuple[str
     def boton(texto: str, datos: str) -> InlineKeyboardButton:
         return InlineKeyboardButton(texto, callback_data=f"{datos}:{planeado['id']}")
     moverlo, despues = boton("Moverlo", "ver:fechas"), boton("Después", "ver:siguiente")
+    gastos, otras = dudosas.get(planeado["id"]) or (seguras.get(planeado["id"], []), [])
     if planeado["compras"]:  # ya le unió algo, y contestó «Faltan compras»
-        return (f"❓ {nombre_planeado(planeado)}\nVan {pesos(planeado['van'])} de {pesos(planeado['presupuesto'])}.",
+        texto = f"❓ {nombre_planeado(planeado)}\nVan {pesos(planeado['van'])} de {pesos(planeado['presupuesto'])}."
+        return (f"{texto}\n{que_se_parece(planeado, gastos, otras)}" if gastos else texto,
                 InlineKeyboardMarkup([[boton("Ya está completo", "rev:completo"), boton("Unir otro gasto", "ver:gastos")],
                                       [moverlo, despues]]))
-    gastos, otras = dudosas.get(planeado["id"]) or (seguras.get(planeado["id"], []), [])
     return (f"❓ {linea_pareja(planeado, [])}\n{que_se_parece(planeado, gastos, otras)}",
             InlineKeyboardMarkup([[boton("Ya lo pagué", "ver:gastos"), moverlo], [boton("No lo haré", "rev:no"), despues]]))
 
@@ -1709,7 +1712,7 @@ def que_se_parece(planeado: dict, gastos: list[dict], otras: list[dict]) -> str:
     texto, monto = f"Se parece {nombre_gasto(gastos[0])}", gastos[0]["monto"]
     if otras:
         return f"{texto}, pero también puede ser {' o '.join(nombre_planeado(otra) for otra in otras[:3])}."
-    if monto < planeado["presupuesto"] / 2:
+    if monto < planeado["presupuesto"] / 2 and not planeado["compras"]:  # si faltan compras, una pequeña es normal
         return f"{texto}, pero costó {pesos(monto)}: menos de la mitad."
     if monto > 2 * planeado["presupuesto"]:
         return f"{texto}, pero costó {pesos(monto)}: más del doble."

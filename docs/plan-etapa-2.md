@@ -185,8 +185,9 @@ Si algo del plan ya pasó y sigue pendiente, `/plan` trae el botón «Ponerse al
   - Costó entre la mitad y el doble de lo planeado.
   - Ningún otro gasto y ninguna otra cosa del plan se parecen igual. «Regalo sobrino 1» y «Regalo sobrino 2», del mismo valor, sí entran: da igual cuál va con cuál.
 - **En lo semanal** entran todas las compras de su categoría en sus 7 días, sin mirar el nombre ni el valor.
-  - Una sale de ahí si comparte más palabras con otra cosa del plan, hasta 7 días antes o después y aunque sea de otra categoría. «Almuerzo en el río» es de «Paseo al río», y no del mercado de esa semana. Si comparte las mismas o menos, sigue en lo semanal.
-  - Esa otra cosa se pregunta con ese gasto como parecido, aunque ya tuviera pareja. Si no, el gasto quedaría por fuera sin que lo supieras.
+  - Una sale de ahí si comparte más palabras con otra cosa que siga pendiente, hasta 7 días antes o después y aunque sea de otra categoría. «Almuerzo en el río» es de «Paseo al río», y no del mercado de esa semana. Si comparte las mismas o menos, sigue en lo semanal.
+  - Esa otra cosa se pregunta con ese gasto como parecido, aunque ya tuviera pareja o vaya a medias. Si no, el gasto quedaría por fuera sin que lo supieras.
+  - Si la otra cosa ya está hecha, o es «No lo haré», el gasto vuelve a su semana. También si la cierras mientras te pones al día: al final sale para unirlo. Y si esa semana ya tiene una pregunta, sale en ella.
   - Si lo otro es de otra categoría, no basta con palabras que solo dicen la del gasto: «Almuerzo» no sale de su semana por un almuerzo de cumpleaños que está en regalos.
 - Entra solo lo que ya llegó a su fecha, y queda completo, para no preguntarte uno por uno. Una semana que no ha terminado sigue abierta.
 - Cada renglón empieza por el número del plan y trae el ID del gasto. Con esos dos, `/unir` corrige lo que haya quedado mal.

@@ -3221,6 +3221,9 @@ async def prueba_plan_de_punta_a_punta():
 
 # ---- ponerse al día: qué gasto va con qué cosa del plan
 
+HECHA, A_MEDIAS = {"compras": 1, "cerrado_por": "compra"}, {"compras": 1}  # algo del plan, para parejas()
+
+
 def parejas(cosas, gastos, hoy="2027-01-31", desde="2026-12-01"):
     """Lo que dice emparejar() de un plan pequeño. Las cosas y los gastos se dicen por su lugar en la lista: las parejas
     seguras son {cosa: [gastos]}, y las dudosas, {cosa: ([gastos], [otras cosas])}."""
@@ -3269,8 +3272,9 @@ async def prueba_parejas():
             == [({}, {})] * 2, "algo que se llame solo «Cuota de diciembre» no se parece a nada")
 
     # Cuándo un gasto o una cosa ya no cuentan
-    revisar([un_gasto("Droguería", **c) for c in ({"compras": 1}, {"cerrado_por": "no_lo_hare"}, {"cerrado_por": "otra_compra"})]
-            == [({}, {})] * 3, "lo que ya tiene una compra, o ya cerraste, no se propone")
+    revisar([un_gasto("Droguería", **c) for c in (HECHA, {"cerrado_por": "no_lo_hare"}, {"cerrado_por": "otra_compra"})]
+            == [({}, {})] * 3, "lo que ya está hecho, o ya cerraste, no se propone")
+    revisar(un_gasto("Droguería", **A_MEDIAS) == ({}, {0: ([0], [])}), "a lo que va a medias no se une en grupo: ese gasto sale en su pregunta")
     revisar([parejas([drogueria], [("Droguería", 55000, el(19), "salud")], hoy=str(el(d)))[0] for d in (19, 20)] == [{}, {0: [0]}],
             "solo entra lo que ya llegó a su fecha")
 
@@ -3326,8 +3330,8 @@ async def prueba_parejas():
     revisar(parejas([(*mercado, {"compras": 2})], semana)[0] == {0: [0, 1]}, "aunque ya tuviera otras")
     revisar(parejas([mercado, cena], [("Cena de Navidad", 140000, el(24), "comida"), ("Pavo", 90000, el(23), "comida")])[0] == {0: [1], 1: [0]},
             "menos las que se parecen más a otra cosa del plan")
-    revisar(parejas([mercado, (*cena, {"compras": 1})], [("Cena de Navidad", 9000, el(24), "comida")]) == ({}, {}),
-            "aunque esa ya esté hecha: la segunda compra de la cena no es del mercado")
+    revisar([parejas([mercado, (*cena, como)], [("Cena de Navidad", 9000, el(24), "comida")]) for como in (A_MEDIAS, HECHA)]
+            == [({}, {1: ([0], [])}), ({0: [0]}, {})], "si a esa cena le faltan compras, sigue siendo de ella; si ya está hecha, es de la semana")
     otra, pan = ("Almuerzos (semana)", 120000, el(21), "comida"), ("Pan", 5000, el(22), "comida")
     claras = [("Almuerzo ejecutivo", 18000, el(22), "comida"), ("Mercado", 50000, el(22), "comida")]
     revisar(parejas([mercado, otra], [*claras, pan]) == ({0: [1], 1: [0]}, {})
@@ -3367,7 +3371,13 @@ async def prueba_sale_de_la_semana():
             and va("Almuerzo", (*abuela, "comida")) == "pregunta",
             "una palabra que solo dice la categoría del gasto no lo saca por algo de otra categoría")
     revisar(va("Frutas de diciembre", ("Internet diciembre", 80000, el(16), "internet")) == "semana", "y una que solo dice el mes, tampoco")
-    revisar(va("Almuerzo en el río", (*rio, {"compras": 1})) == ({}, {}), "si esa otra cosa ya está hecha, el gasto tampoco es de la semana")
+    revisar([va("Almuerzo en el río", (*rio, como)) for como in (HECHA, {"cerrado_por": "no_lo_hare"}, {"cerrado_por": "otra_compra"}, A_MEDIAS)]
+            == ["semana", "semana", "semana", "pregunta"],
+            "solo lo saca algo que siga pendiente: si ya está hecho, o dijiste «No lo haré», el gasto vuelve a la semana")
+    con_laura = ("Almuerzo en el río con Laura", 60000)
+    revisar(all(parejas([mercado, rio, (*con_laura, *otra)], [(*con_laura, el(18), "comida")]) == ({}, {1: ([0], [])})
+                for otra in ((el(19), "regalos", HECHA), (el(28), "regalos"))),
+            "lo que ya está hecho, o está lejos, tampoco le quita su lugar a lo que sí se puede preguntar")
     revisar(va("Almuerzo en el río", rio, hoy=str(el(18))) == ({}, {}) and va("Almuerzo en el río", rio, hoy=str(el(19))) == "pregunta",
             "y si no ha llegado su fecha, espera a que llegue")
 
@@ -3386,10 +3396,24 @@ async def prueba_sale_de_la_semana():
     revisar(parejas([mercado, *regalos], [("Regalo mamá", 55000, el(19), "regalos"), ("Regalo papá", 58000, el(19), "regalos"),
                                           ("Chocolates de regalo", 20000, el(18), "comida")]) == ({1: [0], 2: [1]}, {3: ([2], [1, 2])}),
             "pero si se parece igual a varias, no pone en duda a las que ya tenían la suya")
+    chocolates = [(f"Regalo {quien}", 55000, el(19), "regalos") for quien in ("mamá", "papá", "tía")] + [("Chocolates de regalo", 20000, el(18), "comida")]
+    revisar([parejas([mercado, *regalos[:2], (*regalos[2][:2], el(25), "regalos")], chocolates, hoy=str(el(d))) for d in (24, 25)]
+            == [({1: [0], 2: [1]}, {}), ({0: [3], 1: [0], 2: [1], 3: [2]}, {})],
+            "si todas ya tienen la suya, nadie preguntaría: vuelve a su semana. Si a una no le ha llegado la fecha, la espera")
     mal_puesta = [("Gasolina", 30000, el(18), "comida")]
     revisar(parejas([mercado, gasolina, (*gasolina[:2], el(21), "gasolina")], mal_puesta) == ({}, {1: ([0], [])})
-            and parejas([mercado, gasolina], [*mal_puesta, normales[0]]) == ({1: [1]}, {}),
-            "si se parece más a otra semanal, es la de esos días, y no pone en duda lo que ya tenía")
+            and parejas([mercado, gasolina], [*mal_puesta, normales[0]]) == ({0: [0], 1: [1]}, {}),
+            "si se parece más a otra semanal, es la de esos días. Pero no pone en duda lo que esa ya tenía: vuelve a la de su categoría")
+    revisar(parejas([mercado, (*mercado[:2], el(16), "comida"), gasolina], [*mal_puesta, normales[0]]) == ({1: [0], 2: [1]}, {}),
+            "y a una sola, aunque quepa en dos iguales")
+    almuerzos = ("Almuerzos (semana)", 120000, el(14), "comida")
+    revisar(parejas([mercado, almuerzos, gasolina], [*mal_puesta, normales[0]]) == ({2: [1]}, {0: ([0], [1]), 1: ([0], [0])}),
+            "pero si hay dos distintas y no se sabe cuál es, se pregunta")
+    revisar(parejas([(*mercado, {"cerrado_por": "no_lo_hare"}), gasolina], [*mal_puesta, normales[0]]) == ({1: [1]}, {}),
+            "y si la persona cerró la suya sin compras, no la vuelve a abrir")
+    de_otro_lado = ("Mercado", 60000, el(16), "gasolina")  # quedó en otra categoría, y por eso el bot pregunta por él
+    revisar(parejas([mercado, gasolina], [*mal_puesta, normales[0], de_otro_lado]) == ({1: [1]}, {0: ([0, 2], [])}),
+            "si la suya ya tenía una pregunta por otro gasto, sale en esa misma pregunta")
     revisar(parejas([mercado, gasolina, ("Gasolina", 50000, el(20), "gasolina")], mal_puesta) == ({}, {1: ([0], [2]), 2: ([0], [1])}),
             "una semanal y otra que no lo es nunca dan igual")
 
@@ -3411,6 +3435,46 @@ async def prueba_sale_de_la_semana():
         await elige(r, "Ya lo pagué")
         revisar([texto for fila in botones(r) for texto in fila][:2] == ["▫️ Gasolina río · 18 dic · $80.000", "▫️ Almuerzo en el río · 19 dic · $45.000"],
                 "«Ya lo pagué» los trae de primeros")
+
+
+async def prueba_vuelve_a_la_semana():
+    """Si lo que sacó un gasto de su semana deja de estar pendiente, ese gasto vuelve a ella. Lo que no puede pasar es que quede
+    por fuera sin que nadie pregunte."""
+    async def abre(como=None):
+        """Dos gastos de la misma semana. El almuerzo comparte una palabra con el regalo, que está como diga 'como'."""
+        base_nueva()
+        reloj_de_la_base(el(30))
+        db.guardar_plan(ADMIN, [cosa("Mercado (semana)", 120000, el(21), "comida"), cosa("Regalo mamá", 100000, el(24), "regalos")], [])
+        for monto, d, descripcion in ((60000, 21, "Mercado"), (55000, 23, "Almuerzo con mi mamá")):
+            compra(monto, el(d), categoria="comida", descripcion=descripcion)
+        bolso = compra(90000, el(24), categoria="regalos", descripcion="Regalo mamá")
+        if como in ("completo", "abierto"):
+            db.unir(ADMIN, bolso, 2)
+        cierra("Regalo mamá", cierre=como)
+        return await al_dia()
+    los_dos = "1 · Mercado · sem. 21 dic: 2 compras (ID 4 y 5) · $115.000 de $120.000"
+    with dia(2026, 12, 30):
+        for como, dice_ in (("completo", "ya comprado y unido"), ("descartado", "en «No lo haré»")):
+            revisar((await abre(como)).text.endswith(f"\n{los_dos}"), f"con el regalo {dice_}, el almuerzo es de la semana")
+
+        r = await abre("abierto")
+        sin_el = "Almuerzo" not in r.text and "«Mercado» (ID 4)" in r.text
+        r = await responde(r, "Unirla", "Seguir")
+        revisar(sin_el and r.text == "❓ 2 · Regalo mamá · 24 dic\nVan $90.000 de $100.000.\nSe parece «Almuerzo con mi mamá» (ID 5), que costó $55.000.",
+                "si al regalo le faltan compras, el almuerzo sale en su pregunta")
+
+        # El regalo se resuelve en la mitad, cuando su semana ya se unió
+        for contesta in (("Ya lo pagué", "Regalo mamá", "Unirlo", "Ya está completo"), ("No lo haré",)):
+            r = await responde(await abre(), "Unirla", "Seguir")
+            pregunta = r.text == "❓ 2 · Regalo mamá · 24 dic · $100.000\nSe parecen 2 gastos: ID 5 y 6."
+            r = await responde(r, *contesta)
+            revisar(pregunta and r.text == "🔗 Encontré pareja para 1 cosa de tu plan:\n1 · Mercado · sem. 21 dic: «Almuerzo con mi mamá» (ID 5) · "
+                                           "con las de antes, $115.000 de $120.000", f"al contestar «{contesta[-1]}» en el regalo, el almuerzo sale para su semana")
+            ultimo = await responde(r, "Unirla")
+            revisar(unidos()[5] == 1 and ultimo is None and "No queda nada por revisar." in r.text, "y se une con un toque")
+        r = await responde(await abre(), "Unirla", "Seguir")
+        await elige(r, "Después")
+        revisar(r.text == "🔗 Eso era todo por ahora. Queda 1 para después.", "si lo dejas para después, no vuelve a preguntar")
 
 
 async def prueba_gastos_sueltos():
@@ -4468,7 +4532,8 @@ async def prueba_deshacer_una():
         db.cerrar(ADMIN, otro, 15, "abierto")
         await elige(r, "Deshacer")
         revisar(42 not in unidos() and unidos()[otro] == 15 and en_plan("Droguería")["cierre"] == "abierto"
-                and r.text == "❓ 15 · Droguería · 28 dic\nVan $5.000 de $60.000.", "si después le uniste otra y faltan compras, suelta solo la de ese mensaje")
+                and r.text == "❓ 15 · Droguería · 28 dic\nVan $5.000 de $60.000.\nSe parece «Droguería» (ID 42), que costó $22.000.",
+                "si después le uniste otra y faltan compras, suelta solo la de ese mensaje")
         db.borrar_movimiento(ADMIN, otro)
         cierra("Droguería", cierre=None)
         r = enviado(*bot.ver_pregunta(ADMIN, en_plan("Droguería")))
@@ -5624,7 +5689,7 @@ async def correr():
               ("Los botones del plan", prueba_botones_del_plan),
               ("El plan, de punta a punta", prueba_plan_de_punta_a_punta),
               ("Parejas seguras", prueba_parejas), ("Lo semanal y lo demás", prueba_sale_de_la_semana),
-              ("Gastos sin unir", prueba_gastos_sueltos),
+              ("Lo que vuelve a su semana", prueba_vuelve_a_la_semana), ("Gastos sin unir", prueba_gastos_sueltos),
               ("Unir el grupo", prueba_unir_el_grupo),
               ("Quitar del grupo", prueba_quitar_del_grupo), ("Deshacer el grupo", prueba_deshacer_el_grupo),
               ("Un grupo que cambia", prueba_grupo_que_cambia), ("Semanas sin compras", prueba_semanas_sin_compras),
