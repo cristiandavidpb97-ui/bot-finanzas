@@ -188,6 +188,10 @@ class Enviado:
     def text_html(self):
         return self.text
 
+    @property
+    def reply_markup(self):
+        return self.kw.get("reply_markup")
+
 
 def mensaje(texto):
     # Telegram manda la hora en UTC. Si la prueba no dice qué día es con dia(), es 18 de diciembre de 2026.
@@ -555,7 +559,8 @@ async def prueba_registrar():
     r, _ = await manda(ANA, tipo="ingreso", categoria="extra", monto=150000.0, descripcion="Reunión")
     revisar("Ingreso" in r.text and r.kw["reply_markup"] is None, "un ingreso no pregunta el medio de pago")
     r, _ = await manda(ANA, monto=42.0)
-    revisar("parece muy bajo" in r.text, "avisa si el monto parece muy bajo")
+    arreglo = f"/corregir {db.ultimos(ANA, 1)[0]['id']} valor 42000"
+    revisar(f"⚠️ El monto parece muy bajo. Si querías decir miles: <code>{arreglo}</code>" in r.text, "avisa si el monto parece muy bajo, y cómo arreglarlo")
 
     u = escribe("algo", ANA)
     with patch.object(ia_gemini, "interpretar_texto", AsyncMock(side_effect=ia_gemini.IAError("Gemini dormido"))):
@@ -1446,7 +1451,7 @@ async def prueba_topes():
     base_nueva()
     with dia(2026, 12, 18):
         r, alertas = await manda(categoria="aportes_casa", monto=400000.0)
-        revisar("llevas $400.000 de $400.000 (100 %)" in r.text and not alertas, "gastar justo lo planeado no es una alarma")
+        revisar("🎯 Aportes casa: llevas $400.000 de $400.000 (100 %)." in r.text and not alertas, "gastar justo lo planeado no es una alarma")
         _, alertas = await manda(categoria="salidas", monto=170000.0)
         revisar(len(alertas) == 1 and "Ojo con Salidas" in alertas[0] and "85 %" in alertas[0], "avisa al llegar al 80 %")
         _, alertas = await manda(categoria="salidas", monto=1000.0)
@@ -2729,7 +2734,7 @@ async def atiende_boton(b, c=None):
                "aldia": bot.responder_al_dia, "grupo": bot.responder_grupo, "ver": bot.responder_ver, "rev": bot.responder_revision,
                "com": bot.responder_completo, "fal": bot.responder_completo, "des": bot.responder_deshacer,
                "verplan": bot.responder_mes_plan, "tarjeta": bot.responder_tarjeta, "completar": bot.responder_completar,
-               "dato": bot.responder_dato}
+               "dato": bot.responder_dato, "cor": bot.responder_correccion}
     await atiende[b.callback_query.data.split(":")[0]](b, c or contexto())
 
 
@@ -5912,7 +5917,7 @@ def tarjeta_al_azar(azar, uid, hoy, numero):
     corte, pago = azar.choice(((20, 10), (25, 10), (5, 25), (31, 15), (29, 30), (azar.randint(1, 31), azar.randint(1, 31))))
     plan = [{"id": next(numero), "usuario_id": uid, "fecha": fecha(40, 40), "concepto": f"Cosa {n}", "categoria": "comida",
              "presupuesto": azar.choice((50000.0, 120000.0)), "semanal": azar.random() < 0.5,
-             "medio_pago": azar.choice(("tarjeta", "tarjeta", "efectivo", None))} for n in range(azar.randint(1, 10))]
+             "medio_pago": azar.choice(("tarjeta", "tarjeta", "efectivo", None)), "creado": "2026-12-01"} for n in range(azar.randint(1, 10))]
     gastos = [{"id": next(numero), "usuario_id": uid, "fecha": fecha(90, 0) + azar.choice(("", " 23:59:59")), "tipo": "gasto",
                "subtipo": "comida", "monto": azar.choice((8000.0, 50000.0, 300000.0)),
                "medio_pago": azar.choice(("tarjeta", "tarjeta", "tarjeta", "debito", None)), "cuotas": azar.choice((None, 1, 1, 3, 12, 60)),
@@ -6049,6 +6054,559 @@ async def prueba_factura_aparte():
     for que, cuantas in bien.items():
         revisar(cuantas == casos * 2, f"{que} dice lo mismo que la cuenta aparte, en {casos} casos al azar de dos personas ({cuantas} de {casos * 2})")
     revisar(len(vistos) == 13 and min(vistos.values()) > 20, f"y hubo de todo (lo que menos salió, {min(vistos.values())} veces)")
+
+
+# ---- /corregir: arreglar un movimiento sin borrarlo
+
+async def corrige(orden, uid=ADMIN, falla=None):
+    """Alguien escribe /corregir y eso. Devuelve (lo que respondió el bot, avisos)."""
+    u, c = escribe("/corregir", uid), contexto(*orden.split(), falla=falla)
+    await bot.corregir(u, c)
+    return u.message.enviados[-1], avisos(c)
+
+
+async def prueba_corregir():
+    """Cambia solo lo que se le dice. El ID, la unión con el plan, el medio de pago, las cuotas y «sin intereses» siguen igual."""
+    base_nueva()
+    db.guardar_plan(ADMIN, [cosa("Droguería", 60000, el(28), "salud")], [])
+    gasto = a_credito(20000, el(15), 3, en_plan("Droguería")["id"], sin_interes=True, descripcion="Pastillas <b>")
+    ingreso = db.agregar_movimiento(ADMIN, "2026-12-29 08:30:00", "ingreso", "salario", 2000000, "")  # la hora es de versiones viejas
+    db.agregar_movimiento(ANA, "2026-12-15", "gasto", "salud", 20000, "Pastillas")
+
+    def lo_demas(mov):
+        """Todo lo de las dos personas, menos ese movimiento."""
+        return [(tabla, [f for f in filas if (tabla, f[0]) != ("transacciones", mov)])
+                for uid in (ADMIN, ANA) for tabla, filas in todo_lo_de(uid).items()]
+    with dia(2026, 12, 30):
+        for mov, orden, columna, queda, dice_ in (
+                (gasto, "fecha 14/12", "fecha", "2026-12-14", "Fecha: 15 dic → 14 dic"),
+                (gasto, "valor 90000", "monto", 90000, "Valor: $20.000 → $90.000"),
+                (gasto, "categoria suscripciones", "subtipo", "suscripciones", "Categoría: Salud y droguería → Suscripciones"),
+                (ingreso, "fecha 28/12", "fecha", "2026-12-28 08:30:00", "Fecha: 29 dic → 28 dic"),
+                (ingreso, "valor 2100000", "monto", 2100000, "Valor: $2.000.000 → $2.100.000"),
+                (ingreso, "categoria prima", "subtipo", "prima", "Categoría: Salario → Prima")):
+            antes, demas = db.movimiento(ADMIN, mov), lo_demas(mov)
+            r, _ = await corrige(f"{mov} {orden}")
+            nombre = "Pastillas &lt;b&gt;" if mov == gasto else "Ingreso"
+            revisar(db.movimiento(ADMIN, mov) == antes | {columna: queda} and lo_demas(mov) == demas and r.kw["parse_mode"] == "HTML"
+                    and r.text.split("\n")[:2] == [f"✏️ Corregí «{nombre}» (ID {mov})", dice_],
+                    f"{'gasto' if mov == gasto else 'ingreso'}, {orden}: cambia solo eso, y dice qué había y qué quedó")
+        revisar(r.text.endswith("Categoría: Salario → Prima"), "si no movió nada más, no dice nada más")
+
+        bien = 0
+        formas = (("fecha 30/12", "2026-12-30"), ("FECHA 5/12/26", "2026-12-05"), ("Fecha 28/11/2025", "2025-11-28"), ("valor 80.000", 80000),
+                  ("Valor $1.250.000", 1250000), ("valor 45 mil", 45000), ("valor 2,5k", 2500), ("categoría Comida y Mercado", "comida"),
+                  ("CATEGORIA uber", "uber"))
+        for escrito, queda in formas:
+            r, _ = await corrige(f"{gasto} {escrito}")
+            bien += "✏️ Corregí" in r.text and queda in db.movimiento(ADMIN, gasto).values()
+        revisar(bien == len(formas), f"se escribe de {bien} maneras: hoy también vale, y da igual si van mayúsculas o tildes")
+
+        for escrito, estaba in (("fecha 28/11/2025", "28 nov 2025"), ("valor 2500", "$2.500"), ("categoria taxi", "")):
+            antes = todo_lo_de(ADMIN)
+            r, _ = await corrige(f"{gasto} {escrito}")
+            revisar(todo_lo_de(ADMIN) == antes and "reply_markup" not in r.kw
+                    and (r.text == f"✏️ «Pastillas &lt;b&gt;» (ID {gasto}) ya estaba así: {estaba}." if estaba else "no es una categoría" in r.text),
+                    f"«{escrito}»: " + ("si ya decía eso, lo dice, y no hay nada que deshacer" if estaba else "no la conoce"))
+
+        r, _ = await corrige(f"{gasto} valor 18")
+        [orden] = re.findall(r"<code>/corregir (.+)</code>", r.text)
+        revisar("El monto parece muy bajo" in r.text and orden == f"{gasto} valor 18000", "si el valor parece muy bajo, da la corrección lista para copiar")
+        r, _ = await corrige(orden)
+        revisar("Valor: $18 → $18.000" in r.text and "muy bajo" not in r.text, "y al mandarla queda bien")
+
+
+async def prueba_no_se_puede_corregir():
+    """Lo que no se entiende o no se puede: dice por qué, y no cambia nada."""
+    base_nueva()
+    ingreso = db.agregar_movimiento(ADMIN, "2026-12-29", "ingreso", "salario", 2000000, "Quincena")
+    de_ana = compra(20000, el(15), uid=ANA)
+    antes = todo_lo_de(ADMIN), todo_lo_de(ANA)
+    with dia(2026, 12, 30):
+        bien = [await comando(bot.corregir, orden) == bot.USO_CORREGIR for orden in (
+            "", "2", "2 valor", "2 90000", "valor 2 90000", "x valor 90000", "-2 valor 90000", "2 descripcion Almuerzo", "2 plan_id 1")]
+        revisar(all(bien) and "ID" in bot.USO_CORREGIR, "si falta algo, o es otra cosa, explica cómo se usa")
+
+        for orden in ("fecha 14/12", "valor 90000", "categoria uber", "categoria salario", "categoria inventada", "valor 0", "fecha 31/12"):
+            respuestas = {await comando(bot.corregir, f"{mov} {orden}") for mov in (de_ana, 999, "9" * 30)}
+            if respuestas != {"❌ No encontré un movimiento tuyo con ese ID. Usa /gastos para ver los números."}:
+                revisar(False, f"«{orden}», con el ID de otra persona: {respuestas}")
+        revisar("No encontré un movimiento" in await comando(bot.borrar_gasto, f"{de_ana}"), "con el ID de otra persona responde igual que si no existiera")
+
+        un_numero = "⚠️ Escribe un solo número, mayor que 0. Ejemplo: /corregir 2 valor 90000"
+        no_entendi = "⚠️ No entendí esa fecha. Escríbela así: /corregir 2 fecha 14/12"
+        for orden, respuesta in (
+                *((f"2 valor {valor}", un_numero) for valor in ("0", "-90000", "nan", "2.5", "mucho", "90000 12000", "90 000", "99999999999", "mil")),
+                *((f"2 fecha {fecha}", no_entendi) for fecha in ("31/2", "ayer", "14-12", "14/12 15/12", "2026-12-14")),
+                ("2 fecha 31/12", "⚠️ El 31 de diciembre todavía no ha llegado. Si es el de 2025, escríbelo así: /corregir 2 fecha 31/12/2025"),
+                ("2 fecha 20/1", "⚠️ El 20 de enero todavía no ha llegado. Si es el de 2026, escríbelo así: /corregir 2 fecha 20/1/2026"),
+                ("2 fecha 30/12/2027", "⚠️ El 30 de diciembre de 2027 todavía no ha llegado. Si es el de 2026, escríbelo así: /corregir 2 fecha 30/12/2026"),
+                ("2 categoria salario", "⚠️ «salario» no es una categoría de gastos. Míralas en /categorias."),
+                (f"{ingreso} categoria comida", "⚠️ «comida» no es una categoría de ingresos. Míralas en /categorias.")):
+            dijo = await comando(bot.corregir, orden)
+            if dijo != respuesta:
+                revisar(False, f"«{orden}»: {dijo}")
+        largo = await comando(bot.corregir, f"2 categoria {'x' * 4000}")
+        revisar(len(largo) < 200 and "no es una categoría" in largo, "si no se puede, dice por qué y cómo se escribe")
+        tarde = escribe("/corregir")  # a las 12 del 30, y el bot lo atiende el 31
+    with dia(2026, 12, 31):
+        await bot.corregir(tarde, contexto("2", "fecha", "31/12"))
+    revisar("todavía no ha llegado" in tarde.message.enviados[-1].text, "«hoy» es el día en que lo escribió, no el día en que el bot lo lee")
+    db.registrar_pendiente(LAURA, "Laura")
+    de_laura = compra(5000, el(15), uid=LAURA)
+    r, _ = await corrige(f"{de_laura} valor 90000", LAURA)
+    revisar("pendiente" in r.text and db.movimiento(LAURA, de_laura)["monto"] == 5000, "a quien no tiene acceso no le corrige nada")
+    revisar((todo_lo_de(ADMIN), todo_lo_de(ANA)) == antes, "y nada de eso cambió algo")
+
+
+async def prueba_corregir_y_los_topes():
+    """Los dos meses y las dos categorías quedan con lo suyo, y las alertas vuelven a servir."""
+    base_nueva()  # en noviembre van $20.000 en comida. En diciembre, $50.000 de $50.000
+    db.fijar_tope(ADMIN, "2026-11", "comida", 60000)
+    for mes in ("2026-11", "2026-12"):  # Ana tiene los mismos topes, y ya le llegaron los avisos
+        db.fijar_tope(ANA, mes, "comida", 1000)
+        compra(5000, f"{mes}-01", uid=ANA, categoria="comida")
+        for nivel in (80, 100):
+            db.marcar_alerta(ANA, mes, "comida", nivel)
+    de_ana = todo_lo_de(ANA)
+
+    def van(*donde):
+        return [db.gastado(ADMIN, mes, categoria) for mes, categoria in donde]
+    with dia(2026, 12, 20):
+        await manda(categoria="comida", monto=30000.0, fecha="2026-12-20", descripcion="Asado", medio_pago="debito")
+    mov = ultimo("id")[0]
+    meses = (("2026-11", "comida"), ("2026-12", "comida"))
+    with dia(2026, 12, 30):
+        revisar(van(*meses) == [20000, 80000] and db.alerta_enviada(ADMIN, "2026-12", "comida", 100), "al registrarlo se pasó del tope, y se avisó")
+        inicio = todo_lo_de(ADMIN)
+        r, alertas = await corrige(f"{mov} fecha 30/11")
+        revisar(van(*meses) == [50000, 50000] and r.text == (
+            f"✏️ Corregí «Asado» (ID {mov})\nFecha: 20 dic → 30 nov\n\n🗓️ Pasó de diciembre de 2026 a noviembre de 2026.\n"
+            "🎯 Comida y mercado en diciembre de 2026: llevas $50.000 de $50.000 (100 %).\n"
+            "🎯 Comida y mercado en noviembre de 2026: llevas $50.000 de $60.000 (83 %)."), "si pasa a otro mes, dice cómo quedaron los topes de los dos")
+        revisar(alertas == ["⚠️ <b>Ojo con Comida y mercado</b>: vas en 83 % del tope de noviembre de 2026.\nTe quedan $10.000."]
+                and not db.alerta_enviada(ADMIN, "2026-12", "comida", 100) and db.alerta_enviada(ADMIN, "2026-12", "comida", 80),
+                "avisa del tope del mes al que llegó, y la alerta del otro, que ya no se pasa, queda lista para otra vez")
+        c = contexto()
+        await elige(r, "Deshacer", c=c)
+        revisar(van(*meses) == [20000, 80000] and todo_lo_de(ADMIN) == inicio and len(avisos(c)) == 1 and "Pasaste el tope" in avisos(c)[0]
+                and "diciembre" in avisos(c)[0], "«Deshacer» deja los dos meses y las alertas como estaban, y avisa otra vez que se pasó")
+        r, alertas = await corrige(f"{mov} categoria salidas")
+        revisar(van(("2026-12", "comida"), ("2026-12", "salidas")) == [50000, 30000] and not alertas and r.text.split("\n\n")[1] == (
+            "🎯 Comida y mercado en diciembre de 2026: llevas $50.000 de $50.000 (100 %).\n"
+            "🎯 Salidas, conciertos y eventos en diciembre de 2026: llevas $30.000 de $200.000 (15 %)."), "si cambia de categoría, los de las dos")
+        revisar(not db.alerta_enviada(ADMIN, "2026-12", "comida", 100), "y la alerta de la que ya no se pasa queda lista para otra vez")
+        r, _ = await corrige(f"{mov} fecha 21/12")
+        revisar(r.text.endswith("Fecha: 20 dic → 21 dic"), "si sigue en el mismo mes, los topes no cambian, y no dice nada")
+        r, alertas = await corrige(f"{mov} valor 250000")
+        revisar(r.text.endswith("$250.000\n\n🎯 Salidas, conciertos y eventos en diciembre de 2026: llevas $250.000 de $200.000 (125 %).")
+                and len(alertas) == 1 and "Pasaste el tope" in alertas[0], "si cambia el valor, el suyo, y avisa si con eso se pasa")
+        _, alertas = await corrige(f"{mov} valor 260000")
+        revisar(not alertas, "ese aviso no se repite")
+        r, _ = await corrige(f"{mov} categoria uber")
+        revisar(r.text.endswith("🎯 Salidas, conciertos y eventos en diciembre de 2026: llevas $0 de $200.000 (0 %).\n"
+                                "ℹ️ Uber / DiDi no tiene tope en diciembre de 2026: queda por fuera de tus topes."), "si llega a una sin tope, lo dice")
+        r, _ = await corrige(f"{mov} valor 50000")
+        revisar(r.text.endswith("Valor: $260.000 → $50.000"), "y si sigue ahí, no lo repite")
+        ingreso = db.agregar_movimiento(ADMIN, "2026-12-29", "ingreso", "extra", 100000, "Reunión")
+        r, alertas = await corrige(f"{ingreso} fecha 30/11")
+        revisar(r.text.endswith("30 nov\n\n🗓️ Pasó de diciembre de 2026 a noviembre de 2026.") and not alertas, "un ingreso no tiene topes")
+    revisar(todo_lo_de(ANA) == de_ana, "y los topes y las alertas de la otra persona siguen igual")
+
+
+async def prueba_corregir_y_el_plan():
+    """Lo que va de cada cosa del plan, si está completa y en qué mes cuenta."""
+    base_nueva()
+    reloj_de_la_base("2026-12-30")
+    db.guardar_plan(ADMIN, [cosa("Regalo abuelo", 60000, el(24), "regalos"), cosa("Regalo abuela", 60000, el(24), "regalos"),
+                            cosa("Mercado (semana)", 120000, el(21), "comida"), cosa("Transporte (semana)", 45000, el(28), "uber")], [])
+    abuelo, abuela, mercado, transporte = [en_plan(que)["id"] for que in ("Regalo abuelo", "Regalo abuela", "Mercado (semana)", "Transporte (semana)")]
+    regalos = compra(110000, el(23), abuelo, categoria="regalos", descripcion="Regalos", medio="debito")
+    cierra("Regalo abuela", va_con=abuelo)
+    d1 = compra(70000, el(22), mercado, categoria="comida", descripcion="D1", medio="debito")
+    taxi = compra(30000, el(26), categoria="uber", descripcion="Taxi", medio="efectivo")  # por fuera del plan
+
+    def cuenta(mes, *columnas):
+        m = vista("v_plan_mes").get(mes)
+        return m and tuple(m[c] for c in columnas or ("hechos", "presupuesto", "gastado", "fuera", "ahorro", "en_curso_gastado"))
+    # Los dos regalos ($110.000 de $120.000) y la semana que terminó ($70.000 de $120.000)
+    completos, a_medias = (3, 240000, 180000, 30000, 30000, 0), (1, 120000, 70000, 30000, 20000, 50000)
+    con_ella = f"igual que lo que iba en esa compra: {abuela} · Regalo abuela · 24 dic"
+    with dia(2026, 12, 30):
+        revisar(cuenta("2026-12") == completos, "antes de corregir, en el plan de diciembre van tres cosas hechas")
+        r, _ = await corrige(f"{regalos} valor 50000")
+        revisar(r.text == f"✏️ Corregí «Regalos» (ID {regalos})\nValor: $110.000 → $50.000\n\n"
+                          f"🔗 {abuelo} · Regalo abuelo: van $50.000 de $60.000. Vuelve a estar pendiente, {con_ella}"
+                and botones(r) == [{"Ya está completo": f"cierre:{regalos}:{abuelo}:completo", "Faltan compras": f"cierre:{regalos}:{abuelo}:abierto"},
+                                   {"↩️ Deshacer": f"cor:{regalos}:valor:50000.0:110000.0"}],
+                "si algo del plan deja de estar completo, lo dice, y pregunta si eso era todo")
+        texto = await comando(bot.ver_plan, "12")
+        revisar(cuenta("2026-12") == a_medias and "Regalo abuelo" in texto and "Regalo abuela" in texto,
+                "en /plan y en el dashboard, los dos regalos vuelven a estar pendientes")
+        await elige(r, "Deshacer")
+        texto = await comando(bot.ver_plan, "12")
+        revisar(cuenta("2026-12") == completos and "Regalo" not in texto, "con «Deshacer», quedan hechos otra vez")
+
+        r, _ = await corrige(f"{regalos} valor 50000")
+        await elige(r, "Ya está completo")
+        revisar(r.text == f"✏️ Corregí «Regalos» (ID {regalos})\nValor: $110.000 → $50.000\n\n🔗 {abuelo} · Regalo abuelo: van $50.000 de $60.000, completo"
+                and cuenta("2026-12") == (3, 240000, 120000, 30000, 90000, 0), "si dice que eso era todo, quedan hechos con ese valor")
+        await elige(r, "Deshacer")
+        revisar(db.movimiento(ADMIN, regalos)["monto"] == 110000 and "quedó como antes" in r.text, "y «Deshacer» sigue ahí después de contestar")
+        r, _ = await corrige(f"{regalos} valor 45000")
+        revisar(r.text.endswith(f"🔗 {abuelo} · Regalo abuelo: van $45.000 de $60.000, completo") and [list(f) for f in botones(r)] == [["↩️ Deshacer"]]
+                and cuenta("2026-12", "hechos", "gastado") == (3, 115000), "y lo que la persona dio por completo ya no se vuelve a abrir")
+        cierra("Regalo abuelo", cierre="abierto")  # contestó «Faltan compras»
+        r, _ = await corrige(f"{regalos} valor 48000")
+        revisar(r.text.endswith("Regalo abuelo: van $48.000 de $60.000") and len(botones(r)) == 1, "si ya iba a medias, solo dice cuánto va")
+        r, _ = await corrige(f"{regalos} valor 60000")
+        revisar(r.text.endswith(f"van $60.000 de $60.000. Ya está completo, {con_ella}") and cuenta("2026-12", "hechos") == (3,)
+                and [list(f) for f in botones(r)] == [["↩️ Deshacer"]],
+                "si con eso llega a lo planeado, dice que ya está")
+        for escrito in ("fecha 22/12", "categoria compras"):
+            r, _ = await corrige(f"{regalos} {escrito}")
+            revisar("🔗" not in r.text and unidos()[regalos] == abuelo, f"«{escrito}» no cambia lo que va: no habla del plan, y sigue unido")
+
+        revisar(cuenta("2026-11") is None, "en noviembre no hay nada del plan")
+        r, _ = await corrige(f"{regalos} fecha 29/11")
+        revisar(r.text.endswith(f"\n🔗 {abuelo} · Regalo abuelo: van $60.000 de $60.000. En /plan ahora cuenta en noviembre de 2026, {con_ella}")
+                and cuenta("2026-11", "presupuesto", "gastado", "ahorro") == (120000, 60000, 60000)
+                and cuenta("2026-12") == (3, 120000, 70000, 30000, 20000, 0), "si pasa a otro mes, su plata pasa en los dos meses del plan, y lo dice")
+
+        r, _ = await corrige(f"{d1} valor 90000")
+        revisar(r.text.endswith(f"🔗 {mercado} · Mercado (semana): van $90.000 de $120.000") and cuenta("2026-12", "gastado") == (90000,), "lo de cada semana también")
+        pasajes = compra(60000, el(23), abuela, categoria="regalos", descripcion="Pasajes")  # falta decir cómo se pagó
+        r, _ = await corrige(f"{pasajes} valor 30000")
+        await responde(r, "Faltan compras", "Crédito", "3")
+        revisar(r.text.startswith("✏️ Corregí «Pasajes»") and "van $30.000 de $60.000, faltan compras\n💳 3 cuotas" in r.text
+                and [list(f) for f in botones(r)] == [["↩️ Deshacer"]], "si falta saber cómo se pagó, lo pregunta ahí mismo, y «Deshacer» sigue debajo")
+        db.borrar_movimiento(ADMIN, pasajes)
+        bus = compra(45000, el(29), transporte, categoria="uber", descripcion="Bus")
+        r, _ = await corrige(f"{bus} valor 20000")
+        revisar(r.text.endswith(f"🔗 {transporte} · Transporte (semana): van $20.000 de $45.000. Vuelve a estar pendiente")
+                and [list(f) for f in botones(r)] == [["↩️ Deshacer"]], "y si una semana vuelve a quedar pendiente, no pregunta: se cierra sola")
+        r, _ = await corrige(f"{taxi} valor 40000")
+        revisar("🔗" not in r.text and cuenta("2026-12", "fuera") == (40000,), "lo de fuera del plan cambia el ahorro del mes, y no habla de ninguna cosa")
+
+    otras = [f"Regalo <i>{n}" for n in range(7)]
+    db.guardar_plan(ANA, [cosa("Regalo <b>", 60000, el(24), "regalos"), *(cosa(otra, 9000, el(24), "regalos") for otra in otras)], [])
+    suyo, mio = db.plan(ANA)[0]["id"], todo_lo_de(ADMIN)
+    mov = compra(60000, el(23), suyo, ANA, descripcion="Regalos")
+    for otra in otras:
+        cierra(otra, ANA, va_con=suyo)
+    with dia(2026, 12, 30):
+        r, _ = await corrige(f"{mov} valor 5000", ANA)
+    revisar(f"{suyo} · Regalo &lt;b&gt;: van $5.000" in r.text and r.text.count("24 dic") == 5 and r.text.endswith("Regalo &lt;i&gt;4 · 24 dic y 2 más")
+            and "<i>" not in r.text, "si iban muchas cosas en esa compra, nombra 5 y cuenta las demás. Un nombre con HTML no daña el mensaje")
+    revisar(todo_lo_de(ADMIN) == mio, "y nada de esto toca el plan de la otra persona")
+
+
+async def prueba_corregir_y_la_factura():
+    """La factura de antes y la de ahora, las cuotas y los intereses. Corta el 20 y se paga el 10."""
+    base_nueva()
+    reloj_de_la_base("2026-12-30")
+    mi_tarjeta(desde="2026-11-15")
+    mi_tarjeta(desde="2026-11-15", uid=ANA)
+    a_credito(300000, el(18), 3, uid=ANA)
+    for uid in (ADMIN, ANA):
+        db.fijar_tasa(uid, "2026-12", 28)
+        db.fijar_tasa(uid, "2026-11", 20)
+    de_ana = suman("compras", "cuotas_anteriores", "intereses", uid=ANA)
+    mov = a_credito(300000, el(18), 3, descripcion="Chaqueta")
+    # Con 28 % E.A. son 2,0785 % al mes: $6.235, $4.157 y $2.078. Con 20 % E.A. son 1,5309 %: $4.593, $3.062 y $1.531
+    enero = {"2027-01-10": (106235, 0, 6235), "2027-02-10": (0, 104157, 4157), "2027-03-10": (0, 102078, 2078)}
+    febrero = {"2027-02-10": (106235, 0, 6235), "2027-03-10": (0, 104157, 4157), "2027-04-10": (0, 102078, 2078)}
+    noviembre = {"2027-01-10": (104593, 0, 4593), "2027-02-10": (0, 103062, 3062), "2027-03-10": (0, 101531, 1531)}
+    with dia(2026, 12, 30):
+        revisar(suman("compras", "cuotas_anteriores", "intereses") == enero, "antes: la primera cuota va en la factura de enero")
+        r, _ = await corrige(f"{mov} fecha 21/12")
+        revisar(suman("compras", "cuotas_anteriores", "intereses") == febrero and r.text == (
+            f"✏️ Corregí «Chaqueta» (ID {mov})\nFecha: 18 dic → 21 dic\n\n💳 Su primera cuota pasó de la factura del 10 de enero a la del 10 de febrero."),
+            "el 21 ya cerró la de enero: las cuotas empiezan en la de febrero, y lo dice")
+        await elige(r, "Deshacer")
+        revisar(suman("compras", "cuotas_anteriores", "intereses") == enero, "con «Deshacer», vuelven a empezar en la de enero")
+        r, _ = await corrige(f"{mov} fecha 30/11")
+        revisar(suman("compras", "cuotas_anteriores", "intereses") == noviembre and r.text.endswith(
+            "\n\n🗓️ Pasó de diciembre de 2026 a noviembre de 2026.\n💳 3 cuotas de unos $103.000\nPagarás cerca de $9.186 de intereses (20 % E.A.)"),
+            "si pasa a un mes con otra tasa, cambian los intereses. Es la misma factura, y de eso no dice nada")
+        await elige(r, "Deshacer")
+        r, _ = await corrige(f"{mov} valor 150000")
+        revisar(suman("compras", "cuotas_anteriores") == {"2027-01-10": (53118, 0), "2027-02-10": (0, 52078), "2027-03-10": (0, 51039)}
+                and r.text.endswith("Valor: $300.000 → $150.000\n\n💳 3 cuotas de unos $52.000\nPagarás cerca de $6.235 de intereses (28 % E.A.)"),
+                "si cambia el valor, cambian sus cuotas")
+        r, _ = await corrige(f"{mov} categoria compras")
+        revisar("💳" not in r.text, "la categoría no cambia nada en la tarjeta")
+        db.fijar_cuotas(ADMIN, mov, 3, True)
+        r, _ = await corrige(f"{mov} fecha 30/11")
+        revisar(suman("compras", "intereses")["2027-01-10"] == (50000, 0) and "💳" not in r.text, "sin intereses, la tasa del mes no importa")
+        r, _ = await corrige(f"{mov} valor 300000")
+        revisar(r.text.endswith("\n\n💳 3 cuotas de $100.000, sin intereses"), "y sigue siendo sin intereses")
+
+        r, _ = await corrige(f"{mov} fecha 14/11")
+        revisar(suman("compras") == {} and r.text.endswith("\n💳 Salió de la factura del 10 de enero, y no suma en otra: /tarjeta suma desde el 15 nov. "
+                                                           "Lo de antes va en tu saldo."), "si queda antes del día en que /tarjeta empieza a sumar, lo dice")
+        r, _ = await corrige(f"{mov} fecha 15/11")
+        revisar(suman("compras")["2026-12-10"] == (100000,) and r.text.endswith("\n\n💳 Ahora suma en la factura del 10 de diciembre."), "y al revés, también")
+        una = a_credito(80000, el(20), 1, descripcion="Cena")
+        r, _ = await corrige(f"{una} fecha 21/12")
+        revisar(suman("compras")["2027-02-10"] == (80000,) and r.text.endswith("\n\n💳 Pasó de la factura del 10 de enero a la del 10 de febrero."),
+                "a 1 cuota pasa completa")
+        con_hora = a_credito(5000, "2026-12-20 23:59:59", 1)
+        r, _ = await corrige(f"{con_hora} fecha 19/12")
+        revisar("💳" not in r.text, "lo de versiones viejas trae la hora: el día del corte a las 11:59 p. m. también va en la que cierra")
+        db.borrar_movimiento(ADMIN, con_hora)
+        sin_confirmar = a_credito(70000, el(21), None)
+        r, _ = await corrige(f"{sin_confirmar} fecha 20/12")
+        revisar(suman("compras")["2027-01-10"] == (70000,) and r.text.endswith("\n\n💳 Pasó de la factura del 10 de febrero a la del 10 de enero."),
+                "sin confirmar las cuotas, igual")
+        con_debito = compra(9000, el(20), medio="debito")
+        r, _ = await corrige(f"{con_debito} fecha 21/12")
+        revisar("💳" not in r.text, "lo que no fue con crédito no va en la factura")
+        db.fijar_tasa(ADMIN, "2026-10", 25)  # una compra vieja, de antes de «desde»: no suma, pero sus cuotas también cambian
+        vieja = a_credito(90000, "2026-10-05", 3)
+        r, _ = await corrige(f"{vieja} valor 30000")
+        revisar("factura" not in r.text and "💳 3 cuotas de unos" in r.text and "(25 % E.A.)" in r.text, "y lo que ya no sumaba no habla de facturas")
+    revisar(suman("compras", "cuotas_anteriores", "intereses", uid=ANA) == de_ana == enero, "la factura de la otra persona no cambió")
+
+    base_nueva()
+    mov = a_credito(300000, el(18), 3)
+    with dia(2026, 12, 30):
+        r, _ = await corrige(f"{mov} fecha 21/12")
+        revisar(r.text.endswith("Fecha: 18 dic → 21 dic"), "a quien no ha dicho los días de su tarjeta no le habla de facturas")
+        r, _ = await corrige(f"{mov} valor 150000")
+        revisar("3 cuotas de $50.000 más intereses" in r.text and "me falta la tasa" in r.text, "y si falta la tasa, la pide como al registrar")
+
+
+async def prueba_deshacer_la_correccion():
+    """«Deshacer» lleva por dentro cómo quedó y cómo estaba: sirve aunque el bot se reinicie, y no toca lo que cambió después."""
+    base_nueva()
+    db.guardar_plan(ADMIN, [cosa("Droguería", 60000, el(28), "salud")], [])
+    mi_tarjeta()
+    gasto = a_credito(60000, el(18), 3, en_plan("Droguería")["id"], descripcion="<b>Pastillas</b>")
+    viejo = db.agregar_movimiento(ADMIN, "2026-12-29 08:30:00", "ingreso", "salario", 1999999.99, "Quincena")
+    inicio, no_cambio = (todo_lo_de(ADMIN), todo_lo_de(ANA)), "No cambié nada: ya lo habías deshecho"
+
+    def ahora():
+        return todo_lo_de(ADMIN), todo_lo_de(ANA)
+    with dia(2026, 12, 30):
+        for mov, orden, queda in ((gasto, "fecha 28/11", "Fecha: 18 dic"), (gasto, "valor 15000", "Valor: $60.000"), (gasto, "categoria uber", "Categoría: Salud y droguería"),
+                                  (viejo, "fecha 28/12", "Fecha: 29 dic"), (viejo, "valor 5", "Valor: $2.000.000"), (viejo, "categoria extra", "Categoría: Salario")):
+            r, _ = await corrige(f"{mov} {orden}")
+            cambio, otra_vez = ahora() != inicio, toca_boton(r, boton="↩️ Deshacer")
+            reinicia()
+            await elige(r, "Deshacer")
+            nombre = "Quincena" if mov == viejo else "&lt;b&gt;Pastillas&lt;/b&gt;"
+            bien = cambio and ahora() == inicio and r.text == f"↩️ Listo: «{nombre}» (ID {mov}) quedó como antes.\n{queda}" and r.kw["reply_markup"] is None
+            await atiende_boton(otra_vez)
+            revisar(bien and ahora() == inicio and aviso_de(otra_vez)[0].startswith(no_cambio) and aviso_de(otra_vez)[1] and "quedó como antes" in r.text,
+                    f"{'ingreso' if mov == viejo else 'gasto'}, {orden}: la base queda igual que antes, y otro toque ya no cambia nada")
+
+        # Lo que cambió después
+        primera, _ = await corrige(f"{gasto} valor 15000")
+        segunda, _ = await corrige(f"{gasto} valor 20000")
+        guardado = ahora()
+        b = await elige(primera, "Deshacer")
+        revisar(aviso_de(b)[0].startswith(no_cambio) and ahora() == guardado and "→ $15.000" in primera.text, "si después lo corregiste otra vez, no lo toca")
+        await elige(segunda, "Deshacer")
+        revisar(db.movimiento(ADMIN, gasto)["monto"] == 15000, "la última sí se deshace")
+        await elige(primera, "Deshacer")
+        revisar(ahora() == inicio, "y ahí ya se puede deshacer la primera")
+        del_valor, _ = await corrige(f"{gasto} valor 15000")
+        await corrige(f"{gasto} fecha 10/12")
+        db.fijar_cuotas(ADMIN, gasto, 6)
+        await elige(del_valor, "Deshacer")
+        revisar([db.movimiento(ADMIN, gasto)[c] for c in ("monto", "fecha", "cuotas")] == [60000, "2026-12-10", 6], "si después cambiaste otra cosa, esa se queda")
+        r, _ = await corrige(f"{gasto} valor 15000")
+
+        # Otra persona, o alguien que ya no tiene acceso
+        guardado = ahora()
+        for uid in (ANA, LAURA):
+            b = toca_boton(r, uid, boton="↩️ Deshacer")
+            await atiende_boton(b)
+            revisar(aviso_de(b)[0].startswith(no_cambio) and "→ $15.000" in r.text and ahora() == guardado, "el botón de uno no le sirve a otra persona")
+        de_ana = compra(20000, el(18), uid=ANA)
+        suya, _ = await corrige(f"{de_ana} valor 15000", ANA)
+        db.cambiar_estado(ANA, "rechazado")
+        b = await elige(suya, "Deshacer", ANA)
+        revisar(aviso_de(b)[0].startswith(no_cambio) and "→ $15.000" in suya.text and db.movimiento(ANA, de_ana)["monto"] == 15000,
+                "ni a quien ya no tiene acceso, aunque sea lo suyo")
+        db.cambiar_estado(ANA, "activo")
+        for uid, orden in ((ADMIN, f"cor:{de_ana}:valor:15000.0:1.0"), (ANA, f"cor:{gasto}:valor:15000.0:1.0")):
+            b = toca(orden, uid)
+            await atiende_boton(b)
+            revisar(aviso_de(b)[1] and db.movimiento(ANA, de_ana)["monto"] == 15000 and db.movimiento(ADMIN, gasto)["monto"] == 15000,
+                    "y con el ID de lo ajeno tampoco cambia nada")
+
+        guardado = ahora()
+        for datos in ("", "x", f"{gasto}", f"{gasto}:valor", f"{gasto}:valor:15000.0", f"{gasto}:valor:15000.0:x", f"{gasto}:valor:15000.0:nan",
+                      f"{gasto}:valor:15000.0:inf", f"{gasto}:valor:15000.0:1.0:2.0", f"{gasto}:fecha:2026-12-10:ayer", f"{gasto}:fecha:2026-12-10:2026-13-01",
+                      f"{gasto}:monto:15000.0:1.0", f"{gasto}:plan_id:1:2", f"-{gasto}:valor:15000.0:1.0", "x:valor:15000.0:1.0"):
+            b = toca(f"cor:{datos}")
+            await atiende_boton(b)
+            if b.callback_query.answer.await_args.args != (None,) or b.callback_query.edit_message_text.await_count or b.callback_query.answer.await_count != 1:
+                revisar(False, f"«cor:{datos}» no hace nada")
+        revisar(ahora() == guardado, "un botón con datos raros no rompe ni cambia nada")
+        db.borrar_movimiento(ADMIN, gasto)
+        guardado = ahora()
+        b = await elige(r, "Deshacer")
+        revisar(aviso_de(b)[0].startswith(no_cambio) and ahora() == guardado, "si después lo borraste, no vuelve")
+
+        # Lo que cabe dentro del botón
+        vieja = "educación_y_formación_de_la_otra_versión"  # con las tildes ocupa más: Telegram cuenta los bytes, y no las letras
+        otra = db.agregar_movimiento(ADMIN, "2026-12-18", "gasto", vieja, 5000, "De antes")
+        largas = sorted(cats.CLAVES_GASTO, key=len)[-2:]
+        muy_largo = db.agregar_movimiento(ADMIN, "2026-12-18", "gasto", largas[0], ia_gemini.MONTO_MAXIMO - 0.01, "Lo más largo")
+        with db.conectar() as con:
+            con.execute("UPDATE transacciones SET id = ? WHERE id = ?", (10 ** 18 - 1, muy_largo))
+        for orden in (f"categoria {largas[1]}", "valor 9999999999", "fecha 1/1/2000"):
+            r, _ = await corrige(f"{10 ** 18 - 1} {orden}")
+            [datos] = botones(r)[0].values()
+            if len(datos.encode()) > 64:
+                revisar(False, f"«{datos}» no cabe en un botón de Telegram")
+        r, _ = await corrige(f"{otra} categoria comida")
+        datos = f"cor:{otra}:categoria:comida:{vieja}"
+        revisar(len(datos) < 64 < len(datos.encode()) and f"Categoría: {vieja} → Comida y mercado" in r.text and r.kw["reply_markup"] is None
+                and db.movimiento(ADMIN, otra)["subtipo"] == "comida",
+                "«Deshacer» siempre cabe. Si la categoría de antes es larguísima, corrige y ya, sin ese botón")
+
+
+async def prueba_corregir_al_azar():
+    """Dos personas con tarjetas, planes y compras al azar. Lo que debe cambiar se calcula aparte, sin SQL. La base queda como si
+    estuviera bien escrito desde el principio, la respuesta dice lo que se movió, y «Deshacer» deja todo como estaba."""
+    base_nueva()
+    with db.conectar() as con:  # sin topes: las alertas se prueban aparte
+        con.execute("DELETE FROM presupuestos")
+    await comando(bot.ver_gastos, uid=ANA)  # la primera vez que escribe, el bot actualiza su nombre
+    azar, casos, bien, vistos = random.Random(27), 25, collections.Counter(), collections.Counter()
+
+    def foto():
+        """Todo lo de las dos personas: sus filas, y lo que el dashboard lee de ellas. Menos 'hechos', donde el bot anota sus tareas."""
+        with db.conectar() as con:
+            return {t: sorted(map(tuple, con.execute(f"SELECT * FROM {t}")), key=str)
+                    for t in (*db.tablas(con) - {"hechos"}, *VISTAS_DEL_DASHBOARD)}
+
+    def su_factura(p, gasto, hoy):
+        """Cuándo se paga la primera factura de esa compra. None si no suma en ninguna."""
+        sola = SimpleNamespace(**vars(p) | {"gastos": [gasto], "plan": []})
+        return next((bot.dia_largo(cuando) for cuando, f in factura_aparte(sola, hoy)[0].items() if f["compras"]), None)
+
+    def su_plan(p, gasto, hoy):
+        """Cuánto va de lo que está unido a ese gasto, si ya está completo y en qué mes cuenta."""
+        for cosa_ in (c for c in p.plan if c["id"] == gasto["plan_id"]):
+            suyos = [g for g in p.gastos if g["plan_id"] == cosa_["id"]]
+            van, termina = sum(g["monto"] for g in suyos), datetime.date.fromisoformat(cosa_["fecha"]) + datetime.timedelta(days=6)
+            return van, van > cosa_["presupuesto"] - 1 or (cosa_["semanal"] and termina < hoy), max(g["fecha"] for g in suyos)[:7]
+        return 0, False, ""
+    for _ in range(casos):
+        hoy, numero = datetime.date(2027, 1, 1) + datetime.timedelta(azar.randrange(120)), itertools.count(1)
+        personas = [tarjeta_al_azar(azar, uid, hoy, numero) for uid in (ADMIN, ANA)]
+        guardar_tarjetas(personas)
+        reloj_de_la_base(hoy)
+        inicio = foto()
+        with dia(hoy.year, hoy.month, hoy.day):  # también lo que se calcula aparte: a las fechas lejanas el bot les pone el año
+            for p in personas:
+                g = azar.choice([g for g in p.gastos if g["plan_id"]] or p.gastos)
+                estaba, factura, plan = dict(g), su_factura(p, g, hoy), su_plan(p, g, hoy)
+                [(que, columna, valor)] = azar.choices((
+                    ("fecha", "fecha", str(hoy - datetime.timedelta(azar.randrange(90))) + g["fecha"][10:]),
+                    ("valor", "monto", azar.choice((8000.0, 50000.0, 300000.0))), ("categoria", "subtipo", "uber")), (5, 4, 1))
+                escrito = "/".join(reversed(valor[:10].split("-"))) if que == "fecha" else str(valor).removesuffix(".0")
+                r, _ = await corrige(f"{g['id']} {que} {escrito}", p.uid)
+                g[columna], quedo, dijo = valor, foto(), r.text
+                if g != estaba:
+                    await elige(r, "Deshacer", p.uid)
+                bien["con «Deshacer», la base queda como estaba"] += foto() == inicio
+                guardar_tarjetas(personas)
+                inicio = foto()
+                bien["la base queda como si estuviera bien escrito desde el principio"] += quedo == inicio
+
+                ahora, plan_ahora = su_factura(p, g, hoy), su_plan(p, g, hoy)
+                debe = {"ya estaba así": g == estaba, "🗓️ Pasó de": g["fecha"][:7] != estaba["fecha"][:7],
+                        f"de la factura del {factura} a la del {ahora}": bool(factura and ahora and factura != ahora),
+                        f"Salió de la factura del {factura},": bool(factura and not ahora), f"Ahora suma en la factura del {ahora}.": bool(ahora and not factura),
+                        f"van {bot.pesos(plan_ahora[0])} de": plan != plan_ahora, "Vuelve a estar pendiente": plan[1] and not plan_ahora[1],
+                        "Ya está completo": plan_ahora[1] and not plan[1], "ahora cuenta en": plan[2] != plan_ahora[2]}
+                bien["la respuesta dice lo que se movió, y nada más"] += (all((texto in dijo) == dice_ for texto, dice_ in debe.items())
+                                                                         and ("factura del" in dijo) == (factura != ahora) and ("🔗" in dijo) == (plan != plan_ahora))
+                vistos.update(n for n, dice_ in enumerate(debe.values()) if dice_)
+    for que, cuantas in bien.items():
+        revisar(cuantas == casos * 2, f"{que}, en {casos * 2} correcciones al azar ({cuantas} bien)")
+    revisar(len(vistos) == 9, f"y pasó de todo (lo que menos, {min(vistos.values())} veces)")
+
+
+async def prueba_corregir_con_fallas():
+    """Cuando falla la base o Telegram: si no guardó, lo dice; si ya guardó, nada puede decir que no pudo."""
+    no_abre = sqlite3.OperationalError("database is locked")
+    base_nueva()
+    db.guardar_plan(ADMIN, [cosa("Droguería", 60000, el(28), "salud")], [])
+    mi_tarjeta()
+    db.fijar_tope(ADMIN, "2026-12", "salud", 1000)
+    mov = a_credito(87000, el(18), 3, en_plan("Droguería")["id"], descripcion="Pastillas")
+    db.marcar_alerta(ADMIN, "2026-12", "salud", 100)
+    db.marcar_alerta(ADMIN, "2026-12", "salud", 80)
+    inicio = todo_lo_de(ADMIN)
+
+    def limpio(log):
+        """El registro dice qué falló, sin montos ni descripciones."""
+        return log.texto and not re.search(r"87\.?000|45\.?000|Pastillas|Droguer", log.texto)
+    with dia(2026, 12, 30):
+        for falla in ("corregir_movimiento", "plan", "_soltar_alertas"):  # la última es a la mitad: ya había cambiado el valor
+            with patch.object(db, falla, side_effect=no_abre), TestLog("bot") as log:
+                r, _ = await corrige(f"{mov} valor 45000")
+            revisar(r.text == "❌ No pude corregirlo. Intenta de nuevo en un momento." and "reply_markup" not in r.kw and todo_lo_de(ADMIN) == inicio
+                    and limpio(log) and f"No pude corregir el movimiento {mov}" in log.texto, f"si la base falla antes de guardar (db.{falla}), lo dice y no cambia nada")
+
+        for que, falla in ((bot, "revisar_tope"), (db, "tope"), (bot, "texto_cuotas"), (db, "factura"), (bot, "linea_union")):
+            with patch.object(que, falla, side_effect=no_abre), TestLog("bot") as log:
+                r, _ = await corrige(f"{mov} fecha 30/11" if falla == "factura" else f"{mov} valor 45000")
+            revisar(r.text == f"✅ Corregí el movimiento {mov}, pero no pude mostrarte el detalle." and todo_lo_de(ADMIN) != inicio and limpio(log)
+                    and "falló el resumen" in log.texto, f"si ya guardó y falla lo de después ({falla}), no dice que no pudo")
+            await elige(r, "Deshacer")
+            if todo_lo_de(ADMIN) != inicio:
+                revisar(False, f"y se puede deshacer ({falla})")
+
+        r, _ = await corrige(f"{mov} valor 45000")
+        guardado, texto = todo_lo_de(ADMIN), r.text
+        with patch.object(db, "conectar", side_effect=no_abre), TestLog("bot") as log:
+            b = await elige(r, "Deshacer")
+        revisar(aviso_de(b) == ("No pude deshacerlo. Intenta de nuevo.", True) and (r.text, todo_lo_de(ADMIN)) == (texto, guardado) and limpio(log),
+                "si la base falla al deshacer, lo dice, y el botón sigue ahí")
+        with patch.object(bot, "revisar_tope", side_effect=no_abre), TestLog("bot") as log:
+            b = await elige(r, "Deshacer")
+        revisar(b.callback_query.answer.await_args.args == (None,) and "quedó como antes" in r.text and todo_lo_de(ADMIN) == inicio and limpio(log),
+                "y si ya deshizo y falla lo de después, no dice que no pudo")
+
+        # Telegram no deja cambiar el mensaje, o no deja mandar la alerta
+        u, c = escribe("/corregir"), contexto(f"{mov}", "valor", "45000")
+        original = u.message.reply_text
+
+        async def no_se_deja(texto_, **kw):
+            enviado_ = await original(texto_, **kw)
+            enviado_.edit_text = AsyncMock(side_effect=BadRequest("Message can't be edited"))
+            return enviado_
+        u.message.reply_text = no_se_deja
+        with TestLog("bot"):
+            await bot.corregir(u, c)
+        respaldo = u.message.enviados[-1].reply_text.await_args
+        revisar(respaldo.args[0] == f"✅ Corregí el movimiento {mov}, pero no pude mostrarte el detalle." and "Deshacer" in str(respaldo.kwargs["reply_markup"])
+                and db.movimiento(ADMIN, mov)["monto"] == 45000, "si no puede cambiar su mensaje, manda uno nuevo, con «Deshacer»")
+        r = Enviado("", respaldo.kwargs)
+        b, c = toca_boton(r, boton="↩️ Deshacer", contesta=BadRequest("Query is too old")), contexto()
+        b.callback_query.edit_message_text = AsyncMock(side_effect=BadRequest("Message can't be edited"))
+        with TestLog("bot"):
+            await atiende_boton(b, c)
+        revisar(todo_lo_de(ADMIN) == inicio and avisos(c)[0].startswith("↩️ Listo: «Pastillas»"), "y un toque viejo también deshace, y lo cuenta en un mensaje nuevo")
+        db.fijar_tope(ADMIN, "2026-12", "uber", 50000)
+        with TestLog("bot"):
+            r, alertas = await corrige(f"{mov} categoria uber", falla=BadRequest("Timed out"))
+        revisar("✏️ Corregí" in r.text and len(alertas) == 1 and not db.alerta_enviada(ADMIN, "2026-12", "uber", 100),
+                "si la alerta no pudo llegar, la corrección queda y la alerta se intenta en el próximo gasto")
+        db.fijar_tope(ADMIN, "2026-12", "uber", 0)
+
+        # Lo borró en otro mensaje, justo mientras lo corregía
+        with patch.object(db, "corregir_movimiento", return_value=None), TestLog("bot"):
+            r, _ = await corrige(f"{mov} valor 45000")
+        revisar("No pude corregirlo" in r.text, "si lo borran mientras tanto, no se rompe")
 
 
 # ---- /dashboard: el dashboard es otro proyecto, y busca los códigos en la vista v_cuentas
@@ -6243,6 +6801,7 @@ async def prueba_consultas():
     await bot.ver_gastos(u, contexto())
     revisar("Uber de Ana" in u.message.enviados[0].text and "Regalo" not in u.message.enviados[0].text,
             "/gastos solo muestra lo propio")
+    revisar("/corregir ID valor" in u.message.enviados[0].text and "/borrar ID" in u.message.enviados[0].text, "y dice cómo corregir o borrar")
     u = escribe("/borrar", ANA)
     await bot.borrar_gasto(u, contexto(str(suyo["id"])))
     revisar("No encontré" in u.message.enviados[0].text and db.movimiento(ADMIN, suyo["id"]), "/borrar no toca lo ajeno")
@@ -6757,11 +7316,11 @@ async def prueba_arranque():
     comandos = [h for h in manejadores if isinstance(h, CommandHandler)]
     revisar("callback_query" in capturado["kwargs"]["allowed_updates"], "le pide a Telegram también los toques de los botones")
     revisar(sorted(h.pattern.pattern for h in manejadores if isinstance(h, CallbackQueryHandler))
-            == ["^(com|fal):", "^acceso:", "^aldia$", "^cierre:", "^completar:", "^cuotas:", "^dato:", "^des:", "^gasto:", "^grupo:",
+            == ["^(com|fal):", "^acceso:", "^aldia$", "^cierre:", "^completar:", "^cor:", "^cuotas:", "^dato:", "^des:", "^gasto:", "^grupo:",
                 "^medio:", "^otros:", "^plan:", "^rev:", "^tarjeta:", "^tasa:", "^unir:", "^ver:", "^verplan:"], "todos los tipos de botón están conectados")
-    revisar(len(comandos) == 22 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
+    revisar(len(comandos) == 23 and all("ChatType.PRIVATE" in str(h.filters) for h in manejadores
                                         if not isinstance(h, CallbackQueryHandler)),
-            "los 22 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")
+            "los 23 comandos, los mensajes, las notas de voz y los archivos solo funcionan en chats privados")
     con, sin = menu
     revisar(menu[con] == [*ayuda[con], "start"] and set(menu[con]) <= {c for h in comandos for c in h.commands},
             "el menú y la ayuda tienen los mismos comandos, y todos existen")
@@ -6841,6 +7400,10 @@ async def correr(parte: int) -> None:
               ("Completarlos", prueba_completarlos), ("Qué se completa", prueba_completar_solo_eso),
               ("Completar, y algo cambia", prueba_completar_y_algo_cambia),
               ("Los intereses, el día 1", prueba_intereses_del_dia_1),
+              ("/corregir", prueba_corregir), ("Lo que no se puede corregir", prueba_no_se_puede_corregir),
+              ("Corregir, y los topes", prueba_corregir_y_los_topes), ("Corregir, y el plan", prueba_corregir_y_el_plan),
+              ("Corregir, y la factura", prueba_corregir_y_la_factura), ("Deshacer una corrección", prueba_deshacer_la_correccion),
+              ("Corregir al azar", prueba_corregir_al_azar), ("Corregir, y algo falla", prueba_corregir_con_fallas),
               ("/dashboard", prueba_dashboard), ("Dos códigos a la vez", prueba_dos_codigos_a_la_vez),
               ("Sin acceso no hay código", prueba_codigo_sin_acceso), ("El código no deja rastro", prueba_codigo_sin_rastro),
               ("Consultas", prueba_consultas), ("Exportar a Excel", prueba_exportar),
