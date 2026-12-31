@@ -1,6 +1,6 @@
 # Plan de la etapa 2
 
-**Estado:** aprobado. Fases 1 a 6 hechas, y también la entrada al dashboard; sigue la 7. Al terminar cada una se anota aquí.
+**Estado:** aprobado. Fases 1 a 6 hechas, y también la entrada al dashboard y `/corregir`; sigue la 7. Al terminar cada una se anota aquí.
 
 El bot va a conocer tus gastos planeados, unirlos con lo que registras y calcular la factura de la tarjeta. El dashboard, que es otro proyecto, lee el resultado en cuatro vistas. Los montos, fechas, días de corte y tasas de los ejemplos son inventados.
 
@@ -335,6 +335,47 @@ El resumen del día 1 termina con los intereses de la próxima factura, si los t
 - Lo que ya compraste y no has unido cuenta dos veces: como compra y como pendiente. `/tarjeta` dice cuántos atrasados hay.
 - Supone que pagas cada factura completa. Si quedas debiendo, eso va en tu saldo, igual que los intereses de tus cuotas viejas.
 - Si cambias los días de tu tarjeta, las facturas anteriores también se calculan con los nuevos.
+
+## Corregir un movimiento
+
+Va antes de la fase 7. Para arreglar un movimiento ya no toca borrarlo y escribirlo otra vez:
+
+```
+/corregir 45 fecha 21/12
+
+✏️ Corregí «Chaqueta» (ID 45)
+Fecha: 18 dic → 21 dic
+
+💳 Su primera cuota pasó de la factura del 10 de enero a la del 10 de febrero.
+[↩️ Deshacer]
+
+/corregir 42 valor 45000
+
+✏️ Corregí «Droguería» (ID 42)
+Valor: $60.000 → $45.000
+
+🎯 Salud y droguería en diciembre de 2026: llevas $45.000 de $100.000 (45 %).
+🔗 15 · Droguería: van $45.000 de $60.000. Vuelve a estar pendiente
+[Ya está completo] [Faltan compras]
+[↩️ Deshacer]
+```
+
+- Arregla la fecha, el valor o la categoría de un gasto o de un ingreso. Conserva el ID, la unión con el plan, el medio de pago, las cuotas y si es sin intereses.
+- La fecha se escribe como en `/mover` y no puede ser futura. El valor tiene que ser mayor que 0. La categoría tiene que ser del mismo tipo: un gasto no se vuelve ingreso.
+- La respuesta dice qué había y qué quedó. Lo demás sale solo si cambió: el mes, los topes de antes y de ahora, la factura, las cuotas con sus intereses y lo que va del plan.
+- Si algo del plan deja de estar completo, pregunta si eso era todo. Lo que ya diste por completo sigue completo.
+- «Deshacer» lleva por dentro cómo quedó y cómo estaba. Por eso sirve aunque el bot se reinicie y, si el movimiento cambió después, no lo toca.
+- Con el ID de otra persona responde igual que si no existiera.
+- Si al registrar un gasto el monto parece muy bajo, el bot da la corrección lista para copiar, en vez de mandarte a borrarlo.
+
+**Base:** nada.
+
+**Pruebas:** los topes de los dos meses, `/plan`, la factura de antes y la de ahora, los intereses cuando cambia el mes de la tasa, algo del plan que deja de estar completo, «Deshacer» dos veces, y correcciones al azar de dos personas en la misma base, comparadas con una cuenta hecha aparte.
+
+**Riesgos:**
+
+- El reporte del día 1 que ya te llegó no cambia: para ver un mes con lo corregido, `/mes 11`.
+- La alerta de un tope puede llegar otra vez: si con la corrección ya no te pasas y después vuelves a pasarte, avisa de nuevo.
 
 ## Fase 7. Fechas clave
 

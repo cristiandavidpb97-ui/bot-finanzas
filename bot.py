@@ -8,6 +8,7 @@
 #   * Varias cuentas: cada persona usa el mismo bot desde su Telegram y solo ve lo suyo.
 #     Quien escribe /start queda pendiente hasta que el administrador lo aprueba.
 #   * Topes por mes y categoría, con un aviso al llegar al 80 % y otro si te pasas.
+#   * /corregir arregla la fecha, el valor o la categoría de un movimiento sin borrarlo.
 #   * Mandas el Excel con lo que piensas gastar y, si confirmas el resumen, queda como tu plan (plan_excel.py).
 #     Al registrar un gasto, te pregunta si es alguno de los que tenías planeados (parecidos.py).
 #   * El día 1 manda el reporte del mes que terminó y trae los topes del mes anterior. Si el bot
@@ -26,6 +27,7 @@ import datetime
 import html
 import itertools
 import logging
+import math
 import os
 import re
 import secrets
@@ -319,6 +321,7 @@ def texto_ayuda(fila: dict) -> str:
         "/unir 12 5 – el gasto 12 es el 5 de tu plan; /unir 12 0 lo suelta\n"
         "/mover 5 20/1 – pasa el 5 de tu plan para el 20 de enero\n"
         "/gastos – tus últimos movimientos\n"
+        "/corregir 12 valor 90000 – arregla el movimiento 12; también «fecha 14/12» o «categoria comida»\n"
         "/borrar 12 – borra el movimiento 12\n"
         "/cuotas 12 3 – el gasto 12 fue con crédito, a 3 cuotas; /cuotas 12 0 se las quita\n"
         "/tarjeta – cuánto va tu próxima factura (o /tarjeta 3 para la de marzo)\n"
@@ -471,9 +474,11 @@ def teclado_medio(mov_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([botones_medio(f"medio:{mov_id}")])
 
 
-async def revisar_tope(context: ContextTypes.DEFAULT_TYPE, uid: int, categoria: str, mes: str) -> list[str]:
+async def revisar_tope(context: ContextTypes.DEFAULT_TYPE, uid: int, categoria: str, mes: str,
+                       con_mes: bool = False) -> list[str]:
     """Línea con cómo va el tope de la categoría y, una sola vez por mes, dos alertas: al llegar al 80 % y
-    al pasarse. Gastar justo lo planeado (un pago fijo, como el de la casa) no es una alarma."""
+    al pasarse. Gastar justo lo planeado (un pago fijo, como el de la casa) no es una alarma. Con 'con_mes', la línea
+    también dice de qué mes habla."""
     nombre = cats.nombre(categoria)
     if mes == db.mes_de(hoy()):
         db.preparar_mes(uid, mes)  # por si el día 1 el bot estaba apagado y no trajo los topes
@@ -495,7 +500,13 @@ async def revisar_tope(context: ContextTypes.DEFAULT_TYPE, uid: int, categoria: 
                  f"Te quedan {pesos(limite - gastado)}.")
         if await enviar(context, uid, texto):
             db.marcar_alerta(uid, mes, categoria, 80)
-    return [f"🎯 {esc(nombre)}: llevas {pesos(gastado)} de {pesos(limite)} ({pct:.0f} %)."]
+    cuando = f" en {nombre_mes(mes)}" if con_mes else ""
+    return [f"🎯 {esc(nombre)}{cuando}: llevas {pesos(gastado)} de {pesos(limite)} ({pct:.0f} %)."]
+
+
+def aviso_monto_bajo(mov_id: int, monto: float) -> str:
+    return (f"⚠️ El monto parece muy bajo. Si querías decir miles: <code>/corregir {mov_id} valor "
+            f"{monto * 1000:.0f}</code>")
 
 
 async def guardar_registro(update: Update, context: ContextTypes.DEFAULT_TYPE, fila: dict, datos: dict, mensaje):
@@ -538,8 +549,7 @@ async def mostrar_registro(context: ContextTypes.DEFAULT_TYPE, uid: int, mov_id:
         elif medio and not con_credito:
             lineas.append(f"💳 Medio de pago: {db.NOMBRE_MEDIO[medio]}")
         if datos["monto"] < 1000:
-            lineas.append(f"\n⚠️ El monto parece muy bajo. Si querías decir miles, bórralo con /borrar {mov_id} "
-                          "y escríbelo de nuevo.")
+            lineas.append(f"\n{aviso_monto_bajo(mov_id, datos['monto'])}")
         if datos["tipo"] == "gasto":
             extra = await revisar_tope(context, uid, datos["categoria"], db.mes_de(datos["fecha"]))
             if extra:
@@ -649,10 +659,15 @@ async def cambiar_mensaje(context, consulta, texto: str, teclado: InlineKeyboard
 
 async def cambiar_pregunta(context, consulta, mov_id: int, pregunta: str, respuesta: str,
                            teclado: InlineKeyboardMarkup | None = None) -> None:
-    """Pone la respuesta donde estaba la pregunta, que siempre va de última en el mensaje."""
+    """Pone la respuesta donde estaba la pregunta, que siempre va de última en el mensaje. Si el mensaje es de /corregir, su
+    «Deshacer» se queda debajo de lo que siga."""
     # De los mensajes muy viejos ya no llega el texto: ahí solo se puede decir de qué movimiento se habla.
     texto = getattr(consulta.message, "text_html", None) or f"ID {mov_id}\n{pregunta}"
     antes, estaba, _ = texto.rpartition(pregunta)
+    tenia = getattr(consulta.message, "reply_markup", None)
+    deshacer = [fila for fila in (tenia.inline_keyboard if tenia else ()) if str(fila[0].callback_data).startswith("cor:")]
+    if deshacer:
+        teclado = InlineKeyboardMarkup([*(teclado.inline_keyboard if teclado else ()), *deshacer])
     await cambiar_mensaje(context, consulta, antes + respuesta if estaba else f"{texto}\n{respuesta}", teclado)
 
 
@@ -1328,6 +1343,12 @@ def con_pregunta_pago(linea: str, gasto: dict, planeado: dict | None) -> tuple[s
     return f"{linea}\n{pregunta}" if pregunta else linea, teclado
 
 
+def botones_cierre(mov_id: int, plan_id: int) -> list[InlineKeyboardButton]:
+    """Para algo del plan que no llegó a lo planeado: si eso era todo, o faltan compras."""
+    return [InlineKeyboardButton("Ya está completo", callback_data=f"cierre:{mov_id}:{plan_id}:completo"),
+            InlineKeyboardButton("Faltan compras", callback_data=f"cierre:{mov_id}:{plan_id}:abierto")]
+
+
 def como_quedo(gasto: dict, planeado: dict | None, al_registrar: bool = True) -> tuple[str, InlineKeyboardMarkup | None]:
     """Con qué quedó unido un gasto, y la pregunta que sigue: si ya está completo o, si eso no hace falta, cómo lo pagó."""
     linea = linea_union(planeado)
@@ -1335,9 +1356,7 @@ def como_quedo(gasto: dict, planeado: dict | None, al_registrar: bool = True) ->
         return con_pregunta_pago(linea, gasto, planeado)
     if planeado["semanal"] and (al_registrar or planeado["hecho"]):  # se cierra solo; antes de tiempo, únicamente con /unir
         return con_pregunta_pago(linea, gasto, planeado)
-    datos = f"cierre:{gasto['id']}:{planeado['id']}"
-    return linea, InlineKeyboardMarkup([[InlineKeyboardButton("Ya está completo", callback_data=f"{datos}:completo"),
-                                         InlineKeyboardButton("Faltan compras", callback_data=f"{datos}:abierto")]])
+    return linea, InlineKeyboardMarkup([botones_cierre(gasto["id"], planeado["id"])])
 
 
 async def cambiar_union(context, consulta, mov_id: int, texto: str, teclado: InlineKeyboardMarkup | None) -> None:
@@ -1498,8 +1517,8 @@ def enumerar(gastos: list[dict]) -> str:
 
 
 def nombre_gasto(gasto: dict) -> str:
-    """'«Droguería» (ID 42)'"""
-    return f"«{esc(acortar(gasto['descripcion'] or 'Gasto', MAX_NOMBRE))}» (ID {gasto['id']})"
+    """'«Droguería» (ID 42)'. /corregir también la usa con los ingresos."""
+    return f"«{esc(acortar(gasto['descripcion'] or gasto['tipo'].capitalize(), MAX_NOMBRE))}» (ID {gasto['id']})"
 
 
 def nombre_planeado(planeado: dict) -> str:
@@ -2542,6 +2561,227 @@ async def responder_dato(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await mandar_paso(context, uid, paso)
 
 
+# ============================================================================ corregir un movimiento
+
+# Lo que arregla /corregir, como lo escribe la persona: {qué: (su columna en la base, el nombre que se muestra)}
+CORREGIBLES = {"fecha": ("fecha", "Fecha"), "valor": ("monto", "Valor"), "categoria": ("subtipo", "Categoría")}
+USO_CORREGIR = ("⚠️ Uso: /corregir <ID> y lo que vas a arreglar. El ID sale en /gastos.\nEjemplos:\n"
+                "/corregir 45 fecha 14/12\n/corregir 45 valor 90000\n/corregir 45 categoria suscripciones")
+NO_LO_ENCONTRE = "❌ No encontré un movimiento tuyo con ese ID. Usa /gastos para ver los números."
+
+
+def leer_correccion(que: str, texto: str, mov: dict, dia: datetime.date) -> str | float:
+    """Lo que debe decir el movimiento, listo para guardarlo. El texto del ValueError es para la persona."""
+    comando = f"/corregir {mov['id']} {que}"
+    if que == "fecha":
+        try:
+            fecha = leer_fecha(texto, dia)
+        except ValueError:
+            raise ValueError(f"No entendí esa fecha. Escríbela así: {comando} 14/12") from None
+        if fecha <= dia:
+            return str(fecha)
+        anio = dia.year if (fecha.month, fecha.day) <= (dia.month, dia.day) else dia.year - 1  # el de la última vez que pasó
+        raise ValueError(f"El {dia_largo(str(fecha))} todavía no ha llegado. Si es el de {anio}, escríbelo así: "
+                         f"{comando} {fecha.day}/{fecha.month}/{anio}")
+    if que == "valor":
+        try:
+            if not re.fullmatch(r"\S+( mil)?", texto.lower()):  # leer_monto() junta todo, y «90000 12000» sería un solo número
+                raise ValueError("no es un solo número")
+            return leer_monto(texto)
+        except ValueError:
+            raise ValueError(f"Escribe un solo número, mayor que 0. Ejemplo: {comando} 90000") from None
+    clave = cats.buscar(texto, mov["tipo"])
+    if clave is None:
+        raise ValueError(f"«{acortar(texto, MAX_NOMBRE)}» no es una categoría de {mov['tipo']}s. Míralas en /categorias.")
+    return clave
+
+
+def lo_que_dice(que: str, mov: dict) -> str:
+    """'14 dic', '$90.000' o 'Suscripciones'."""
+    if que == "fecha":
+        return dia_corto(mov["fecha"][:10])
+    return pesos(mov["monto"]) if que == "valor" else esc(cats.nombre(mov["subtipo"]))
+
+
+def topes_movidos(antes: dict, ahora: dict) -> list[tuple[str, str]]:
+    """En qué categorías y meses cambió lo gastado al corregir un movimiento: de donde salió y, de última, donde quedó. Los
+    ingresos no tienen topes."""
+    if ahora["tipo"] != "gasto":
+        return []
+    sale, entra = [(mov["subtipo"], db.mes_de(mov["fecha"])) for mov in (antes, ahora)]
+    if sale != entra:
+        return [sale, entra]
+    return [entra] if antes["monto"] != ahora["monto"] else []
+
+
+def su_factura(uid: int, compra: dict) -> str | None:
+    """Qué día se paga la factura en la que empieza a sumar una compra con crédito. None si no suma en ninguna: es de antes del
+    día en que empieza /tarjeta, o la persona no ha dicho los días de la suya."""
+    dia, desde = compra["fecha"][:10], db.usuario(uid)["tarjeta_desde"]
+    return db.factura(uid, dia=dia)["fecha_pago"] if desde and dia >= desde else None
+
+
+def lineas_credito(uid: int, antes: dict, ahora: dict) -> list[str]:
+    """Lo que cambió en la tarjeta al corregir una compra con crédito: en qué factura va, y sus cuotas e intereses."""
+    lineas, (sale, entra) = [], [su_factura(uid, compra) for compra in (antes, ahora)]
+    if sale and entra and sale != entra:
+        pasa = "Su primera cuota pasó" if (ahora["cuotas"] or 1) > 1 else "Pasó"
+        lineas.append(f"💳 {pasa} de la factura del {dia_largo(sale)} a la del {dia_largo(entra)}.")
+    elif sale and not entra:
+        desde = dia_corto(db.usuario(uid)["tarjeta_desde"])
+        lineas.append(f"💳 Salió de la factura del {dia_largo(sale)}, y no suma en otra: /tarjeta suma desde el {desde}. Lo de "
+                      "antes va en tu saldo.")
+    elif entra and not sale:
+        lineas.append(f"💳 Ahora suma en la factura del {dia_largo(entra)}.")
+    if ahora["cuotas"] and texto_cuotas(uid, ahora) != texto_cuotas(uid, antes):
+        lineas.append(texto_cuotas(uid, ahora))
+    return lineas
+
+
+def linea_plan_corregido(gasto: dict, antes: list[dict], ahora: list[dict]) -> tuple[str, list[InlineKeyboardButton]]:
+    """Lo que cambió en el plan al corregir uno de sus gastos: '🔗 15 · Droguería: van $45.000 de $60.000. Vuelve a estar
+    pendiente'. Si dejó de estar completo, también los botones para decir si eso era todo."""
+    estaba = {planeado["id"]: planeado for planeado in antes}
+
+    def cambio(planeado, *campos) -> bool:
+        return any(planeado[campo] != estaba[planeado["id"]][campo] for campo in campos)
+    suyo = next((planeado for planeado in ahora if planeado["id"] == gasto["plan_id"]), None)
+    if suyo is None or not cambio(suyo, "van", "hecho", "cuenta_en"):
+        return "", []
+    linea, botones = linea_union(suyo) + (", completo" if suyo["cierre"] == "completo" else ""), []
+    if cambio(suyo, "cuenta_en"):
+        linea += f". En /plan ahora cuenta en {nombre_mes(suyo['cuenta_en'])}"
+    if cambio(suyo, "hecho"):
+        linea += ". Ya está completo" if suyo["hecho"] else ". Vuelve a estar pendiente"
+        if not suyo["hecho"] and not suyo["semanal"]:  # lo semanal se cierra solo
+            botones = botones_cierre(gasto["id"], suyo["id"])
+    otras = [nombre_planeado(p) for p in ahora if p["va_con"] == suyo["id"] and cambio(p, "hecho", "cuenta_en")]
+    if len(otras) > MAX_LISTA:
+        otras[MAX_LISTA:] = [f"{len(otras) - MAX_LISTA} más"]
+    if otras:
+        linea += f", igual que lo que iba en esa compra: {con_y(otras)}"
+    return linea, botones
+
+
+async def lo_que_movio(context: ContextTypes.DEFAULT_TYPE, uid: int, antes: dict, ahora: dict,
+                       plan_antes: list[dict]) -> tuple[list[str], list[InlineKeyboardButton]]:
+    """Lo que cambió en otras partes al corregir un movimiento, un renglón por cosa: el mes, los topes, la tarjeta y el plan.
+    El del plan va de último, porque al contestar sus botones se cambia por la respuesta."""
+    lineas, meses, topes = [], [db.mes_de(mov["fecha"]) for mov in (antes, ahora)], topes_movidos(antes, ahora)
+    if meses[0] != meses[1]:
+        lineas.append(f"🗓️ Pasó de {nombre_mes(meses[0])} a {nombre_mes(meses[1])}.")
+    for categoria, mes in topes:
+        # Sin tope solo hay algo que decir si acaba de llegar ahí: «queda por fuera de tus topes»
+        if (categoria, mes) != topes[0] or db.tope(uid, mes, categoria):
+            lineas += await revisar_tope(context, uid, categoria, mes, con_mes=True)
+    if ahora["tipo"] == "gasto" and ahora["medio_pago"] == "tarjeta":
+        lineas += lineas_credito(uid, antes, ahora)
+    linea, botones = linea_plan_corregido(ahora, plan_antes, db.plan(uid)) if ahora["plan_id"] else ("", [])
+    return lineas + [linea] if linea else lineas, botones
+
+
+def boton_como_estaba(que: str, antes: dict, ahora: dict) -> InlineKeyboardButton | None:
+    """«Deshacer», debajo de una corrección. Lleva por dentro cómo quedó y cómo estaba: por eso sirve aunque el bot se reinicie.
+    None si no cabe: una categoría que ya no está en categorias.py puede tener un nombre muy largo."""
+    columna = CORREGIBLES[que][0]
+    quedo, estaba = [mov["fecha"][:10] if que == "fecha" else mov[columna] for mov in (ahora, antes)]
+    datos = f"cor:{ahora['id']}:{que}:{quedo}:{estaba}"
+    return InlineKeyboardButton("↩️ Deshacer", callback_data=datos) if len(datos.encode()) <= MAX_DATOS else None
+
+
+async def corregir(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/corregir 45 fecha 14/12, /corregir 45 valor 90000 o /corregir 45 categoria suscripciones: arregla un movimiento sin
+    borrarlo. Conserva el ID, la unión con el plan, el medio de pago y las cuotas."""
+    fila = await cuenta(update, context)
+    if not fila:
+        return
+    uid = fila["telegram_id"]
+    try:
+        numero, que, *resto = context.args
+        mov_id, que = leer_id(numero), cats.normalizar(que)
+        if que not in CORREGIBLES or not resto:
+            raise ValueError("falta decir qué se arregla")
+    except ValueError:
+        await update.message.reply_text(USO_CORREGIR)
+        return
+    mov = db.movimiento(uid, mov_id)  # antes de leer lo demás: con el ID de otra persona se contesta siempre lo mismo
+    if mov is None:
+        await update.message.reply_text(NO_LO_ENCONTRE)
+        return
+    try:
+        valor = leer_correccion(que, " ".join(resto), mov, fecha_mensaje(update))
+    except ValueError as e:
+        await update.message.reply_text(f"⚠️ {e}")
+        return
+    columna, nombre = CORREGIBLES[que]
+    mensaje = await update.message.reply_text("✏️ Corrigiendo...")
+    try:
+        plan_antes = db.plan(uid) if mov["plan_id"] else []
+        antes, ahora = db.corregir_movimiento(uid, mov_id, columna, valor)
+    except Exception:
+        log.exception("No pude corregir el movimiento %s", mov_id)
+        await editar(mensaje, "❌ No pude corregirlo. Intenta de nuevo en un momento.", "❌ No pude corregirlo.")
+        return
+    if antes == ahora:
+        await editar(mensaje, f"✏️ {nombre_gasto(ahora)} ya estaba así: {lo_que_dice(que, ahora)}.", "✏️ Ya estaba así.",
+                     parse_mode=HTML)
+        return
+    # Desde aquí ya quedó guardado: si algo falla, la persona se entera de eso y puede deshacerlo
+    texto = respaldo = f"✅ Corregí el movimiento {mov_id}, pero no pude mostrarte el detalle."
+    deshacer = boton_como_estaba(que, antes, ahora)
+    filas = [[deshacer]] if deshacer else []
+    try:
+        lineas = [f"✏️ Corregí {nombre_gasto(ahora)}", f"{nombre}: {lo_que_dice(que, antes)} → {lo_que_dice(que, ahora)}"]
+        if que == "valor" and valor < 1000:
+            lineas.append(aviso_monto_bajo(mov_id, valor))
+        movio, botones = await lo_que_movio(context, uid, antes, ahora, plan_antes)
+        texto = "\n".join([*lineas, "", *movio] if movio else lineas)
+        if botones:
+            filas.insert(0, botones)
+    except Exception:
+        log.exception("Corregí el movimiento %s, pero falló el resumen", mov_id)
+    await editar(mensaje, texto, respaldo, parse_mode=HTML, reply_markup=InlineKeyboardMarkup(filas) if filas else None)
+
+
+async def responder_correccion(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """El «Deshacer» de /corregir: cor:<ID>:<qué>:<cómo quedó>:<cómo estaba>. Si el movimiento ya no está como quedó, no lo
+    toca."""
+    consulta = update.callback_query
+    uid = consulta.from_user.id
+    try:
+        _, mov_id, que, *datos = consulta.data.split(":", 4)
+        mov_id, (columna, nombre) = leer_id(mov_id), CORREGIBLES[que]
+        if que == "fecha":
+            datos = [str(datetime.date.fromisoformat(dato)) for dato in datos]
+        elif que == "valor":
+            datos = [float(dato) for dato in datos]
+            if not all(math.isfinite(dato) for dato in datos):
+                raise ValueError("no es un monto")
+        quedo, estaba = datos
+    except (KeyError, ValueError):
+        await contestar(consulta)
+        return
+    try:
+        cambio = db.corregir_movimiento(uid, mov_id, columna, estaba, si_dice=quedo) if esta_activa(uid) else None
+    except Exception:
+        log.exception("No pude deshacer la corrección del movimiento %s", mov_id)
+        await contestar(consulta, "No pude deshacerlo. Intenta de nuevo.", alerta=True)
+        return
+    if cambio is None:
+        await contestar(consulta, "No cambié nada: ya lo habías deshecho, o ese movimiento cambió después. Para arreglarlo usa "
+                                  "/corregir.", alerta=True)
+        return
+    await contestar(consulta)
+    antes, ahora = cambio
+    await cambiar_mensaje(context, consulta, f"↩️ Listo: {nombre_gasto(ahora)} quedó como antes.\n"
+                                             f"{nombre}: {lo_que_dice(que, ahora)}")
+    try:
+        for categoria, mes in topes_movidos(antes, ahora):  # por si con esto se vuelve a pasar un tope
+            await revisar_tope(context, uid, categoria, mes)
+    except Exception:  # ya se deshizo, y la persona ya lo sabe
+        log.exception("No pude revisar los topes de %s", uid)
+
+
 # ============================================================================ consultas
 
 async def ver_gastos(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2561,7 +2801,8 @@ async def ver_gastos(update: Update, context: ContextTypes.DEFAULT_TYPE):
         fecha = datetime.date.fromisoformat(str(m["fecha"])[:10]).strftime("%d/%m")
         lineas.append(f"🔹 ID {m['id']} · {fecha} · {signo}{pesos(m['monto'])} · "
                       f"{esc(cats.nombre(m['subtipo']))} · {esc(m['descripcion'] or '')}{medio}")
-    lineas.append("\n🗑️ Para borrar uno: /borrar ID")
+    lineas.append("\n✏️ Para corregir uno: /corregir ID valor 90000 (o fecha 14/12, o categoria comida)\n"
+                  "🗑️ Para borrar uno: /borrar ID")
     await update.message.reply_text("\n".join(lineas), parse_mode=HTML)
 
 
@@ -2580,7 +2821,7 @@ async def borrar_gasto(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✅ Borré el movimiento {mov_id}: {pesos(borrado['monto'])} en {cats.nombre(borrado['subtipo'])} "
             f"({borrado['descripcion'] or 'sin descripción'}).")
     else:
-        await update.message.reply_text("❌ No encontré un movimiento tuyo con ese ID. Usa /gastos para ver los números.")
+        await update.message.reply_text(NO_LO_ENCONTRE)
 
 
 async def resumen(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2993,6 +3234,7 @@ async def al_iniciar(app):
         BotCommand("unir", "Unir un gasto con algo de tu plan"),
         BotCommand("mover", "Pasar algo de tu plan para otra fecha"),
         BotCommand("gastos", "Tus últimos movimientos"),
+        BotCommand("corregir", "Arreglar un movimiento sin borrarlo"),
         BotCommand("borrar", "Borrar un movimiento por su ID"),
         BotCommand("cuotas", "A cuántas cuotas fue un gasto"),
         BotCommand("tarjeta", "Cuánto va tu próxima factura"),
@@ -3053,6 +3295,7 @@ def main():
     app.add_handler(CommandHandler("ayuda", start, filters=solo_nuevos))
     app.add_handler(CommandHandler("gasto", registrar_gasto, filters=solo_nuevos))
     app.add_handler(CommandHandler("gastos", ver_gastos, filters=solo_nuevos))
+    app.add_handler(CommandHandler("corregir", corregir, filters=solo_nuevos))
     app.add_handler(CommandHandler("borrar", borrar_gasto, filters=solo_nuevos))
     app.add_handler(CommandHandler("cuotas", fijar_cuotas, filters=solo_nuevos))
     app.add_handler(CommandHandler("tarjeta", ver_tarjeta, filters=solo_nuevos))
@@ -3090,6 +3333,7 @@ def main():
     app.add_handler(CallbackQueryHandler(responder_revision, pattern=r"^rev:"))
     app.add_handler(CallbackQueryHandler(responder_completo, pattern=r"^(com|fal):"))
     app.add_handler(CallbackQueryHandler(responder_deshacer, pattern=r"^des:"))
+    app.add_handler(CallbackQueryHandler(responder_correccion, pattern=r"^cor:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & solo_nuevos, procesar_texto))
     app.add_handler(MessageHandler(filters.VOICE & solo_nuevos, procesar_audio))
     # block=False: no hay que esperar a que termine para atender el siguiente mensaje

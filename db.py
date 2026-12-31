@@ -669,8 +669,30 @@ def borrar_movimiento(usuario_id: int, mov_id: int) -> dict | None:
         return dict(fila)
 
 
+def corregir_movimiento(usuario_id: int, mov_id: int, columna: str, valor: str | float,
+                        si_dice: str | float | None = None) -> tuple[dict, dict] | None:
+    """Cambia la 'fecha', el 'monto' o el 'subtipo' (la categoría) de un movimiento propio, y devuelve cómo estaba y cómo
+    quedó. Lo demás no se toca: ni el ID, ni la unión con el plan, ni cómo se pagó. None si no existe, si es de otra persona
+    o, con 'si_dice', si ya dice otra cosa: así «Deshacer» no se lleva por delante una corrección más nueva."""
+    with conectar() as con:
+        fila = con.execute("SELECT * FROM transacciones WHERE id = ? AND usuario_id = ?",
+                           (mov_id, usuario_id)).fetchone()
+        if fila is None:
+            return None
+        antes = dict(fila)
+        if columna == "fecha":  # la de los movimientos de versiones viejas también trae la hora: se conserva
+            hora = antes["fecha"][10:]
+            valor, si_dice = valor + hora, si_dice and si_dice + hora
+        if si_dice not in (None, antes[columna]):
+            return None
+        con.execute(f"UPDATE transacciones SET {columna} = ? WHERE id = ? AND usuario_id = ?", (valor, mov_id, usuario_id))
+        if antes["tipo"] == "gasto":  # solo puede bajar lo gastado donde estaba
+            _soltar_alertas(con, usuario_id, mes_de(antes["fecha"]), antes["subtipo"])
+    return antes, {**antes, columna: valor}
+
+
 def _soltar_alertas(con: sqlite3.Connection, usuario_id: int, mes: str, categoria: str) -> None:
-    """Después de borrar un gasto: si ya no se pasa el tope (o no se llega al 80 %), esa alerta vuelve
+    """Después de borrar o corregir un gasto: si ya no se pasa el tope (o no se llega al 80 %), esa alerta vuelve
     a quedar pendiente. Así un gasto mal escrito no deja la categoría sin avisos el resto del mes."""
     limite = con.execute("SELECT monto FROM presupuestos WHERE usuario_id = ? AND mes = ? AND categoria = ?",
                          (usuario_id, mes, categoria)).fetchone()

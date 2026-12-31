@@ -11,6 +11,7 @@ Está hecho en Python y corre las 24 horas en una Raspberry Pi 4.
 - **Presupuesto por categoría.** Topes mensuales, con un aviso al llegar al 80 % y otro si te pasas. El día 1 manda el reporte del mes que terminó y trae los topes al mes nuevo.
 - **Medio de pago.** Si no lo dijiste, lo pregunta con botones: crédito, débito o efectivo.
 - **Cuotas e intereses.** «Zapatos 300 mil a 3 cuotas» queda con crédito, y te dice cuántos intereses vas a pagar con la tasa que tenía tu tarjeta ese mes. El día 1 te pregunta si la tasa cambió.
+- **Corregir sin borrar.** `/corregir 45 valor 90000` arregla el valor, la fecha o la categoría de un movimiento. Te dice qué cambió en tus topes, tu plan y tu factura, y se puede deshacer.
 - **Plan de gastos.** Le mandas un Excel con lo que piensas gastar, te muestra un resumen y solo lo guarda si confirmas. Al registrar un gasto te pregunta si es alguno de los que tenías planeados, y `/plan` dice cuánto ahorras y qué falta. «Ponerse al día» une en grupo los que ya habías registrado, y por los demás pregunta de a uno.
 - **Factura de la tarjeta.** Con los días de corte y de pago, `/tarjeta` dice cuánto va la próxima factura: tus compras, las cuotas de las anteriores, los intereses y lo que falta por comprar del plan. «Completarlos» pregunta, uno por uno, por los gastos que quedaron sin medio de pago o sin cuotas.
 - **Entrada al tablero web.** `/dashboard` te da un código para entrar al tablero, que es otro proyecto. Dura 10 minutos y sirve una sola vez.
@@ -40,7 +41,7 @@ flowchart LR
 
 | Archivo | Para qué sirve |
 |---|---|
-| `bot.py` | Conversación en Telegram: cuentas, registro, botones, topes, cuotas, plan, factura, reportes y tareas del día 1 |
+| `bot.py` | Conversación en Telegram: cuentas, registro, correcciones, botones, topes, cuotas, plan, factura, reportes y tareas del día 1 |
 | `ia_gemini.py` | Le pide a Gemini que entienda cada mensaje y revisa la respuesta |
 | `plan_excel.py` | Lee el Excel del plan en un proceso aparte, con un tope de memoria y otro de tiempo |
 | `parecidos.py` | Busca qué gastos y qué cosas del plan se parecen, en qué orden ofrecerlos y cuáles son pareja segura |
