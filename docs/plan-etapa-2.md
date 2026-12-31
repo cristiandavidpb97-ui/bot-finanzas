@@ -266,6 +266,7 @@ Va después de unir: si no, una compra sin unir contaría como compra y como pen
 Tu saldo: $350.000
 Compras: $326.235
 Total: $676.235 · de eso, $6.235 son intereses
+Lo del 21 nov al 4 dic va en tu saldo, porque sumo desde el 5 dic. Si no lo incluiste: /tarjeta desde 21/11
 
 💳 Se paga el 10 de febrero · compras del 21 dic al 20 ene
 Tu saldo: $180.000
@@ -288,9 +289,10 @@ La cuenta la hace la vista `v_tarjeta`. `/tarjeta` lee de ahí y el dashboard ta
 
 - `/tarjeta corte 20 pago 10`: los días de cada persona. Lo comprado hasta el corte se paga en el siguiente día de pago; lo del día después, un mes más tarde. Si un mes no tiene ese día, usa el último.
 - `/tarjeta desde 5/12`: el primer día de compras que suma el bot. Todo lo anterior va en tus saldos. Si no lo escribes, es el día después del último corte. Queda guardado y no se mueve cada mes.
+- Si ese día cae a mitad de una factura, ella dice qué días no suma y el comando para completarla. Pasa al corregir los días de la tarjeta, y la respuesta de `/tarjeta corte` también lo ofrece. Sin saldo escrito sale así: «⚠️ Falta lo del 18 al 20 dic, porque sumo desde el 21 dic. Para completarla: /tarjeta desde 18/12». Con saldo, dice que van ahí: el bot no puede saberlo, y sumarlos los contaría dos veces.
 - `/tarjeta saldo 180000 2`: lo que llega en la factura de febrero y no está en el bot, como cuotas viejas y seguro. Hay un saldo por factura, y el 0 también es una respuesta: no trae nada más, por ejemplo porque ya la pagaste. Si tampoco tiene compras, no sale.
 - Si falta el saldo de la primera factura que muestra, dice «Tu saldo: sin escribir», para que el total no parezca completo, y cómo escribirlo. El de las siguientes no lo pide.
-- `/tarjeta 3` muestra solo la que se paga en marzo. Los botones de «Otras facturas» hacen lo mismo.
+- `/tarjeta 3` muestra solo la que se paga en marzo. Los botones de «Otras facturas» hacen lo mismo. Salen las 3 siguientes, y «Ver más» las cambia por las que siguen: una compra a 36 cuotas trae 35.
 - **Pendientes del plan** es lo planeado con crédito, y se supone a 1 cuota. Lo que va a medias y lo semanal suman solo lo que les falta. Lo hecho, «No lo haré» y «Iba en otra compra» no suman, y una compra que cubrió dos cosas cuenta una sola vez.
 - **Lo atrasado** se suma en la factura abierta, porque se compraría hoy: si ya cerró, los pendientes son 0. Una semana que terminó ya no se va a comprar, así que no suma en ninguna y solo cuenta en el aviso ⏰.
 - Si la tasa es de un mes anterior, dice de cuál.
@@ -319,9 +321,12 @@ El resumen del día 1 termina con los intereses de la próxima factura, si los t
 **Pruebas:**
 
 - El día del corte y el siguiente; cambio de año; cortes 29, 30 y 31 en febrero; corte 5 con pago 25; dos personas con días distintos.
+- La vista trae las mismas facturas por pagar que muestra `/tarjeta`, también las que van en $0.
 - Una factura cerrada; una compra a 3 cuotas repartida en 3 facturas; nada anterior a la fecha se suma.
+- Corregir los días de la tarjeta: qué factura queda a medias, qué días le faltan, y que el comando que ofrece la complete.
 - Lo atrasado pasa a la factura abierta, y una semana que terminó no suma en ninguna.
-- `v_tarjeta` da lo mismo que una cuenta hecha aparte, día por día, con compras, cuotas, tasas y planes al azar de dos personas.
+- `v_tarjeta` da lo mismo que una cuenta hecha aparte, día por día, con días de corte, compras, cuotas, tasas, saldos y planes al azar de dos personas en la misma base. También `se_paga_el` y las consultas que usa `/tarjeta`: si algo de una se mezcla con lo de la otra, se nota.
+- «Otras facturas»: con «Ver más» se llega a todas, sin repetir ni saltarse ninguna.
 - «Completarlos»: el recorrido entero, saltar, cambiar, doble toque, un gasto que borraste a mitad de camino y una falla de la base.
 
 **Riesgos:**
@@ -387,11 +392,13 @@ El dashboard abre la base solo para leer, y debe correr con el mismo usuario del
   - `fuera`, `fuera_cuantos`, `fuera_desde` y `fuera_hasta`: los gastos que no estaban en el plan, cuántos son, y desde qué día y hasta cuál se cuentan. Si ese mes no se cuentan, los dos días van en NULL.
   - `ahorro`: presupuesto − gastado − fuera. Negativo es déficit.
   - `en_curso_gastado` y `en_curso_presupuesto`: lo que va a medias.
-- **`v_tarjeta`**, una fila por factura que tenga algo, también las que ya se pagaron. Va en pesos enteros: el total da lo mismo que sumar lo que se ve.
+- **`v_tarjeta`**, una fila por factura, también las que ya se pagaron. Va en pesos enteros: el total da lo mismo que sumar lo que se ve.
+  - Salen las que tienen algo que sumar y, aunque vayan en $0, las dos que muestra `/tarjeta`: la abierta y, hasta el día en que se paga, la que ya cerró sin saldo escrito.
   - `fecha_pago`, `corte_desde` y `corte_hasta`: cuándo se paga, y las compras de qué días trae.
   - `saldo_previo`: tu saldo más las cuotas siguientes de compras ya registradas. Las dos partes también van solas, en `tu_saldo` y `cuotas_anteriores`. Si `tu_saldo` es NULL, falta escribirlo; si es 0, no trae nada más.
   - `compras`: la primera cuota de lo comprado en ese corte. `pendientes_plan`: lo que falta por comprar del plan (0 si ya cerró).
   - `total_estimado`: la suma de los tres. Los `intereses` ya están dentro de esa suma.
+  - `sin_medio`, `sin_medio_monto` y `sin_cuotas`: lo que avisa `/tarjeta`, en la factura de cada compra. Cuántos gastos y cosas del plan no tienen medio de pago, cuánto suman (eso no está en el total) y cuántas compras sin confirmar cuotas se contaron como 1. Sin mes, `/tarjeta` junta lo de todas, desde tu primer día.
 - **`v_fechas_clave`:** id, fecha, tipo (ingreso, pago_tarjeta), descripcion, esperado, real (NULL mientras no pase), hecho (1 o 0).
 - **`v_cuentas`**, una fila por cuenta aprobada: usuario_id, nombre, codigo (SHA-256 del código vigente, en hexadecimal), codigo_vence (`YYYY-MM-DD HH:MM:SS`, en UTC). Los dos últimos van en NULL si no hay código o si ya venció.
   - El SHA-256 es el de los 8 números como texto, con sus ceros a la izquierda, y va en minúsculas. El de `00000042` empieza por `9eb28d78`.

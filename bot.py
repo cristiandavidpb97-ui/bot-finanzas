@@ -73,6 +73,7 @@ MAX_TRANSCRIPCION = 500     # letras de una nota de voz que se muestran de vuelt
 MAX_MENSAJE = 4000          # letras; Telegram recibe hasta 4.096
 MAX_BOTON = 40              # letras que caben en un botón, en un celular angosto
 MAX_OPCIONES = 3            # cosas del plan que se ofrecen a la vez
+MAX_FACTURAS = 3            # las que salen a la vez en «Otras facturas»
 MESES = ["", "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
          "septiembre", "octubre", "noviembre", "diciembre"]
 SALUDOS = {"hola", "hola tú", "hola gemini", "hola bot", "buenas", "buenos dias", "buenos días",
@@ -250,6 +251,13 @@ def leer_fecha(texto: str, actual: datetime.date) -> datetime.date:
         with contextlib.suppress(ValueError):  # el 29 de febrero no sale todos los años
             fechas.append(datetime.date(cerca, int(mes), int(dia)))
     return min(fechas, key=lambda fecha: abs((fecha - actual).days))  # si no hay ninguna, también es un ValueError
+
+
+def fecha_para_escribir(fecha: str) -> str:
+    """'2026-12-18' -> '18/12', para un comando que la persona va a copiar: leer_fecha() la entiende igual. Si queda lejos
+    lleva el año, porque sin él entendería el otro."""
+    dia = datetime.date.fromisoformat(fecha)
+    return f"{dia.day}/{dia.month}{f'/{dia.year}' if queda_lejos(dia) else ''}"
 
 
 def un_mes_despues(dia: datetime.date) -> datetime.date:
@@ -2140,20 +2148,30 @@ COMO_TARJETA = ("💳 Te digo cuánto va tu factura si me cuentas qué día cort
 
 def por_pagar(uid: int) -> list[dict]:
     """Las facturas que no se han pagado, hasta la de lo que se compra hoy: una o dos. Ninguna si no ha dicho los días de su
-    tarjeta. La que ya cerró no sale si la persona dijo que no trae nada más y tampoco tiene compras: quizá ya la pagó."""
+    tarjeta. v_tarjeta sabe cuándo sale la que ya cerró, y así el dashboard muestra las mismas."""
     dia = str(hoy())
     abierta = db.factura(uid, dia=dia)
     if abierta is None:
         return []
-    anterior = db.factura(uid, mes=db.mes_anterior(db.mes_de(abierta["fecha_pago"])))
-    if anterior["fecha_pago"] >= dia and (anterior["total_estimado"] or anterior["tu_saldo"] is None):
-        return [anterior, abierta]
-    return [abierta]
+    return [f for f in db.facturas(uid) if dia <= f["fecha_pago"] < abierta["fecha_pago"]] + [abierta]
 
 
-def lineas_factura(f: dict, pide_saldo: bool) -> list[str]:
+def dias_sin_sumar(f: dict, desde: str) -> str | None:
+    """'18 al 20 dic': los primeros días de esa factura, si el bot empezó a sumar después. Pasa cuando la persona corrige los
+    días de su tarjeta, porque «desde» no se mueve solo. None si los suma todos, o si no suma ninguno."""
+    if not f["corte_desde"] < desde <= f["corte_hasta"]:
+        return None
+    ultimo = str(datetime.date.fromisoformat(desde) - datetime.timedelta(days=1))
+    if ultimo == f["corte_desde"]:
+        return dia_corto(ultimo)
+    mismo_mes = db.mes_de(ultimo) == db.mes_de(f["corte_desde"])
+    return f"{int(f['corte_desde'][8:]) if mismo_mes else dia_corto(f['corte_desde'])} al {dia_corto(ultimo)}"
+
+
+def lineas_factura(f: dict, pide_saldo: bool, desde: str) -> list[str]:
     """Una factura, renglón por renglón. Las sumas vienen de v_tarjeta, la vista que también lee el dashboard: aquí solo se
-    escriben. Con 'pide_saldo' dice si falta el saldo, para que el total no parezca completo."""
+    escriben. Con 'pide_saldo' dice si falta el saldo, para que el total no parezca completo. Y por lo mismo, si el bot suma
+    'desde' un día que cae a mitad de ella, dice cuáles faltan."""
     sin_saldo = pide_saldo and f["tu_saldo"] is None
     ya_cerro, ya_paso = f["corte_hasta"] < str(hoy()), f["fecha_pago"] < str(hoy())
     periodo = f"compras del {dia_corto(f['corte_desde'])} al {dia_corto(f['corte_hasta'])}"
@@ -2170,6 +2188,13 @@ def lineas_factura(f: dict, pide_saldo: bool) -> list[str]:
         lineas.append(f"<b>Total: {pesos(f['total_estimado'])}</b>{intereses}")
     elif not sin_saldo:
         lineas.append("No tengo nada de esa factura." if ya_cerro else "Todavía no tiene nada.")
+    faltan = dias_sin_sumar(f, desde)
+    if faltan:
+        porque = f"porque sumo desde el {dia_corto(desde)}"
+        comando = f"<code>/tarjeta desde {fecha_para_escribir(f['corte_desde'])}</code>"
+        # Si ya escribió un saldo, esos días pueden ir ahí. El bot no lo sabe, y sumarlos también sería contarlos dos veces
+        lineas.append(f"Lo del {faltan} va en tu saldo, {porque}. Si no lo incluiste: {comando}" if f["tu_saldo"]
+                      else f"⚠️ Falta lo del {faltan}, {porque}. Para completarla: {comando}")
     if sin_saldo:
         mes = int(f["fecha_pago"][5:7])
         lineas += [f"✏️ <code>/tarjeta saldo 350000 {mes}</code> – lo que llega en ella y no está aquí",
@@ -2177,35 +2202,18 @@ def lineas_factura(f: dict, pide_saldo: bool) -> list[str]:
     return lineas
 
 
-def lo_que_falta(uid: int, mes: str | None = None) -> list[tuple[str, dict]]:
-    """Lo que no se puede sumar bien, en el orden en que se pregunta: los gastos sin medio de pago o sin cuotas y, después, lo
-    pendiente del plan sin medio de pago. Va desde el día en que la persona empezó a sumar hasta el corte que viene o, con
-    'mes', solo lo de la factura que se paga ese mes."""
-    factura = db.factura(uid, mes=mes) if mes else db.factura(uid, dia=str(hoy()))
-    if factura is None:  # no ha dicho los días de su tarjeta
-        return []
-    desde, hasta = factura["corte_desde"], factura["corte_hasta"]
-    if not mes:
-        desde = db.usuario(uid)["tarjeta_desde"]
-    gastos = db.sin_completar(uid, desde, hasta)
-    planeado = [p for p in db.plan(uid)
-                if not p["hecho"] and not p["medio_pago"] and p["dia_compra"] and desde <= p["dia_compra"] <= hasta]
-    return [("gasto", g) for g in gastos] + [("plan", p) for p in planeado]
-
-
 def avisos_factura(uid: int, faltan: list[tuple[str, dict]], atrasadas: int, facturas: list[dict]) -> list[str]:
     """Por qué la cuenta de esas facturas puede no ser exacta."""
     lineas = []
-    gastos = [g for que, g in faltan if que == "gasto" and not g["medio_pago"]]
-    planeado = [p for que, p in faltan if que == "plan"]
-    if gastos or planeado:
-        cuales = [cuantos(len(gastos), "gasto", "gastos")] if gastos else []
-        if planeado:
-            cuales.append(cuantos(len(planeado), "cosa del plan", "cosas del plan"))
-        total = sum(g["monto"] for g in gastos) + sum(p["presupuesto"] - p["van"] for p in planeado)
-        suman = "suma" if len(gastos) + len(planeado) == 1 else "suman"
+    sin_medio = [que for que, cosa in faltan if cosa["sin_medio"]]
+    if sin_medio:
+        cuales = [cuantos(sin_medio.count("gasto"), "gasto", "gastos")] if "gasto" in sin_medio else []
+        if "plan" in sin_medio:
+            cuales.append(cuantos(sin_medio.count("plan"), "cosa del plan", "cosas del plan"))
+        total = sum(cosa["cuanto"] for _, cosa in faltan if cosa["sin_medio"])
+        suman = "suma" if len(sin_medio) == 1 else "suman"
         lineas.append(f"Sin medio de pago, así que no {suman}: {con_y(cuales)} ({pesos(total)}).")
-    sin_cuotas = len(faltan) - len(gastos) - len(planeado)
+    sin_cuotas = len(faltan) - len(sin_medio)
     if sin_cuotas:
         lineas.append(cuantos(sin_cuotas, "compra sin confirmar cuotas cuenta como 1.",
                               "compras sin confirmar cuotas cuentan como 1."))
@@ -2242,23 +2250,33 @@ def avisos_tasa(uid: int, facturas: list[dict]) -> list[str]:
     return lineas[-3:]  # las más recientes: con años de compras a cuotas, el mensaje no puede crecer sin fin
 
 
-def mensaje_tarjeta(uid: int, mes: str | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
+def botones_facturas(fechas: list[str], mes: str | None, desde: int) -> list[list[InlineKeyboardButton]]:
+    """Las otras facturas, de a tres: una compra a 36 cuotas trae 35. «Ver más» lleva a las que siguen."""
+    desde = desde if desde < len(fechas) else 0  # después de las últimas, otra vez las primeras
+    hasta = desde + MAX_FACTURAS
+    botones = [InlineKeyboardButton(dia_largo(fecha), callback_data=f"tarjeta:{db.mes_de(fecha)}") for fecha in fechas[desde:hasta]]
+    if len(fechas) > MAX_FACTURAS:
+        botones.append(InlineKeyboardButton("Ver más", callback_data=f"tarjeta:{mes or ''}:{hasta}"))
+    return [botones[i:i + 2] for i in range(0, len(botones), 2)]
+
+
+def mensaje_tarjeta(uid: int, mes: str | None = None, otras_desde: int = 0) -> tuple[str, InlineKeyboardMarkup | None]:
     """Las facturas por pagar, hasta la de lo que se compra hoy, o solo la que se paga ese mes. Debajo va lo que falta para que
-    la cuenta dé, y las otras facturas en botones."""
+    la cuenta dé, y las otras facturas en botones. 'otras_desde' es por cuál de ellas va, si tocó «Ver más»."""
     sin_pagar = por_pagar(uid)
     if not sin_pagar:
         return COMO_TARJETA, None
     primera, abierta = sin_pagar[0]["fecha_pago"], sin_pagar[-1]["fecha_pago"]
     facturas = [db.factura(uid, mes=mes)] if mes else sin_pagar
     fechas = [f["fecha_pago"] for f in facturas]
-    partes = [lineas_factura(f, pide_saldo=f["fecha_pago"] == primera) for f in facturas]
-    faltan, atrasadas = lo_que_falta(uid, mes), 0
+    desde = db.usuario(uid)["tarjeta_desde"]
+    partes = [lineas_factura(f, f["fecha_pago"] == primera, desde) for f in facturas]
+    faltan, atrasadas = db.lo_que_falta(uid, str(hoy()), mes), 0
     if abierta in fechas:  # lo del plan que ya pasó y sigue pendiente se suma en ella
         atrasadas = sum(p["sin_revisar"] and p["medio_pago"] == "tarjeta" for p in db.plan(uid))
     partes.append(avisos_factura(uid, faltan, atrasadas, facturas))
     otras = [f["fecha_pago"] for f in db.facturas(uid) if f["fecha_pago"] >= str(hoy()) and f["fecha_pago"] not in fechas]
-    botones = [InlineKeyboardButton(dia_largo(fecha), callback_data=f"tarjeta:{db.mes_de(fecha)}") for fecha in otras[:12]]
-    filas = [botones[i:i + 2] for i in range(0, len(botones), 2)]
+    filas = botones_facturas(otras, mes, otras_desde)
     if faltan:
         texto = "Completarlo" if len(faltan) == 1 else f"Completarlos ({len(faltan)})"
         filas.append([InlineKeyboardButton(texto, callback_data=f"completar:{mes or ''}")])
@@ -2283,13 +2301,18 @@ def guardar_dias(uid: int, args: list[str]) -> str:
     db.fijar_tarjeta(uid, corte, pago, str(hoy()))
     facturas = por_pagar(uid)
     primera, abierta = facturas[0]["fecha_pago"], facturas[-1]["fecha_pago"]
-    desde, mes = datetime.date.fromisoformat(db.usuario(uid)["tarjeta_desde"]), int(primera[5:7])
-    antes = desde - datetime.timedelta(days=16)  # un día cualquiera de antes, para el ejemplo
+    desde, mes = db.usuario(uid)["tarjeta_desde"], int(primera[5:7])
+    otro_dia = str(datetime.date.fromisoformat(desde) - datetime.timedelta(days=16))  # uno cualquiera de antes, de ejemplo
+    para_que = "para sumar desde otro día"
+    for f in facturas:
+        if dias_sin_sumar(f, desde):  # había escrito otros días, y «desde» quedó a mitad de esta
+            otro_dia = f["corte_desde"]
+            para_que = f"para completar la de {MESES[int(f['fecha_pago'][5:7])]}, que empieza el {dia_corto(otro_dia)}"
     return (f"✅ Tu tarjeta corta el {corte} y se paga el {pago}.\n"
             f"Lo que compres hoy llega en la factura del {dia_largo(abierta)}.\n\n"
-            f"Sumo tus compras desde el {dia_largo(str(desde))}. Lo de antes lo escribes tú:\n"
+            f"Sumo tus compras desde el {dia_largo(desde)}. Lo de antes lo escribes tú:\n"
             f"<code>/tarjeta saldo 350000 {mes}</code> – lo que llega en la de {MESES[mes]} y no está aquí\n"
-            f"<code>/tarjeta desde {antes.day}/{antes.month}</code> – para sumar desde otro día")
+            f"<code>/tarjeta desde {fecha_para_escribir(otro_dia)}</code> – {para_que}")
 
 
 def guardar_desde(uid: int, args: list[str], dia: datetime.date) -> str:
@@ -2360,23 +2383,28 @@ async def ver_tarjeta(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def responder_tarjeta(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Los botones con las otras facturas, debajo de /tarjeta: cada uno muestra la suya en un mensaje nuevo."""
+    """Los botones con las otras facturas, debajo de /tarjeta: cada uno muestra la suya en un mensaje nuevo. «Ver más» lleva por
+    dentro tarjeta:<el mes, si el mensaje es de una sola>:<desde cuál sigue>, y cambia los botones del mismo mensaje."""
     consulta = update.callback_query
     uid = consulta.from_user.id
     try:
-        mes = consulta.data.partition(":")[2]
-        datetime.date.fromisoformat(f"{mes}-01")
+        mes, ver_mas, desde = consulta.data.removeprefix("tarjeta:").partition(":")
+        if mes or not ver_mas:
+            datetime.date.fromisoformat(f"{mes}-01")
+        desde = leer_id(desde) if ver_mas else 0
     except ValueError:
         await contestar(consulta)
         return
     try:
-        mensaje = mensaje_tarjeta(uid, mes) if esta_activa(uid) else None
+        mensaje = mensaje_tarjeta(uid, mes, desde) if esta_activa(uid) else None
     except Exception:
         log.exception("No pude mostrar la factura de %s", uid)
         await contestar(consulta, "No pude calcular esa factura. Intenta de nuevo.", alerta=True)
         return
     await contestar(consulta)
-    if mensaje:
+    if mensaje and ver_mas:
+        await cambiar_mensaje(context, consulta, *mensaje)
+    elif mensaje:
         await enviar(context, uid, mensaje[0], reply_markup=mensaje[1])
 
 
@@ -2416,7 +2444,7 @@ def siguiente_dato(uid: int, mes: str, cuenta: str = "0-0", anterior: tuple[str,
     """La pregunta que sigue después de 'anterior' o, si ya no hay más, la factura con lo que quedó."""
     def puesto(que, cosa):
         return que == "plan", cosa["fecha"], cosa["id"]
-    faltan = [falta for falta in lo_que_falta(uid, mes) if anterior is None or puesto(*falta) > puesto(*anterior)]
+    faltan = [falta for falta in db.lo_que_falta(uid, str(hoy()), mes) if anterior is None or puesto(*falta) > puesto(*anterior)]
     if not faltan:
         return mensaje_tarjeta(uid, mes)
     van = int(cuenta.split("-")[0])
